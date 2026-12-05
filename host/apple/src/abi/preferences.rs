@@ -13,10 +13,18 @@ use std::ffi::c_void;
 
 impl<D: DataSource> Bridge<D> {
     /// The modes of subsequent boots (`exact_launch_modes`): bit 0 omits layout-only boxes inside quiet collection
-    /// rows (LLP 1171 D4), bit 1 turns on stage 5's owner layout (`Kernel::set_owner_layout`).
+    /// rows (LLP 1171 D4), bit 1 turns on stage 5's owner layout (`Kernel::set_owner_layout`), bit 2 says the host
+    /// marks the person's acts, so the session keeps the budget of geometry corrections (LLP 1123 D6), and bit 3
+    /// enables binary batch wire encoding (`0xEB 0x01`) for subsequent replies.
     pub fn set_launch_modes(&mut self, bits: u32) {
         self.launch_layout.flat_nodes = bits & 1 != 0;
         self.launch_layout.owner_layout = bits & 2 != 0;
+        self.launch_layout.mark_inputs = bits & 4 != 0;
+        self.binary_wire = bits & 8 != 0;
+    }
+
+    pub(crate) fn binary_wire(&self) -> bool {
+        self.binary_wire
     }
 
     /// Frame tasks at their presentation target after timer admission.
@@ -277,10 +285,22 @@ impl<D: DataSource> Bridge<D> {
         }
     }
 
-    /// A boot's first viewport: the size, and the preferences last told.
+    /// A boot's first viewport: the size, and the preferences last told. Its
+    /// width is the window's where the host primed one, as a view change
+    /// reads it (`Host::read_size`): a plan that replaces one running in a
+    /// column of its window settles at the width it will keep.
     pub(super) fn boot_viewport(&self, width: f32, height: f32) -> exact_runner::Viewport {
+        let primed = self.launch_layout.geometry.screen;
+        let width = primed.map_or(width, |(w, _)| if w > 0.0 { w } else { width });
         exact_runner::Viewport {
             preferences: self.preferences,
+            fold: self
+                .launch_layout
+                .geometry
+                .fold
+                .as_ref()
+                .map(|(fold, _)| *fold)
+                .unwrap_or_default(),
             ..exact_runner::Viewport::sized(width as f64, height as f64)
         }
     }
@@ -333,9 +353,9 @@ impl<D: DataSource> Bridge<D> {
     }
 
     /// The session's app module (LLP 1067.000): `later(ctx, body, len,
-    /// reply)` takes each long native call on the executor's thread and
-    /// answers it once ([`crate::app_module::reply`]); `call` answers a
-    /// `native.call` before it returns ([`crate::app_module::answer`]).
+    /// reply, generation)` takes each long native call on the executor's
+    /// thread and answers it once ([`crate::app_module::reply`]); `call`
+    /// answers a `native.call` before it returns ([`crate::app_module::answer`]).
     pub fn set_app_module(
         &mut self,
         later: Option<crate::app_module::LaterFn>,
@@ -349,12 +369,28 @@ impl<D: DataSource> Bridge<D> {
             self.binding_target = target;
             self.binding_observer = call.map(|call| crate::app_module::binding_observer(call, ctx));
         }
-        self.app_module = later.map(|later| crate::app_module::handler(later, ctx));
+        self.app_module.set(later, ctx);
         self.app_call = call.map(|call| crate::app_module::caller(call, ctx));
         self.adopt_app_module();
+        if self.should_hold_modules() {
+            if let Some(host) = &mut self.host {
+                host.runner_mut().hold_modules();
+            }
+        }
         if changed {
             self.watch_view_bindings();
         }
+    }
+
+    /// Whether a runner made now waits for the app's module
+    /// (`Runner::hold_modules`): the session has one, and neither
+    /// `bind_extensions` nor `data_ready` has told the bridge that
+    /// `prepareAppModule` ran (the main-thread turn after first pixel, LLP
+    /// 1067.000 D8).
+    pub(super) fn should_hold_modules(&self) -> bool {
+        !self.data_ready_called
+            && self.bound.is_none()
+            && (self.app_module.installed() || self.app_call.is_some())
     }
 
     fn watches_view_bindings(&self) -> bool {

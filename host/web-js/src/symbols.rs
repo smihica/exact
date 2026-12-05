@@ -99,6 +99,164 @@ pub(crate) fn table(plan: &Plan, bound: bool) -> String {
     format!("{{{}}}", out.join(","))
 }
 
+/// Whether a string is a symbol's or an app file's source, or starts one.
+pub(crate) fn named(text: &str) -> bool {
+    text.starts_with("symbol:") || text.starts_with("app:/")
+}
+
+/// What one image asks of the page's image modules (rows.rs `image_piece`).
+pub(crate) struct Piece {
+    /// Its source is bound.
+    pub bound: bool,
+    /// Its written source is a symbol or an `app:/` file.
+    pub start: bool,
+    /// It is a tinted raster, or its bound source can be one's
+    /// (image-pass.js `template`).
+    pub tinted: bool,
+    /// Its bound source's own code holds a string that is or starts a
+    /// symbol's or an app file's source.
+    pub names: bool,
+}
+
+/// What image-pass.js needs to know of the plan's sheet. The build says it,
+/// so that a page reads no rule of its sheets as it starts (GitHub #2652).
+pub(crate) struct Sheet {
+    /// The classes whose rule declares `--exact-tint`, spaced: a picture of
+    /// one is tinted (image-pass.js `tinted`).
+    tinted: String,
+    /// A selector for every picture a rule can fit by its box, which is a
+    /// rule whose `--exact-tint-size` is a `var()` (css.rs writes it for
+    /// `scale-down`): its class, or the `data-exact-media` id of a
+    /// breakpoint's rule (image-pass.js `unfit`).
+    boxed: String,
+}
+
+impl Sheet {
+    pub(crate) fn new(classes: &[String], media: &crate::media::Table) -> Sheet {
+        let declares = |css: &str, name: &str, value: &str| {
+            css.split(';')
+                .filter_map(|d| d.strip_prefix(name))
+                .any(|v| v.contains(value))
+        };
+        let of = |name: &'static str, value: &'static str| {
+            (classes.iter().enumerate())
+                .filter(move |(_, css)| declares(css, name, value))
+                .map(|(at, _)| at + 1)
+        };
+        let boxed = move |css: &str| declares(css, "--exact-tint-size:", "var(");
+        Sheet {
+            tinted: of("--exact-tint:", "")
+                .map(|n| format!("c{n}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            boxed: of("--exact-tint-size:", "var(")
+                .map(|n| format!(".c{n}"))
+                .chain(
+                    media
+                        .ids(boxed)
+                        .map(|id| format!("[data-exact-media=\"{id}\"]")),
+                )
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+
+    /// `rasters`' arguments (image-pass.js): the two, less what is empty at the end.
+    fn arguments(&self) -> String {
+        let text = |s: &str| serde_json::to_string(s).unwrap();
+        match (self.tinted.as_str(), self.boxed.as_str()) {
+            ("", "") => String::new(),
+            (tinted, "") => text(tinted),
+            (tinted, boxed) => format!("{},{}", text(tinted), text(boxed)),
+        }
+    }
+}
+
+/// What the plan's images ask together.
+#[derive(Default)]
+pub(crate) struct Use {
+    any: bool,
+    bound: bool,
+    start: bool,
+    tinted: bool,
+    names: bool,
+}
+
+impl Use {
+    pub(crate) fn image(&mut self, piece: Option<Piece>) {
+        if let Some(piece) = piece {
+            self.any = true;
+            self.bound |= piece.bound;
+            self.start |= piece.start;
+            self.tinted |= piece.tinted;
+            self.names |= piece.names;
+        }
+    }
+
+    /// The modules the app imports and their call in the app's body. A link
+    /// module comes first: symbols.js reads the runtime's objects off the
+    /// link as it starts (symbols-link.js). image-pass.js reads them where it
+    /// uses them (image-link.js).
+    ///
+    /// A plan with an image whose written source is a symbol or an `app:/`
+    /// file links symbols.js. One that only binds sources links
+    /// image-source.js, which runs symbols.js as a chunk when a source first
+    /// names a symbol or a file. The app exports that module's `first`, the
+    /// wait a first render began, which the entry makes `exact.ready`
+    /// (build.mjs). The module's table holds the plan's own roles where the
+    /// plan can name a symbol itself: a bound source's code starts one, the
+    /// plan has an icon token, or a string anywhere is a whole one, which a
+    /// source may read. A string that only starts one elsewhere is the
+    /// tint's own test of its source (contract/lower/src/symbols/ink.rs). A
+    /// tinted raster's template is image-pass.js's, alone or handed to
+    /// image-source.js for the files a bound source names. Whichever module
+    /// starts the pass is told what `sheet` holds: symbols.js only the
+    /// tinted classes, since its pass reads every tinted raster.
+    pub(crate) fn link(&self, plan: &Plan, sheet: &Sheet) -> Option<(String, String)> {
+        const SYMBOLS_LINK: &str = "import\"./symbols-link.js\";";
+        const PASS_LINK: &str = "import\"./image-link.js\";";
+        const SOURCE: &str = "import{sources as $sources}from\"./image-source.js\";export{first}from\"./image-source.js\";";
+        const PASS: &str = "import{rasters as $rasters}from\"./image-pass.js\";";
+        let whole = |s: &str| named(s) && s != "symbol:" && s != "app:/";
+        let named = self.names || !plan.icons.is_empty() || plan.strings.iter().any(whole);
+        let rasters = match self.tinted {
+            true => format!("$rasters({})", sheet.arguments()),
+            false => String::new(),
+        };
+        let rasters = rasters.as_str();
+        match (self.any, self.start, self.bound) {
+            (false, ..) => None,
+            (true, true, _) => Some((
+                format!("{SYMBOLS_LINK}import{{symbols as $symbols}}from\"./symbols.js\";"),
+                match sheet.tinted.as_str() {
+                    "" => format!("$symbols({});", table(plan, self.bound)),
+                    tinted => format!(
+                        "$symbols({},{});",
+                        table(plan, self.bound),
+                        serde_json::to_string(tinted).unwrap()
+                    ),
+                },
+            )),
+            (true, false, true) => {
+                let table = table(plan, named);
+                let arguments = match (rasters, table.as_str()) {
+                    (_, "{}") => rasters.to_string(),
+                    ("", _) => format!("null,{table}"),
+                    _ => format!("{rasters},{table}"),
+                };
+                Some((
+                    format!(
+                        "{SYMBOLS_LINK}{SOURCE}{}",
+                        if self.tinted { PASS } else { "" }
+                    ),
+                    format!("$sources({arguments});"),
+                ))
+            }
+            (true, false, false) => Some((format!("{PASS_LINK}{PASS}"), format!("{rasters};"))),
+        }
+    }
+}
+
 /// Every role, which symbols.js loads when a bound source names one the
 /// plan's strings don't (`symbol-roles.js`).
 pub(crate) fn every() -> String {
@@ -158,6 +316,78 @@ mod tests {
             "{t}"
         );
         assert!(!t.contains("icon.odd") && !t.contains("evenodd:"), "{t}");
+    }
+
+    /// Which modules a plan links for its images, and their call.
+    #[test]
+    fn a_plan_links_symbols_only_for_a_written_symbol() {
+        const HEAD: &str =
+            "component App\n  state s = \"a\"\n  state on = false\n  view\n    column\n";
+        const SOURCE: &str = "(on ? `assets/${s}.png` : \"assets/a.png\")";
+        // In the order the app imports them: a link module is first.
+        const MODULES: [&str; 5] = [
+            "symbols-link",
+            "image-link",
+            "symbols",
+            "image-source",
+            "image-pass",
+        ];
+        let linked = |node: &str| {
+            let plan = contract::compile(&format!("{HEAD}      {node}\n")).unwrap();
+            let js = crate::emit::emit(&plan, false, false).unwrap().js;
+            let mut modules: Vec<(usize, &str)> = MODULES
+                .into_iter()
+                .filter_map(|m| Some((js.find(&format!("\"./{m}.js\";"))?, m)))
+                .collect();
+            modules.sort_unstable();
+            let modules: Vec<&str> = modules.into_iter().map(|(_, m)| m).collect();
+            let call = ["$symbols(", "$sources(", "$rasters("]
+                .into_iter()
+                .find_map(|f| js.find(f))
+                .map(|at| js[at..].split(';').next().unwrap().to_string());
+            (
+                modules.join(" "),
+                call.unwrap_or_default(),
+                js.contains("export{first}from\"./image-source.js\";"),
+            )
+        };
+        let share = exact_kernel::generated::symbol("share").unwrap().1;
+        let table = format!("{{\"share\":[{share:?},0]}}");
+        for (node, modules, call, first) in [
+            ("image \"assets/a.png\" width=16 height=16".to_string(), "", String::new(), false),
+            (format!("image {SOURCE} width=16 height=16"), "symbols-link image-source", "$sources()".into(), true),
+            // The plan names a symbol or a file, whose role is in the table.
+            ("image (on ? \"symbol:share\" : \"assets/a.png\") width=16 height=16".into(), "symbols-link image-source", format!("$sources(null,{table})"), true),
+            (format!("image {SOURCE} width=16 height=16 alt=(on ? \"app:/data/a.png\" : \"\")"), "symbols-link image-source", "$sources()".into(), true),
+            ("image `symbol:${s}` width=16 height=16".into(), "symbols-link image-source", "$sources()".into(), true),
+            // A bound source on a picture with a tint is a template from its first raster.
+            (format!("image {SOURCE} width=16 height=16 -exact-tint-color=\"#FF0000\""), "symbols-link image-source image-pass", "$sources($rasters())".into(), true),
+            (format!("image {SOURCE} width=16 height=16 -exact-tint-color=(on ? \"#FF0000\" : \"#00FF00\")"), "symbols-link image-source image-pass", "$sources($rasters())".into(), true),
+            ("image (on ? \"symbol:share\" : \"assets/a.png\") width=16 height=16 -exact-tint-color=\"#FF0000\"".into(), "symbols-link image-source image-pass", format!("$sources($rasters(),{table})"), true),
+            // The pass is told the sheet's tinted classes, and which pictures a rule can fit by their box. (A bound
+            // source's tint, above, is a row of its own style: its ink follows what the source is.)
+            ("image \"assets/a.png\" width=16 height=16 -exact-tint-color=\"#FF0000\"".into(), "image-link image-pass", "$rasters(\"c2\")".into(), false),
+            ("image \"assets/a.png\" width=16 height=16 object-fit=\"scale-down\" -exact-tint-color=\"#FF0000\"".into(), "image-link image-pass", "$rasters(\"c2\",\".c2\")".into(), false),
+            ("image \"assets/a.png\" width=16 height=16 -exact-tint-color=\"#FF0000\"\n        @media (min-width: 600px)\n          object-fit=\"scale-down\"".into(), "image-link image-pass", "$rasters(\"c2\",\"[data-exact-media=\\\"1\\\"]\")".into(), false),
+            ("image \"symbol:share\" width=16 height=16".into(), "symbols-link symbols", "$symbols({})".into(), false),
+            ("image \"symbol:share\" width=16 height=16\n      image \"assets/a.png\" width=16 height=16 -exact-tint-color=\"#FF0000\"".into(), "symbols-link symbols", "$symbols({},\"c3\")".into(), false),
+        ] {
+            assert_eq!(linked(&node), (modules.to_string(), call, first), "{node}");
+        }
+        // An icon token is a symbol a bound source may name: the table holds it.
+        let mut b = exact_plan::builder::PlanBuilder::new(0, 0);
+        b.icon("icon.sq", "", "0 0 24 24", "M2 2H22V22H2Z", "icons/sq.svg");
+        let mut images = super::Use::default();
+        images.image(Some(super::Piece {
+            bound: true,
+            start: false,
+            tinted: false,
+            names: false,
+        }));
+        let sheet = super::Sheet::new(&[], &Default::default());
+        let (imports, call) = images.link(&b.finish().unwrap(), &sheet).unwrap();
+        assert!(imports.contains("./image-source.js"), "{imports}");
+        assert!(call.starts_with("$sources(null,{\"icon.sq\":"), "{call}");
     }
 
     #[test]

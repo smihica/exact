@@ -48,6 +48,11 @@ pub struct OwnerReports {
     pub side_bars: Vec<(ViewId, [f32; 2])>,
     /// The session's updates (LLP 1123 D2), of which a call carries at most one.
     pub sessions: Vec<exact_kernel::SessionUpdate>,
+    /// Fitted owners whose last transaction ended unsettled (`true`) or settled (`false`) (D7).
+    pub fit_unsettled: Vec<(ViewId, bool)>,
+    /// Finished fitted transactions whose carried inputs the publication adopts (`true`) or
+    /// discards (`false`) (D7).
+    pub fit_adopts: Vec<(ViewId, bool)>,
 }
 
 impl<D: DataSource> Host<D> {
@@ -57,6 +62,7 @@ impl<D: DataSource> Host<D> {
     pub fn set_covers(&mut self, covers: &[(ViewId, Option<HostCover>)]) -> String {
         self.set_claims(
             covers,
+            &[],
             &[],
             &[],
             &[],
@@ -90,6 +96,73 @@ impl<D: DataSource> Host<D> {
         self.runner.kernel_mut().measure_block(view, block).ok()
     }
 
+    /// One candidate step of a multi-sample fitted transaction (`Kernel::step_owner_fit`, LLP 1123 D7).
+    pub fn step_owner_fit(
+        &mut self,
+        view: ViewId,
+        x: f32,
+        most: f32,
+        shown_fitted: bool,
+        reset: bool,
+        candidate: exact_kernel::FitCandidate,
+    ) -> Option<exact_kernel::FitStep> {
+        if reset {
+            self.fit_states.remove(&view);
+            self.fit_carries.remove(&view);
+        }
+        let mut state = self.fit_states.remove(&view).unwrap_or_default();
+        let limits = exact_kernel::FitLimits {
+            seed: x,
+            most,
+            pixel: 1.0,
+            invariant: false,
+        };
+        let step = self.runner.kernel_mut().step_owner_fit(
+            view,
+            x,
+            limits,
+            shown_fitted,
+            candidate,
+            &mut state,
+        );
+        match step {
+            Ok(step) => {
+                if !step.fast_hit {
+                    self.runner.count_kernel_layout();
+                }
+                if step.done {
+                    if !step.carry.is_empty() {
+                        self.fit_carries.insert(view, step.carry.clone());
+                    } else {
+                        self.fit_carries.remove(&view);
+                    }
+                } else {
+                    self.fit_states.insert(view, state);
+                    self.fit_carries.remove(&view);
+                }
+                Some(step)
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    exact_kernel::KernelError::Layout(exact_kernel::LayoutError::UnknownView(_))
+                ) {
+                    self.fit_states.remove(&view);
+                    self.fit_carries.remove(&view);
+                } else if !reset {
+                    self.fit_states.insert(view, state);
+                }
+                None
+            }
+        }
+    }
+
+    pub(super) fn prune_fit_maps(&mut self) {
+        let kernel = self.runner.kernel();
+        self.fit_states.retain(|id, _| kernel.node(*id).is_some());
+        self.fit_carries.retain(|id, _| kernel.node(*id).is_some());
+    }
+
     /// Several subtrees' containing blocks (`None` takes one back) under one
     /// layout: each root's frame comes back in its block's space, with the
     /// block's used size.
@@ -97,6 +170,7 @@ impl<D: DataSource> Host<D> {
         self.set_claims(
             &[],
             blocks,
+            &[],
             &[],
             &[],
             &[],
@@ -129,29 +203,42 @@ impl<D: DataSource> Host<D> {
         restyles: &[(ViewId, Restyle)],
         locals: &[(Option<ViewId>, Option<[f32; 4]>)],
         shown: &[(ViewId, BlockShown)],
+        in_place: &[(ViewId, bool)],
         owners: OwnerReports,
     ) -> String {
         if let Some(why) = self.refused_report(&owners) {
-            return self.finish(crate::batch::Batch::new(), Some(why));
+            return self.refuse_call(why);
         }
         self.presence.unauthored = true;
-        let mut local_layout = false;
+        let (mut local_layout, mut released) = (false, false);
         let mut error = None;
+        // Which stacks show the route above their root in place, read by the next commit; a stack said off lays out
+        // its route that waits (`Kernel::set_stack_in_place`). A stack gone since is passed over.
+        for &(root, on) in in_place {
+            released |= self
+                .runner
+                .kernel_mut()
+                .set_stack_in_place(root, on)
+                .unwrap_or(false);
+        }
+        // A claim inside a subtree that waits for its block (a route shown in place: the insets it borrows arriving,
+        // its header lifted into the bar) moves nothing until the block lays the subtree out
+        let waits = |host: &Self, view: ViewId| host.runner.kernel().inside_pending(view);
         for &(view, insets) in locals {
             let set = match view {
                 Some(view) => self.runner.kernel_mut().set_local_insets(view, insets),
                 None => self.runner.kernel_mut().set_root_local_insets(insets),
             };
             match set {
-                Ok(owed) => local_layout |= owed,
+                Ok(owed) => local_layout |= owed && !view.is_some_and(|v| waits(self, v)),
                 Err(e) => drop(error.get_or_insert(format!("local insets: {e:?}"))),
             }
         }
+        let moving = covers.iter().any(|&(view, _)| !waits(self, view));
         let mut needs_layout = local_layout
-            || !(covers.is_empty()
-                && blocks.is_empty()
-                && margins.is_empty()
-                && list_margins.is_empty());
+            || released
+            || moving
+            || !(blocks.is_empty() && margins.is_empty() && list_margins.is_empty());
         if needs_layout {
             self.height_targets_dirty = true;
         }
@@ -197,7 +284,9 @@ impl<D: DataSource> Host<D> {
             self.runner.kernel_mut().set_host_block_shown(view, how);
         }
         error = error.or(blocked);
-        needs_layout |= owed;
+        // A report that changed what a layout measures brings the geometry facts current in the
+        // same pass, though no style owes the layout (LLP 1123 D6)
+        needs_layout |= owed || self.runner.kernel().facts_await_layout();
         for &(view, list) in margins {
             if let Err(e) = self.runner.kernel_mut().set_grouped_margins(view, list) {
                 error.get_or_insert(format!("grouped margins: {e:?}"));
@@ -243,6 +332,11 @@ impl<D: DataSource> Host<D> {
         let mut refused = Vec::new();
         for &(view, block) in blocks {
             let captured = self.native_captured_id(view);
+            if block.is_none() {
+                self.fit_states.remove(&view);
+                self.fit_carries.remove(&view);
+                let _ = self.runner.kernel_mut().set_fit_unsettled(view, false);
+            }
             match self.runner.kernel_mut().set_host_block(view, block) {
                 // Its frame is in another space now: sent whatever it is.
                 Ok(()) => self.queue_layout(view),
@@ -297,11 +391,43 @@ impl<D: DataSource> Host<D> {
                 Err(e) => drop(error.get_or_insert(format!("session update: {e:?}"))),
             }
         }
+        for (view, unsettled) in owners.fit_unsettled {
+            if refused.contains(&view) {
+                continue;
+            }
+            if let Err(e) = self.runner.kernel_mut().set_fit_unsettled(view, unsettled) {
+                if !matches!(e, KernelError::Layout(LayoutError::UnknownView(_))) {
+                    error.get_or_insert(format!("fit unsettled: {e:?}"));
+                }
+            }
+        }
+        // Adopt carried trial inputs after `update_owner` so band invalidation does not clear them (D7).
+        for (view, adopt) in owners.fit_adopts {
+            if refused.contains(&view) {
+                continue;
+            }
+            self.fit_states.remove(&view);
+            if adopt {
+                if let Some(carry) = self.fit_carries.remove(&view) {
+                    owed |= self.runner.kernel_mut().adopt_fit(carry);
+                }
+            } else {
+                self.fit_carries.remove(&view);
+            }
+        }
         if owed {
             self.presence.unauthored = true;
             self.height_targets_dirty = true;
         }
         (error, owed)
+    }
+
+    /// The batch of a call refused before it changed anything, which says so: the host sends what the call carried
+    /// again (LLP 1123 D2).
+    pub(super) fn refuse_call(&mut self, why: String) -> String {
+        let mut batch = crate::batch::Batch::new();
+        batch.refused = true;
+        self.finish(batch, Some(why))
     }
 
     /// Why a call carrying `owners` is refused before it changes anything,

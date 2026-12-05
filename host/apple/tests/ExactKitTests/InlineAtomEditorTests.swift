@@ -132,7 +132,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
         node.props["atoms"] = kinds
         node.props["atomFaces"] = face
         node.handlers = ["input", "atompress"]
-        node.applyTextArea()
+        node.applyTextArea(value: node.props["value"])
         node.layoutTextArea()
         let window = NSWindow(contentRect: node.frame, styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -291,7 +291,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
         node.props["atoms"] = kinds
         node.props["atomFaces"] = faces
         node.handlers = ["input", "atompress"]
-        node.applyTextArea()
+        node.applyTextArea(value: node.props["value"])
         node.layoutTextArea()
         let f = node.textArea as! TextArea
         node.restyleMarkup()
@@ -677,7 +677,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
             let (node, f, window) = editor(faces: iconFace(direction))
             defer { window.close() }
             node.props["paragraphDirs"] = "rtl"
-            node.applyTextArea()
+            node.applyTextArea(value: nil)
             let manager = try XCTUnwrap(f.textLayoutManager)
             var drawn: (AtomAttachment, [NSAttributedString.Key: Any])?
             manager.enumerateTextLayoutFragments(from: manager.documentRange.location, options: [.ensuresLayout]) { fragment in
@@ -806,7 +806,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
     }
 
     func testTheTooltipIsAskedOfTheTextViewAndFollowsARewrap() throws {
-        let (_, f, window) = editor("Ask about this long line of words before it " + cite + " now")
+        let (node, f, window) = editor("Ask about this long line of words before it " + cite + " now")
         defer { window.close() }
         let element = try XCTUnwrap(f.atomElements.first)
         let old = try XCTUnwrap(f.atomFrames().first).frame
@@ -814,7 +814,8 @@ final class InlineAtomEditorMacTests: XCTestCase {
         XCTAssertEqual(tip(CGPoint(x: old.midX, y: old.midY)), "The quoted passage")
         XCTAssertEqual(tip(CGPoint(x: old.maxX + 40, y: old.midY)), "", "beside it, no tooltip")
         // A narrower width rewraps the line: the pill moves, the tooltip with it.
-        f.setFrameSize(NSSize(width: 160, height: f.frame.height))
+        node.frame.size.width = 160
+        node.layoutTextArea()
         let moved = try XCTUnwrap(f.atomFrames().first).frame
         XCTAssertNotEqual(moved.origin, old.origin, "rewrapped")
         XCTAssertEqual(tip(CGPoint(x: moved.midX, y: moved.midY)), "The quoted passage")
@@ -844,7 +845,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
         defer { window.close() }
         XCTAssertEqual(f.atomElements.count, 1)
         node.props["markup"] = nil
-        node.applyTextArea()
+        node.applyTextArea(value: nil)
         XCTAssertNil(f.markup)
         XCTAssertTrue(f.atomElements.isEmpty, "no element for an atom that is not drawn")
         XCTAssertEqual(f.view(f, stringForToolTip: 0, point: .zero, userData: nil), "")
@@ -889,7 +890,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
         window.makeFirstResponder(nil)
         f.setSelectedRange(NSRange(location: 0, length: 0))
         node.props["disabled"] = "true"
-        node.applyTextArea()
+        node.applyTextArea(value: nil)
         XCTAssertFalse(f.pressAtom(atomRange))
         XCTAssertFalse(staleElement.accessibilityPerformPress())
         XCTAssertFalse(window.firstResponder === f)
@@ -897,7 +898,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
 
         node.props["disabled"] = nil
         node.props["inert"] = "true"
-        node.applyTextArea()
+        node.applyTextArea(value: nil)
         presenter.inputGates.refresh([node])
         XCTAssertFalse(f.isSelectable, "inert clears isSelectable on macOS")
         XCTAssertFalse(f.pressAtom(atomRange))
@@ -907,13 +908,13 @@ final class InlineAtomEditorMacTests: XCTestCase {
         // Synchronous focus handler clearing the value must not throw NSRangeException.
         node.props["inert"] = nil
         node.handlers.insert("focus")
-        node.applyTextArea()
+        node.applyTextArea(value: nil)
         presenter.inputGates.refresh([node])
         XCTAssertTrue(f.isSelectable)
         presenter.onFocus = { [weak node] id in
             guard id == 3, let node else { return }
             node.props["value"] = ""
-            node.applyTextArea()
+            node.applyTextArea(value: node.props["value"])
         }
         XCTAssertFalse(f.pressAtom(atomRange))
 
@@ -1251,7 +1252,7 @@ final class InlineAtomReaderTests: XCTestCase {
         XCTAssertEqual(drawn.first { $0.href.hasPrefix(MarkupRuns.atomScheme) }?.text, "\u{202F}\u{2066}A\u{00A0}quote\u{00A0}40%\u{2069}\u{202F}")
         let node = NodeView(id: 2, kind: "text", presenter: Presenter())
         node.props = ["text": source, "markup": "markdown", "atoms": kinds, "atomFaces": named]
-        XCTAssertEqual(node.accessibleText, "Ask Image attachment, quote now")
+        XCTAssertEqual(node.spokenContent, "Ask Image attachment, quote now")
         node.updateTextAccessibility()
         #if os(macOS)
         XCTAssertEqual(node.accessibilityLabel(), "Ask Image attachment, quote now", "its element reads it so, not its source")
@@ -1259,7 +1260,7 @@ final class InlineAtomReaderTests: XCTestCase {
         XCTAssertEqual(node.accessibilityLabel, "Ask Image attachment, quote now", "its element reads it so, not its source")
         #endif
         node.props["atomFaces"] = faces
-        XCTAssertEqual(node.accessibleText, "Ask A quote now", "without one, its label")
+        XCTAssertEqual(node.spokenContent, "Ask A quote now", "without one, its label")
     }
 
     /// A face's paint is drawn over its kind's, for the appearance drawn in;

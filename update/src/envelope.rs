@@ -48,7 +48,7 @@
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv6Addr;
 // Both packages are publish=false and consumed by workspace path; vendoring
 // Exact requires the workspace tree. Share this leaf rule without linking the
 // plan VM into the update store or adding a crate for a filename predicate.
@@ -102,11 +102,20 @@ pub fn canonical_bytes(envelope_json: &str) -> Result<Vec<u8>, String> {
     let object = value
         .as_object()
         .ok_or_else(|| "the envelope is not a JSON object".to_string())?;
+    canonical_head(object).map(String::into_bytes)
+}
+
+fn canonical_head(object: &serde_json::Map<String, serde_json::Value>) -> Result<String, String> {
     let mut without = object.clone();
     without.remove("signature");
+    canonical_value(&serde_json::Value::Object(without))
+}
+
+/// Encode a JSON value in the envelope's canonical representation.
+pub fn canonical_value(value: &serde_json::Value) -> Result<String, String> {
     let mut out = String::new();
-    canonical(&serde_json::Value::Object(without), &mut out)?;
-    Ok(out.into_bytes())
+    canonical(value, &mut out)?;
+    Ok(out)
 }
 
 /// One value, canonically: sorted keys, no whitespace, integers only.
@@ -316,9 +325,8 @@ impl Envelope {
     /// Refuses: a body over [`MAX_ENVELOPE_BYTES`], anything that is not UTF-8
     /// JSON, an `exact` major this crate does not know, a missing or malformed
     /// `app.id`, `plan`, or `stream`, an asset index over
-    /// [`MAX_ASSET_INDEX_BYTES`], and a non-integer number anywhere (the
-    /// canonical-bytes rule). The index itself is read by
-    /// [`Envelope::read_index`].
+    /// [`MAX_ASSET_INDEX_BYTES`], and a non-integer number in the signed body.
+    /// The index itself is read by [`Envelope::read_index`].
     ///
     /// [`MAX_ENVELOPE_BYTES`]: crate::MAX_ENVELOPE_BYTES
     /// [`MAX_ASSET_INDEX_BYTES`]: crate::MAX_ASSET_INDEX_BYTES
@@ -332,15 +340,12 @@ impl Envelope {
         }
         let text =
             std::str::from_utf8(raw).map_err(|e| format!("the envelope is not UTF-8: {e}"))?;
-        // Canonicalizing here is the parse's own check that the head can be
-        // signed and verified at all: it refuses a non-integer number before
-        // anything downstream depends on the bytes.
-        let canonical = canonical_bytes(text)?;
         let value: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("the envelope is not JSON: {e}"))?;
         let root = value
             .as_object()
             .ok_or_else(|| "the envelope is not a JSON object".to_string())?;
+        let canonical = canonical_head(root)?;
         let major = root
             .get("exact")
             .and_then(|v| v.as_u64())
@@ -463,7 +468,7 @@ impl Envelope {
         };
         Ok(Envelope {
             raw: raw.to_vec(),
-            digest: sha256_hex(&canonical),
+            digest: sha256_hex(canonical.as_bytes()),
             app_id,
             app_name: app.get("name").and_then(|v| v.as_str()).map(str::to_string),
             plan,
@@ -587,6 +592,41 @@ impl Envelope {
         }
         self.assets = Some(assets);
         self.plans = plans;
+        Ok(())
+    }
+
+    /// Check that the envelope names the binary's update stream (LLP 1030 D3a).
+    pub fn validate_stream(
+        &self,
+        app: &str,
+        channel: &str,
+        compatibility_id: &str,
+    ) -> Result<(), String> {
+        if self.app_id != app {
+            return Err(format!(
+                "the head is for {}; this binary is {app}",
+                self.app_id
+            ));
+        }
+        if let Some(declared) = &self.stream.app {
+            if declared != app {
+                return Err(format!(
+                    "the head's stream is for {declared}; this binary is {app}"
+                ));
+            }
+        }
+        if self.stream.compatibility_id != compatibility_id {
+            return Err(format!(
+                "the head is for cohort {}; this binary is {compatibility_id}",
+                self.stream.compatibility_id
+            ));
+        }
+        if self.stream.channel != channel {
+            return Err(format!(
+                "the head is for channel {}; this binary is {channel}",
+                self.stream.channel
+            ));
+        }
         Ok(())
     }
 
@@ -897,8 +937,8 @@ fn parse_http_url<'a>(text: &'a str, what: &str) -> Result<HttpUrl<'a>, String> 
             Some(port) => parse_port(port, what, text)?,
             None => default_port(scheme),
         };
-        let host = match ipv4_host(raw_host) {
-            Ok(Some(address)) => {
+        let host = match url::Host::parse(raw_host) {
+            Ok(url::Host::Ipv4(address)) => {
                 let normalized = address.to_string();
                 if normalized != raw_host {
                     // The transport must request the same address the origin check used.
@@ -907,8 +947,17 @@ fn parse_http_url<'a>(text: &'a str, what: &str) -> Result<HttpUrl<'a>, String> 
                 }
                 normalized
             }
-            Ok(None) => raw_host.to_ascii_lowercase(),
-            Err(()) => return Err(format!("{what} {text} has an invalid host")),
+            Ok(url::Host::Domain(domain)) => {
+                if !raw_host.eq_ignore_ascii_case(&domain) {
+                    // The transport must request the same ASCII host the origin check used.
+                    request_authority =
+                        Cow::Owned(format!("{domain}{}", &authority[raw_host.len()..]));
+                }
+                domain
+            }
+            Ok(url::Host::Ipv6(_)) | Err(_) => {
+                return Err(format!("{what} {text} has an invalid host"));
+            }
         };
         (host, port)
     };
@@ -929,64 +978,6 @@ fn parse_http_url<'a>(text: &'a str, what: &str) -> Result<HttpUrl<'a>, String> 
     })
 }
 
-/// The [URL Standard](https://url.spec.whatwg.org/#concept-ipv4-parser) accepts
-/// short, octal and hexadecimal IPv4 addresses. A host with a numeric suffix
-/// must parse as an IPv4 address.
-fn ipv4_host(host: &str) -> Result<Option<Ipv4Addr>, ()> {
-    let host = decoded_host(host)?;
-    let mut parts = host.strip_suffix('.').unwrap_or(&host).rsplit('.');
-    let tail = parts.next().unwrap_or_default();
-    let hex = tail.strip_prefix("0x").or_else(|| tail.strip_prefix("0X"));
-    let numeric = !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
-        || hex.is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    if !numeric {
-        return Ok(None);
-    }
-    let count = parts.clone().count();
-    let mut address = ipv4_number(tail).ok_or(())?;
-    if count > 3 || address > u32::MAX >> (count * 8) {
-        return Err(());
-    }
-    for (index, part) in parts.enumerate() {
-        let byte = ipv4_number(part)
-            .and_then(|value| u8::try_from(value).ok())
-            .ok_or(())?;
-        address |= u32::from(byte) << ((4 - count + index) * 8);
-    }
-    Ok(Some(Ipv4Addr::from(address)))
-}
-
-fn ipv4_number(part: &str) -> Option<u32> {
-    let (digits, radix) = match part.as_bytes() {
-        [] => return None,
-        [b'0', b'x' | b'X', ..] => (&part[2..], 16),
-        [b'0', _, ..] => (&part[1..], 8),
-        _ => (part, 10),
-    };
-    digits.chars().try_fold(0u32, |value, digit| {
-        value
-            .checked_mul(radix)?
-            .checked_add(digit.to_digit(radix)?)
-    })
-}
-
-fn decoded_host(host: &str) -> Result<Cow<'_, str>, ()> {
-    if !host.contains('%') {
-        return Ok(Cow::Borrowed(host));
-    }
-    let mut bytes = host.bytes();
-    let mut decoded = Vec::with_capacity(host.len());
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let mut digit = || bytes.next().and_then(|byte| char::from(byte).to_digit(16));
-            decoded.push((digit().ok_or(())? * 16 + digit().ok_or(())?) as u8);
-        } else {
-            decoded.push(byte);
-        }
-    }
-    String::from_utf8(decoded).map(Cow::Owned).map_err(|_| ())
-}
-
 fn default_port(scheme: &str) -> u16 {
     if scheme == "https" {
         443
@@ -996,8 +987,8 @@ fn default_port(scheme: &str) -> u16 {
 }
 
 fn parse_port(port: &str, what: &str, text: &str) -> Result<u16, String> {
-    if port.is_empty() {
-        return Err(format!("{what} {text} has an empty port"));
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{what} {text} has an invalid port"));
     }
     port.parse::<u16>()
         .map_err(|_| format!("{what} {text} has an invalid port"))
@@ -1118,6 +1109,88 @@ mod url_tests {
         for host in ["127.2", "127.1:81", "127.0.0.256", "0x100000000", "127.08"] {
             assert!(resolve_url(canonical, &format!("http://{host}/receipt")).is_err());
         }
+    }
+
+    #[test]
+    fn equivalent_idn_hosts_share_an_ascii_origin() {
+        let ascii = "https://xn--caf-dma.example/receipt";
+        let unicode_head = "https://caf\u{00e9}.example/head";
+        let ascii_head = "https://xn--caf-dma.example/head";
+        for host in [
+            "caf\u{00e9}.example",
+            "CAF\u{00c9}.example",
+            "caf%c3%a9.example",
+            "cafe\u{0301}.example",
+            "caf\u{00e9}\u{3002}example",
+            "xn--caf-dma.example",
+        ] {
+            let candidate = format!("https://{host}/receipt");
+            assert_eq!(
+                resolve_url(unicode_head, &candidate).as_deref(),
+                Ok(ascii),
+                "{candidate} against {unicode_head}"
+            );
+            assert_eq!(
+                resolve_url(ascii_head, &candidate).as_deref(),
+                Ok(ascii),
+                "{candidate} against {ascii_head}"
+            );
+            assert_eq!(
+                resolve_url(&format!("https://{host}/head"), "./receipt").as_deref(),
+                Ok(ascii),
+                "relative against {host}"
+            );
+        }
+        assert_eq!(
+            resolve_url(unicode_head, "https://xn--caf-dma.example:443/receipt").as_deref(),
+            Ok("https://xn--caf-dma.example:443/receipt")
+        );
+        assert_eq!(
+            resolve_url(ascii_head, "//caf\u{00e9}.example/receipt").as_deref(),
+            Ok(ascii)
+        );
+        // Non-transitional UTS #46 matches WHATWG URL (`ß` stays `ß`, not `ss`).
+        assert_eq!(
+            resolve_url(
+                "https://stra\u{00df}e.example/head",
+                "https://xn--strae-oqa.example/receipt"
+            )
+            .as_deref(),
+            Ok("https://xn--strae-oqa.example/receipt")
+        );
+        assert!(resolve_url(
+            "https://stra\u{00df}e.example/head",
+            "https://strasse.example/receipt"
+        )
+        .is_err());
+        // Trailing dots are preserved as distinct origins in WHATWG URL.
+        assert_eq!(
+            resolve_url(
+                "https://caf\u{00e9}.example./head",
+                "https://xn--caf-dma.example./receipt"
+            )
+            .as_deref(),
+            Ok("https://xn--caf-dma.example./receipt")
+        );
+        for refused in [
+            "https://cafe.example/receipt",
+            "https://xn--caf-dma.example./receipt",
+            "https://xn--caf-dma.example:444/receipt",
+            "http://xn--caf-dma.example/receipt",
+            "https://user@caf\u{00e9}.example/receipt",
+            "https://xn--bad-.example/receipt",
+            "https://caf\u{00e9}\u{00a0}.example/receipt",
+            "https://a%2fb.example/receipt",
+            "https://a%3ab.example/receipt",
+            "https://xn--caf-dma.example:/receipt",
+            "https://xn--caf-dma.example:+443/receipt",
+        ] {
+            assert!(
+                resolve_url(unicode_head, refused).is_err(),
+                "unexpectedly admitted: {refused}"
+            );
+        }
+        assert!(resolve_url("https://xn--bad-.example/head", "./receipt").is_err());
     }
 
     #[test]

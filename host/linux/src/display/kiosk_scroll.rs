@@ -302,7 +302,7 @@ mod tests {
             let mut pointer = super::super::pointer::Pointer::new(at);
             pointer.scroll = Some(scroll);
             let mut send = |p: &mut Presenter<()>, event, now| {
-                super::super::pointer::dispatch(p, &mut pointer, (400., 500.), 1., event, now)
+                super::super::pointer::dispatch(p, &mut pointer, ((400., 500.), 1.), event, now)
                     .unwrap();
             };
             send(&mut p, InputEvent::TouchDown, 0.);

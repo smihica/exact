@@ -7,12 +7,12 @@ import { test, expect } from 'bun:test';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { builtFile } from './content-names.mjs';
 import { engagement, whenRendered } from '../web/engagement.js';
-import { agentParameters } from '../web/navigation/agent-parameters.js';
+import { agentParameters, editQuery } from '../web/agent-parameters.js';
 
 test('relaunch reloads the browser document and keeps committed storage', async () => {
   const server = Bun.serve({ port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
-    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = globalThis.testDevelopment ? \"fixture\" : null; export const Kept = () => globalThis.testKey ?? \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
+    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = globalThis.testDevelopment ? \"fixture\" : null; export const statePrefix = () => globalThis.testKey ?? \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
     if (path === '/commands.js') return new Response(Bun.file(new URL('./commands.js', import.meta.url)));
     if (path === '/frame-messages.js') return new Response(Bun.file(new URL('../web/frame-messages.js', import.meta.url)));
     if (path === '/navigation.js') return new Response(hostFixtureFile(new URL('../web/navigation.js', import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
@@ -55,7 +55,7 @@ test('relaunch reloads the browser document and keeps committed storage', async 
 test("a prompt's Return commits its field, then presses its action", async () => {
   const server = Bun.serve({ port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
-    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = globalThis.testDevelopment ? \"fixture\" : null; export const Kept = () => globalThis.testKey ?? \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
+    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = globalThis.testDevelopment ? \"fixture\" : null; export const statePrefix = () => globalThis.testKey ?? \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
     if (path === '/commands.js') return new Response(Bun.file(new URL('./commands.js', import.meta.url)));
     if (path === '/frame-messages.js') return new Response(Bun.file(new URL('../web/frame-messages.js', import.meta.url)));
     if (path === '/navigation.js') return new Response(hostFixtureFile(new URL('../web/navigation.js', import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
@@ -119,7 +119,7 @@ test("a prompt's Return commits its field, then presses its action", async () =>
 test('openURL opens a declared scheme, refuses the rest, and journals under the agent', async () => {
   const server = Bun.serve({ port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
-    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = globalThis.testDevelopment ? \"fixture\" : null; export const Kept = () => globalThis.testKey ?? \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
+    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = globalThis.testDevelopment ? \"fixture\" : null; export const statePrefix = () => globalThis.testKey ?? \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
     for (const [name, file] of [['commands.js', './commands.js'], ['frame-messages.js', '../web/frame-messages.js'], ['navigation.js', '../web/navigation.js'], ['prompt-glue.js', '../web/prompt-glue.js'], ['alert-message.js', '../web/alert-message.js'], ['menu-rows.js', '../web/menu-rows.js']]) {
       if (path === `/${name}`) return new Response(hostFixtureFile(new URL(file, import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
     }
@@ -165,11 +165,78 @@ test('openURL opens a declared scheme, refuses the rest, and journals under the 
   }
 }, 30000);
 
+test('openURL target="_self" navigates via assign, refuses non-http(s), journals origin only under the agent, and preserves Back', async () => {
+  const server = Bun.serve({ port: 0, fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = globalThis.testDevelopment ? "fixture" : null; export const statePrefix = () => globalThis.testKey ?? "exact.state.";', { headers: { 'content-type': 'text/javascript' } });
+    for (const [name, file] of [['commands.js', './commands.js'], ['frame-messages.js', '../web/frame-messages.js'], ['navigation.js', '../web/navigation.js'], ['prompt-glue.js', '../web/prompt-glue.js'], ['alert-message.js', '../web/alert-message.js'], ['menu-rows.js', '../web/menu-rows.js']]) {
+      if (path === `/${name}`) return new Response(hostFixtureFile(new URL(file, import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
+    }
+    if (path === '/checkout') return new Response('<main id="landed">checkout ok</main>', { headers: { 'content-type': 'text/html' } });
+    if (path === '/real') return new Response(`<main id="start">start</main><script type="module">
+        import { openURL } from '/commands.js';
+        globalThis.go = openURL(() => {}, () => false);
+      </script>`, { headers: { 'content-type': 'text/html' } });
+    return new Response(`<script type="module">
+        import { openURL } from '/commands.js';
+        globalThis.exact = { openSchemes: ['vscode'] };
+        const opened = [], assigned = [], said = [], heard = [];
+        window.open = (url) => { opened.push(url); };
+        const page = openURL(line => said.push(line), () => false, url => assigned.push(url));
+        const agent = openURL(line => said.push(line), () => true, url => assigned.push(url));
+        const asked = document.body.appendChild(document.createElement('div'));
+        asked.id = 'asked';
+        asked.addEventListener('change', e => heard.push(e.detail));
+        page('https://checkout.example.com/pay?secret=tok1', 'asked', '_self');
+        page('http://checkout.example.com/step', null, '_self');
+        page('https://blank.example.com/ok', null, '_blank');
+        for (const bad of ['mailto:a@b.com?secret=tok2', 'tel:+15551234', 'vscode://file/a?secret=tok3', 'javascript:alert(1)', 'app-settings:', '/relative?secret=tok4']) {
+          page(bad, 'asked', '_self');
+        }
+        agent('https://checkout.example.com/pay?secret=tok5', 'asked', '_self');
+        await new Promise(r => setTimeout(r));
+        globalThis.result = { opened, assigned, said, heard };
+      </script>`, { headers: { 'content-type': 'text/html' } });
+  } });
+  let browser;
+  try {
+    browser = await suiteBrowser();
+    const page = await browser.newPage();
+    await page.goto(server.url.href);
+    await page.waitForFunction(() => globalThis.result);
+    const { opened, assigned, said, heard } = await page.evaluate(() => globalThis.result);
+    expect(assigned).toEqual(['https://checkout.example.com/pay?secret=tok1', 'http://checkout.example.com/step']);
+    expect(opened).toEqual(['https://blank.example.com/ok']);
+    expect(heard).toEqual(['opened', 'failed', 'failed', 'failed', 'failed', 'failed', 'failed', 'opened']);
+    expect(said[0]).toContain('mailto: is not an absolute http or https URL (target="_self")');
+    expect(said[1]).toContain('tel: is not an absolute http or https URL (target="_self")');
+    expect(said[2]).toContain('vscode: is not an absolute http or https URL (target="_self")');
+    expect(said[3]).toContain('javascript: is not an absolute http or https URL (target="_self")');
+    expect(said[4]).toContain('app-settings:');
+    expect(said[5]).toContain('a URL with no scheme is not an absolute http or https URL (target="_self")');
+    expect(said[6]).toBe('openURL _self https://checkout.example.com (journaled, not navigated under the agent)');
+    expect(said.filter(line => line.includes('tok'))).toEqual([]);
+    // Real browser location.assign + Back returns to the app.
+    await page.goto(`${server.url.href}real`);
+    await page.waitForFunction(() => typeof globalThis.go === 'function');
+    await Promise.all([
+      page.waitForURL(`${server.url.href}checkout`),
+      page.evaluate((dest) => globalThis.go(dest, null, '_self'), `${server.url.href}checkout`),
+    ]);
+    expect(await page.textContent('#landed')).toBe('checkout ok');
+    await Promise.all([page.waitForURL(`${server.url.href}real`), page.goBack()]);
+    expect(await page.textContent('#start')).toBe('start');
+  } finally {
+    await browser?.close();
+    server.stop(true);
+  }
+}, 30000);
+
 // A page cannot open the browser's developer tools (LLP 1020.002 D11): `openDevTools(id)` is refused in the journal.
 test('openDevTools is refused on the web', async () => {
   const server = Bun.serve({ port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
-    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = globalThis.testDevelopment ? \"fixture\" : null; export const Kept = () => globalThis.testKey ?? \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
+    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = globalThis.testDevelopment ? \"fixture\" : null; export const statePrefix = () => globalThis.testKey ?? \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
     for (const [name, file] of [['commands.js', './commands.js'], ['frame-messages.js', '../web/frame-messages.js'], ['navigation.js', '../web/navigation.js'], ['prompt-glue.js', '../web/prompt-glue.js'], ['alert-message.js', '../web/alert-message.js'], ['menu-rows.js', '../web/menu-rows.js']]) {
       if (path === `/${name}`) return new Response(hostFixtureFile(new URL(file, import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
     }
@@ -197,7 +264,7 @@ test('openDevTools is refused on the web', async () => {
 test('the trace commands are refused in the journal', async () => {
   const server = Bun.serve({ port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
-    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = globalThis.testDevelopment ? \"fixture\" : null; export const Kept = () => globalThis.testKey ?? \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
+    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = globalThis.testDevelopment ? \"fixture\" : null; export const statePrefix = () => globalThis.testKey ?? \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
     for (const [name, file] of [['commands.js', './commands.js'], ['frame-messages.js', '../web/frame-messages.js'], ['navigation.js', '../web/navigation.js'], ['prompt-glue.js', '../web/prompt-glue.js'], ['alert-message.js', '../web/alert-message.js'], ['menu-rows.js', '../web/menu-rows.js']]) {
       if (path === `/${name}`) return new Response(hostFixtureFile(new URL(file, import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
     }
@@ -233,13 +300,13 @@ test.each([false, true])('a saved scheme waits beneath a grid copy pin (wasm: %s
   const boot = glueDeclarations(source('../web/wasm/boot.js'), ['bootNow', 'reportColors']);
   const client = glueNode(source('./dev.mjs'), n => n.type === 'VariableDeclarator' && n.id.name === 'client' && n.init);
   const boundary = glueNode(source('./dev.mjs'), n => n.type === 'FunctionDeclaration' && n.id.name === 'replacementBoundary' && n);
-  const script = new Function('INSPECT_EVENTS', 'replacementBoundary', 'engagement', 'agentParameters', 'whenRendered',
-    `return (${client})(0, null, {epoch: 'fixture'})`)([], boundary, engagement, agentParameters, whenRendered)
+  const script = new Function('INSPECT_EVENTS', 'replacementBoundary', 'engagement', 'agentParameters', 'editQuery', 'whenRendered',
+    `return (${client})(0, null, {epoch: 'fixture'})`)([], boundary, engagement, agentParameters, editQuery, whenRendered)
     .replace(/^<script>|<\/script>$/g, '');
   const pin = glueNode(wasm ? source('../web/dev.js') : script, n => n.type === 'VariableDeclarator' && n.id.name === 'pin' && n.init);
   const server = Bun.serve({ port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
-    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = \"fixture\"; export const Kept = () => \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
+    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = \"fixture\"; export const statePrefix = () => \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
     if (path === '/') return new Response('<iframe name="exact-copy-1" src="/copy"></iframe>', { headers: { 'content-type': 'text/html' } });
     for (const [name, file] of [['commands.js', './commands.js'], ['frame-messages.js', '../web/frame-messages.js'], ['navigation.js', '../web/navigation.js'], ['prompt-glue.js', '../web/prompt-glue.js'], ['alert-message.js', '../web/alert-message.js'], ['menu-rows.js', '../web/menu-rows.js']]) {
       if (path === `/${name}`) return new Response(hostFixtureFile(new URL(file, import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
@@ -259,7 +326,7 @@ test.each([false, true])('a saved scheme waits beneath a grid copy pin (wasm: %s
       let choose;
       if (wasm) {
         const noop = () => {}, services = {
-          root: document.body, AGENT_ADMITTED: true, agentMode: false,
+          root: document.body, AGENT_ADMITTED: true, HAS_PACKAGE_VIEWS: false, agentMode: false,
           bootAttempt: 0, incarnation: 0, devAssets: null,
           memory: { buffer: new ArrayBuffer(128) },
           wasm: { exact_in: () => 0, exact_plan_fonts: () => '[]', exact_set_screen_reader: noop, exact_boot_plan: () => JSON.stringify({
@@ -343,7 +410,7 @@ component App
     expect(built.status, built.stdout + built.stderr).toBe(0);
     server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
       const path = new URL(request.url).pathname;
-    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = \"fixture\"; export const Kept = () => \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
+    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = \"fixture\"; export const statePrefix = () => \"exact.state.\";', { headers: { 'content-type': 'text/javascript' } });
       return new Response(Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1))), { headers: { 'cache-control': 'no-store' } });
     } });
     browser = await suiteBrowser();
@@ -395,7 +462,7 @@ component App
     };
     const dark = client ? 'rgb(16, 17, 18)' : 'rgb(0, 0, 0)', light = client ? 'rgb(241, 242, 243)' : 'rgb(255, 255, 255)';
     expect(await painted()).toBe(dark);
-    expect(await page.locator('meta[name=exact-scheme]').count()).toBe(1);
+    expect(await page.locator('meta[name=exact-scheme]').getAttribute('content')).toBe(key);
     expect(await page.locator('script').evaluateAll(nodes => nodes.filter(node => node.textContent.includes('meta[name=\"exact-scheme\"]')).length)).toBe(1);
     if (interaction) expect(loaded).toBe(false);
     const shot = await page.screenshot();
@@ -414,7 +481,7 @@ component App
       await page.evaluate(([key, value]) => localStorage.setItem(key, value), [key, value]);
       expect(await painted()).toBe(light);
     }
-    await page.evaluate(key => { localStorage.removeItem(key); localStorage.setItem(key.replace('exact.state.', 'exact.state.other-'), '"dark"'); }, key);
+    await page.evaluate(key => { localStorage.removeItem(key); localStorage.setItem('other-' + key, '"dark"'); }, key);
     expect(await painted()).toBe(light);
   } finally { await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
 }, 600000);
@@ -424,7 +491,7 @@ test.each([false, true])('named windows restore normally outside a development g
   const scheme = readFileSync(new URL('../web/scheme.js', import.meta.url), 'utf8');
   const server = Bun.serve({ port: 0, fetch(request) {
     const url = new URL(request.url);
-    if (url.pathname === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = null; export const Kept = () => "exact.state.";', { headers: { 'content-type': 'text/javascript' } });
+    if (url.pathname === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = null; export const statePrefix = () => "exact.state.";', { headers: { 'content-type': 'text/javascript' } });
     for (const [name, file] of [['commands.js', './commands.js'], ['frame-messages.js', '../web/frame-messages.js'], ['navigation.js', '../web/navigation.js'], ['prompt-glue.js', '../web/prompt-glue.js'], ['alert-message.js', '../web/alert-message.js'], ['menu-rows.js', '../web/menu-rows.js']]) {
       if (url.pathname === `/${name}`) return new Response(hostFixtureFile(new URL(file, import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
     }
@@ -480,7 +547,8 @@ test('the development error shell restores the app scheme before its client', as
   const source = readFileSync(new URL('./dev.mjs', import.meta.url), 'utf8');
   const shell = glueNode(source, n => n.type === 'TemplateLiteral' && n.quasis[0]?.value.raw.startsWith('<!doctype html><meta charset="utf-8">') && n);
   const { schemeHead } = await import('../web/look.mjs');
-  const html = new Function('schemeHead', 'appDigest', 'realpathSync', 'app', 'client', 'seq', 'logicRevision', `return ${shell}`)(schemeHead, () => 'fixture', x => x, { dir: 'fixture' }, () => '', 0, null);
+  const { developmentStatePrefix } = await import('./glue.mjs');
+  const html = new Function('schemeHead', 'developmentStatePrefix', 'appDigest', 'realpathSync', 'app', 'client', 'seq', 'logicRevision', `return ${shell}`)(schemeHead, developmentStatePrefix, () => 'fixture', x => x, { dir: 'fixture' }, () => '', 0, null);
   const server = Bun.serve({ port: 0, fetch() { return new Response(html, { headers: { 'content-type': 'text/html' } }); } });
   const browser = await suiteBrowser();
   try {

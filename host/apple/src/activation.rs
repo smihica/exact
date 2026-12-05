@@ -3,8 +3,6 @@
 use super::*;
 use exact_kernel::CommitReceipt;
 
-const UNCHANGED: &str = "{\"ops\":[],\"unchanged\":true}";
-
 impl<D: DataSource> Host<D> {
     pub(crate) fn launch_store_pending(&self) -> bool {
         self.store_refresh_pending
@@ -35,8 +33,10 @@ impl<D: DataSource> Host<D> {
     /// Activate the source (a TypeScript module evaluates its top level
     /// here) without committing, so the presenter can run this on the owner
     /// thread while its own thread stays free, then commit with
-    /// `activate_data`. Does nothing once activated, or while the source is
-    /// still loading its image: `activate_data` answers pending then.
+    /// `activate_data`. A source this makes able to answer is held until
+    /// that commit (`Runner::hold_source`). Does nothing once activated, or
+    /// while the source is still loading its image: `activate_data` answers
+    /// pending then.
     pub fn prepare_data(&mut self) {
         if self.data_activated || self.source_prepared.is_some() {
             return;
@@ -44,8 +44,12 @@ impl<D: DataSource> Host<D> {
         if !matches!(self.runner.data_ref().preload(), Ok(true)) {
             return;
         }
-        self.source_prepared =
-            Some(Self::activate_source(self.runner.data()).map_err(|e| format!("{e:?}")));
+        let answered = self.runner.data_ref().ready();
+        let prepared = Self::activate_source(self.runner.data()).map_err(|e| format!("{e:?}"));
+        if !answered && prepared.is_ok() {
+            self.runner.hold_source();
+        }
+        self.source_prepared = Some(prepared);
     }
 
     /// Whether `prepare_data` evaluates a TypeScript module on this thread,
@@ -75,9 +79,12 @@ impl<D: DataSource> Host<D> {
         match self.runner.data_ref().preload() {
             Ok(false) => {
                 self.preload_wake.ask(self.runner.data_ref());
-                return "{\"ops\":[],\"pending\":true}".into();
+                return self.quiet_reply("\"pending\":true");
             }
-            Err(error) => return self.commit(&[], Some(format!("prepare data: {error:?}"))),
+            Err(error) => {
+                self.activation_failed = true;
+                return self.commit(&[], Some(format!("prepare data: {error:?}")));
+            }
             Ok(true) => {}
         }
         let activated = match self.source_prepared.take() {
@@ -85,8 +92,10 @@ impl<D: DataSource> Host<D> {
             None => Self::activate_source(self.runner.data()).map_err(|e| format!("{e:?}")),
         };
         if let Err(error) = activated {
+            self.activation_failed = true;
             return self.commit(&[], Some(format!("activate data: {error}")));
         }
+        self.activation_failed = false;
         self.data_activated = true;
         self.store_activation_pending = true;
         let mut changed = exact_runner::StoreChange::default();
@@ -125,7 +134,7 @@ impl<D: DataSource> Host<D> {
     /// An unchanged counter may retry just the kept names the cap omitted.
     pub(crate) fn refresh_store_after(&mut self, retry_only: bool) -> String {
         if self.secrets.is_none() {
-            return UNCHANGED.into();
+            return self.quiet_reply("\"unchanged\":true");
         }
         if !self.data_activated {
             self.store_refresh_pending = true;
@@ -165,6 +174,10 @@ impl<D: DataSource> Host<D> {
         // A name the disk still holds as it was when its write failed has no
         // peer write to adopt: the session keeps the value it still owes.
         for write in &self.pending_store_writes {
+            let unavailable = format!("{}{}", exact_runner::Store::UNAVAILABLE, write.name);
+            if read.values.iter().any(|(name, _)| name == &unavailable) {
+                continue;
+            }
             let held = read.values.iter().position(|(name, _)| name == &write.name);
             let on_disk = held.map(|i| &read.values[i].1);
             if self
@@ -188,6 +201,10 @@ impl<D: DataSource> Host<D> {
     fn store_read_finished(&mut self, read: crate::store::StoreRead) {
         // An accepted peer value supersedes the local value still owed to disk.
         self.pending_store_writes.retain(|write| {
+            let unavailable = format!("{}{}", exact_runner::Store::UNAVAILABLE, write.name);
+            if read.values.iter().any(|(name, _)| name == &unavailable) {
+                return true;
+            }
             let retained = read
                 .values
                 .iter()
@@ -225,7 +242,10 @@ impl<D: DataSource> Host<D> {
             } else {
                 ""
             };
-            return format!("{{\"ops\":[],\"unchanged\":true{stored},\"storeReadPending\":{},\"storeActivationPending\":{}}}", self.store_refresh_pending, self.store_activation_pending);
+            return self.quiet_reply(&format!(
+                "\"unchanged\":true{stored},\"storeReadPending\":{},\"storeActivationPending\":{}",
+                self.store_refresh_pending, self.store_activation_pending
+            ));
         }
         let mut batch = Batch::new();
         batch.store_status = Some((self.store_refresh_pending, self.store_activation_pending));
@@ -237,6 +257,24 @@ impl<D: DataSource> Host<D> {
             })
             .collect();
         self.commit_into(&receipts, error, batch)
+    }
+
+    /// Every non-busy reply states the session's next deadline; its absence
+    /// means the app has no timer.
+    fn quiet_reply(&self, fields: &str) -> String {
+        use std::fmt::Write as _;
+        debug_assert!(!fields.is_empty());
+        let deadline = self.route_overflow_due(self.runner.timer_due_ms());
+        let native = self
+            .runner
+            .uses_native_timers()
+            .then(|| self.runner.native_timers());
+        let mut out = String::with_capacity(fields.len() + 64);
+        out.push_str("{\"ops\":[],");
+        out.push_str(fields);
+        let timers = crate::batch::write_timer_schedule_json(&mut out, deadline, native.as_deref());
+        let _ = write!(out, ",\"timers\":{timers}}}");
+        out
     }
 }
 

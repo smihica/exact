@@ -521,7 +521,7 @@ fn app_side_writes_publish_without_reasking_a_time_varying_reader() {
     host.secrets = None;
     assert_eq!(
         host.refresh_store(),
-        "{\"ops\":[],\"unchanged\":true}",
+        "{\"ops\":[],\"unchanged\":true,\"timers\":false}",
         "an archive without I/O performs no commit"
     );
     struct UnboundWriter(bool);
@@ -711,6 +711,75 @@ impl DataSource for DeferredReader {
             value,
         )])))
     }
+}
+
+#[test]
+fn prepared_data_waits_for_activation_to_send_and_ask() {
+    let plan = contract::compile(
+        r#"
+shape Text
+  value: string
+component App
+  mutation saved as shape Text
+  derive name = match saved { case some(s) => s.value, case none => "" }
+  resource favourite = favourite(name) as shape Text
+  task save mount
+    after(1, save)
+  action save
+    send saved = save()
+  view
+    text favourite.value
+"#,
+    )
+    .unwrap()
+    .encode();
+    let asks = Arc::new(AtomicUsize::new(0));
+    let sends = Arc::new(AtomicUsize::new(0));
+    let (mut host, _) = Host::boot(
+        &plan,
+        DeferredReader {
+            ready: false,
+            later: false,
+            asks: asks.clone(),
+            sends: sends.clone(),
+            refused: true,
+        },
+        Box::new(MonospaceMeasurer::default()),
+        300.,
+        200.,
+    )
+    .unwrap();
+    let counts = || (sends.load(Ordering::SeqCst), asks.load(Ordering::SeqCst));
+
+    host.prepare_data();
+    assert!(host.runner.data_ref().ready());
+    host.advance(2.0);
+    assert_eq!(counts(), (0, 0), "sends and asks before activation");
+    host.activate_data();
+    assert_eq!(counts(), (1, 1), "sends and asks after activation");
+}
+
+#[test]
+fn a_source_that_answers_from_boot_is_asked_before_its_activation() {
+    let plan = contract::compile(
+        "shape Text\n  value: string\ncomponent App\n  mutation saved as shape Text\n  task save mount\n    after(1, save)\n  action save\n    send saved = save()\n  view\n    text \"x\"\n",
+    )
+    .unwrap()
+    .encode();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let source = DeferredReader {
+        ready: true,
+        later: false,
+        asks: Arc::default(),
+        sends: sends.clone(),
+        refused: true,
+    };
+    let measurer = Box::new(MonospaceMeasurer::default());
+    let (mut host, _) = Host::boot(&plan, source, measurer, 300., 200.).unwrap();
+
+    host.prepare_data();
+    host.advance(2.0);
+    assert_eq!(sends.load(Ordering::SeqCst), 1, "a Rust source is not held");
 }
 
 #[test]

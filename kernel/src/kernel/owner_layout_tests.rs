@@ -219,27 +219,99 @@ fn a_box_that_becomes_an_owner_in_the_same_block_moves_a_covered_boxs_bottom() {
 }
 
 #[test]
-fn an_owner_beside_a_scroller_leaves_it_the_covered_boxs_bottom() {
-    // 2, covered, holds the scroller 3 the platform insets at its bottom and the owner 4, laid
-    // out in its own block, out of 2's flow: in either order 3 is 2's last box in flow and
-    // takes its bottom clearance
-    for owner_last in [true, false] {
-        let mut k = Kernel::with_monospace();
-        k.set_owner_layout(true);
-        let mut ops = create(1..=4);
-        ops.push(style(1, &[(StyleId::Height, "844")]));
-        let scroll = [(StyleId::OverflowY, "scroll"), (StyleId::Height, "100")];
-        ops.push(style(3, &scroll));
-        let order: &[ViewId] = if owner_last { &[3, 4] } else { &[4, 3] };
-        ops.extend([children(1, &[2]), children(2, order)]);
-        ops.push(Op::AttachRoot { id: 1 });
-        k.apply(0, 1, &ops).unwrap();
-        k.set_host_cover(2, Some(HostCover::Edges(BAND))).unwrap();
-        k.set_host_block(4, Some(block())).unwrap();
-        k.set_host_cover(3, Some(HostCover::Inset([0.0, 34.0])))
-            .unwrap();
+fn a_box_in_its_own_block_beside_a_scroller_leaves_it_the_covered_boxs_bottom() {
+    // 2, covered, holds the scroller 3 the platform insets at its bottom and 4, which its host
+    // gives a block and so is out of 2's layout (`block.rs`), with the owner layout on or off: in
+    // either order 3 is 2's last box in flow and takes its bottom clearance, also where 4 gains
+    // its block after a layout, as a search's results do when UIKit's results controller takes
+    // them, and 2 keeps that clearance again once a last 4 gives its block back
+    for on in [true, false] {
+        for owner_last in [true, false] {
+            for later in [false, true] {
+                let mut k = Kernel::with_monospace();
+                k.set_owner_layout(on);
+                let mut ops = create(1..=4);
+                ops.push(style(1, &[(StyleId::Height, "844")]));
+                let scroll = [(StyleId::OverflowY, "scroll"), (StyleId::Height, "100")];
+                ops.push(style(3, &scroll));
+                let order: &[ViewId] = if owner_last { &[3, 4] } else { &[4, 3] };
+                ops.extend([children(1, &[2]), children(2, order)]);
+                ops.push(Op::AttachRoot { id: 1 });
+                k.apply(0, 1, &ops).unwrap();
+                k.set_host_cover(2, Some(HostCover::Edges(BAND))).unwrap();
+                k.set_host_cover(3, Some(HostCover::Inset([0.0, 34.0])))
+                    .unwrap();
+                let facts =
+                    format!("owner layout {on}, owner last {owner_last}, block later {later}");
+                if later {
+                    y(&mut k, 3);
+                    let kept = if owner_last { BAND[2] } else { 0.0 };
+                    assert_eq!(laid_padding(&k, 2)[2], kept, "{facts}, before the block");
+                }
+                k.set_host_block(4, Some(block())).unwrap();
+                y(&mut k, 3);
+                assert_eq!(laid_padding(&k, 2)[2], 0.0, "{facts}");
+                if owner_last {
+                    k.set_host_block(4, None).unwrap();
+                    y(&mut k, 3);
+                    assert_eq!(
+                        laid_padding(&k, 2)[2],
+                        BAND[2],
+                        "{facts}, the block given back"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_arranged_pane_in_a_covered_box_takes_its_bottom_where_the_platform_insets_it() {
+    // 2, covered, holds 3, whose scrollers 4 and 5 their host arranges in 3's box, each in a
+    // block of its own. With the owner layout off, UIKit decides which pane sits on the bottom
+    // segment (second in split, first in laptop-fold overlay): when every shown pane is inset by
+    // the platform, any pane inset at the bottom takes 2's bottom clearance, while an uninset
+    // non-scrolling last pane (`None`) or panes inset at the top alone leave 2 the clearance.
+    // Under the owner layout every owner's inset is its own band's, turned on or off live.
+    let mut k = Kernel::with_monospace();
+    let mut ops = create(1..=5);
+    ops.push(style(1, &[(StyleId::Height, "844")]));
+    let scroll = [(StyleId::OverflowY, "scroll")];
+    ops.extend([style(4, &scroll), style(5, &scroll)]);
+    ops.extend([children(1, &[2]), children(2, &[3]), children(3, &[4, 5])]);
+    ops.push(Op::AttachRoot { id: 1 });
+    k.apply(0, 1, &ops).unwrap();
+    k.set_host_cover(2, Some(HostCover::Edges(BAND))).unwrap();
+    for pane in [4, 5] {
+        k.set_host_block(pane, Some(block())).unwrap();
+    }
+    let inset = |bottom| Some(HostCover::Inset([47.0, bottom]));
+    let mut inset_last = false;
+    for on in [false, true, false] {
+        k.set_owner_layout(on);
+        let taken = if on { BAND[2] } else { 0.0 };
+        // With the covers as they were before the turn
         y(&mut k, 3);
-        assert_eq!(laid_padding(&k, 2)[2], 0.0, "owner last {owner_last}");
+        let kept = if inset_last { taken } else { BAND[2] };
+        assert_eq!(laid_padding(&k, 2)[2], kept, "owner layout turned {on}");
+        for (first, second, kept) in [
+            (inset(34.0), inset(34.0), taken),
+            (inset(0.0), inset(34.0), taken),
+            (inset(34.0), inset(0.0), taken),
+            (inset(34.0), None, BAND[2]),
+            (inset(0.0), inset(0.0), BAND[2]),
+            (inset(0.0), None, BAND[2]),
+            (inset(34.0), Some(HostCover::Whole), taken),
+            (None, None, BAND[2]),
+            (None, inset(34.0), taken),
+        ] {
+            k.set_host_cover(4, first).unwrap();
+            k.set_host_cover(5, second).unwrap();
+            y(&mut k, 3);
+            let facts = format!("owner layout {on}, covers {first:?} and {second:?}");
+            assert_eq!(laid_padding(&k, 2)[2], kept, "{facts}");
+        }
+        inset_last = true;
     }
 }
 

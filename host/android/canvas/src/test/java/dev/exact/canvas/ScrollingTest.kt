@@ -23,8 +23,8 @@ class ScrollingTest {
         val scrollers = Scrolling::class.java.getDeclaredField("scrollers").apply { isAccessible = true }
         val indicate = Scrolling::class.java.getDeclaredMethod("indicate", Scrolling.Scroller::class.java).apply { isAccessible = true }
         fun scroller() = (scrollers.get(scrolling) as Map<*, *>)[1] as Scrolling.Scroller
-        fun told(flags: Int, minX: Float = 0f, maxX: Float = 500f, maxY: Float = 500f) =
-            scrolling.told(intArrayOf(1f.toBits(), 1, flags, 0, 0, 0, 0, 0, maxX.toBits(), maxY.toBits(), minX.toBits()))
+        fun told(flags: Int, minX: Float = 0f, minY: Float = 0f, maxX: Float = 500f, maxY: Float = 500f) =
+            scrolling.told(intArrayOf(1f.toBits(), 1, flags, 0, 0, 0, 0, 0, maxX.toBits(), maxY.toBits(), minX.toBits(), minY.toBits()))
         fun down() {
             val e = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 100f, 100f, 0)
             scrolling.touch(e); e.recycle()
@@ -33,6 +33,101 @@ class ScrollingTest {
             500f.toBits(), 500f.toBits(), 0, 0, 200f.toBits(), 200f.toBits())
         fun under(reply: IntArray) = scrolling.under(scrolling.serial, reply)
         fun indicate() = indicate.invoke(scrolling, scroller())
+    }
+
+    @Test fun aClaimsRecordMovesAVisibleIndicatorWithItsPort() {
+        // A statement whose claim's record gives the port 30 pixels lower and 150 tall, with no move of its own: the
+        // indicator already shown takes the new port
+        val f = Fixture(2)
+        f.down(); f.under(f.reply(0)); f.told(2); f.indicate()
+        val bar = f.scroller().bar!!
+        assertEquals(200, bar.height)
+        f.scrolling.told(intArrayOf(1f.toBits(), 1, 2 or 1024, 0, 0, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0,
+            0, 0, 0, 30f.toBits(), 200f.toBits(), 150f.toBits()))
+        assertSame(bar, f.scroller().bar)
+        assertEquals(150, bar.height)
+        assertEquals(f.view.top + 30f, bar.translationY)
+        // A record that keeps the port but moves the range and the offset, under a new revision, sets them as stated
+        f.scrolling.told(intArrayOf(1f.toBits(), 1, 2 or 1024, 1, 0, 40f.toBits(), 0, 40f.toBits(), 500f.toBits(), 600f.toBits(), 0, 0,
+            0, 0, 0, 30f.toBits(), 200f.toBits(), 150f.toBits()))
+        assertEquals(750, bar.rangeY)
+        assertEquals(150, bar.extentY)
+        assertEquals(40, bar.atY)
+        // Travel the thumb showed ahead of a statement, which a new revision drops with the same port, range and
+        // offset: the thumb goes back to the stated offset
+        f.scroller().pendY = 20f
+        f.indicate()
+        assertEquals(60, bar.atY)
+        f.scrolling.told(intArrayOf(1f.toBits(), 1, 2 or 1024, 2, 0, 40f.toBits(), 0, 40f.toBits(), 500f.toBits(), 600f.toBits(), 0, 0,
+            0, 0, 0, 30f.toBits(), 200f.toBits(), 150f.toBits()))
+        assertEquals(40, bar.atY)
+    }
+
+    @Test fun aHitReplyReadBeforeAReleaseKeepsTheReleasedPort() {
+        // A claim's record at publication 1, its release at 2 with the port as laid out: a hit reply read at 1 keeps
+        // the released port, as does an ordinary statement after it
+        val f = Fixture(2)
+        f.down(); f.under(f.reply(0)); f.told(2)
+        fun record(top: Float, height: Float, publication: Long) = f.scrolling.told(intArrayOf(1f.toBits(), 1, 2 or 1024,
+            0, 0, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0, 0, 0, 0, top.toBits(), 200f.toBits(), height.toBits()), publication)
+        record(30f, 150f, 1L)
+        record(50f, 100f, 2L)
+        val reply = f.reply(0)
+        f.scrolling.replied(reply, 1L)
+        f.down(); f.under(reply)
+        assertEquals(50f, f.scroller().port.top)
+        f.told(2)
+        assertEquals(50f, f.scroller().port.top)
+        assertEquals(100f, f.scroller().port.height())
+    }
+
+    @Test fun aReleaseTakenAfterANewerHitReplyKeepsTheReplysPort() {
+        // A claim's record at publication 1; a hit reply read after publication 3, which put the port at 80, comes
+        // before the release at 2 is taken: neither the release nor a record of 3 replaces the reply's port, and a
+        // record of 4 does
+        val f = Fixture(2)
+        f.down(); f.under(f.reply(0)); f.told(2)
+        fun record(top: Float, publication: Long) = f.scrolling.told(intArrayOf(1f.toBits(), 1, 2 or 1024,
+            0, 0, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0, 0, 0, 0, top.toBits(), 200f.toBits(), 100f.toBits()), publication)
+        record(30f, 1L)
+        val reply = f.reply(0).also { it[11] = 80f.toBits() }
+        f.scrolling.replied(reply, 3L)
+        f.down(); f.under(reply)
+        assertEquals(80f, f.scroller().port.top)
+        record(50f, 2L)
+        assertEquals(80f, f.scroller().port.top)
+        record(60f, 3L)
+        assertEquals(80f, f.scroller().port.top)
+        record(70f, 4L)
+        assertEquals(70f, f.scroller().port.top)
+    }
+
+    @Test fun aRecordRedrawsAnIndicatorItRefitsInPlace() {
+        // A drawn indicator whose thumb showed travel ahead of a statement; a record with the same port drops that
+        // travel: the indicator is to be drawn again, where nothing else would redraw it before it fades
+        val f = Fixture(2)
+        f.down(); f.under(f.reply(0)); f.told(2)
+        fun record(rev: Int) = f.scrolling.told(intArrayOf(1f.toBits(), 1, 2 or 1024, rev, 0, 40f.toBits(), 0, 40f.toBits(),
+            500f.toBits(), 600f.toBits(), 0, 0, 0, 0, 0, 30f.toBits(), 200f.toBits(), 150f.toBits()))
+        record(0)
+        f.scroller().pendY = 20f
+        f.indicate()
+        val bar = f.scroller().bar!!
+        assertEquals(60, bar.atY)
+        bar.draw(android.graphics.Canvas(android.graphics.Bitmap.createBitmap(bar.width, bar.height, android.graphics.Bitmap.Config.ARGB_8888)))
+        assertFalse(bar.isDirty)
+        record(1)
+        assertEquals(40, bar.atY)
+        assertTrue(bar.isDirty)
+    }
+
+    @Test fun aRecordThatClipsThePortToNothingClearsItsIndicator() {
+        val f = Fixture(2)
+        f.down(); f.under(f.reply(0)); f.told(2); f.indicate()
+        assertNotNull(f.scroller().bar)
+        f.scrolling.told(intArrayOf(1f.toBits(), 1, 2 or 1024, 0, 0, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0,
+            0, 0, 0, 30f.toBits(), 200f.toBits(), 0))
+        assertNull(f.scroller().bar)
     }
 
     @Test fun hitPolicyIsAFallbackUntilStatementsArrive() {
@@ -106,8 +201,8 @@ class ScrollingTest {
         val f = Fixture(2)
         val claimed = 2 or 4 or Scrolling.CLAIMED_FLAG
         f.scrolling.told(intArrayOf(2f.toBits(),
-            1, claimed, 0, 0, 100f.toBits(), 0, 80f.toBits(), 0, 900f.toBits(), 0, 0, (-60f).toBits(), 0, 0, 400f.toBits(), 800f.toBits(),
-            2, 2, 0, 0, 30f.toBits(), 0, 60f.toBits(), 0, 500f.toBits(), 0))
+            1, claimed, 0, 0, 100f.toBits(), 0, 80f.toBits(), 0, 900f.toBits(), 0, 0, 0, (-60f).toBits(), 0, 0, 400f.toBits(), 800f.toBits(),
+            2, 2, 0, 0, 30f.toBits(), 0, 60f.toBits(), 0, 500f.toBits(), 0, 0))
         val s = f.scroller()
         s.own = true
         assertEquals(0f, f.scrolling.shift(1)!!, 0f)
@@ -117,7 +212,7 @@ class ScrollingTest {
         assertEquals(30f, other.pointsY, 0f)
         assertEquals(0f, other.claimY, 0f)
         // Stated again without its claim, it is placed at its offset
-        f.scrolling.told(intArrayOf(2f.toBits(), 1, 2 or 4, 0, 0, 100f.toBits(), 0, 200f.toBits(), 0, 900f.toBits(), 0))
+        f.scrolling.told(intArrayOf(2f.toBits(), 1, 2 or 4, 0, 0, 100f.toBits(), 0, 200f.toBits(), 0, 900f.toBits(), 0, 0))
         assertEquals(0f, f.scrolling.shift(1)!!, 0f)
         assertEquals(0f, s.claimY, 0f)
     }
@@ -129,7 +224,7 @@ class ScrollingTest {
         s.own = true
         s.pendX = 3f
         // The second landscape page moves to 411 points when the new range ends at 822.
-        f.scrolling.told(intArrayOf(2f.toBits(), 1, 1, 1, 411f.toBits(), 0, 822f.toBits(), 0, 822f.toBits(), 0, 0))
+        f.scrolling.told(intArrayOf(2f.toBits(), 1, 1, 1, 411f.toBits(), 0, 822f.toBits(), 0, 822f.toBits(), 0, 0, 0))
         assertEquals(822f, s.at(true), 0f)
         assertEquals(s.drawnX, s.at(true), 0f)
         assertEquals(1644f, s.end(true), 0f)
@@ -252,7 +347,7 @@ class ScrollingTest {
         val r = ListRelease(mandatory = true)
         assertNotNull(r.snap(8000f))
         // The app scrolls the list (a new revision): the settle ends, and the late answer moves nothing.
-        r.f.scrolling.told(intArrayOf(1f.toBits(), 1, 1, 1, 0, 0, 0, 0, 100000f.toBits(), 500f.toBits(), 0))
+        r.f.scrolling.told(intArrayOf(1f.toBits(), 1, 1, 1, 0, 0, 0, 0, 100000f.toBits(), 500f.toBits(), 0, 0))
         assertEquals(0, r.mode)
         r.answer(r.asked!!.first)
         assertEquals("idle", 0, r.mode)
@@ -308,5 +403,93 @@ class ScrollingTest {
         val target = snap.invoke(f.scrolling, -2000f) as Float?
         assertNotNull("RTL negative fling must snap", target)
         assertTrue("target is negative: $target", target!! < 0f)
+    }
+
+    @Test fun columnReverseNegativeVerticalOverflowPositionsScrollbarAndSnaps() {
+        val f = Fixture(2)
+        f.told(2, minY = -400f, maxX = 0f, maxY = 0f)
+        f.down()
+        f.under(f.reply(0))
+        val s = f.scroller()
+        assertEquals(-400f, s.minY, 0f)
+        assertEquals(0f, s.maxY, 0f)
+        // Starting at 0 (bottom / newest), indicator sits at the bottom (400 in 600 range).
+        f.indicate()
+        val bar = requireNotNull(s.bar)
+        assertEquals(600, bar.rangeY)
+        assertEquals(400, bar.atY)
+        // Scrolling up into negative offsets moves the thumb toward the top.
+        s.nowY = -150f
+        f.indicate()
+        assertEquals(250, bar.atY)
+        val field = { name: String -> Scrolling::class.java.getDeclaredField(name).apply { isAccessible = true } }
+        val snap = Scrolling::class.java.getDeclaredMethod("snap", Float::class.java).apply { isAccessible = true }
+        field("active").set(f.scrolling, listOf(s))
+        field("sideways").setBoolean(f.scrolling, false)
+        field("mode").setInt(f.scrolling, Scrolling.DRAGGING)
+        s.nowY = 0f; s.pendY = 0f
+        s.snapMandatory = true; s.snapPort[1] = 200f
+        s.snaps[1] = floatArrayOf(-400f, -400f, -200f, -200f, 0f, 0f)
+        s.stops[1] = BooleanArray(3)
+        field("dragFrom").setFloat(f.scrolling, 0f)
+        val target = snap.invoke(f.scrolling, -2000f) as Float?
+        assertNotNull("column-reverse negative fling must snap", target)
+        assertTrue("target is negative: $target", target!! < 0f)
+    }
+
+    @Test fun scrollIndicatorsAreSizedToEdgeStripsInsteadOfTheWholeViewport() {
+        val v = Fixture(2)
+        v.down(); v.under(v.reply(0)); v.told(2); v.indicate()
+        val vBar = requireNotNull(v.scroller().bar)
+        assertNull(v.scroller().barH)
+        assertEquals(200, vBar.height)
+        assertTrue("vertical indicator width (${vBar.width}) must be much narrower than port (200)", vBar.width < 200)
+        assertEquals(200 - vBar.width.toFloat(), vBar.translationX, 0f)
+        assertEquals(0f, vBar.translationY, 0f)
+        assertEquals(200, vBar.extentY)
+
+        // RTL places vertical indicator at the leading (left) edge.
+        val rtlActivity = Robolectric.buildActivity(Activity::class.java).get().apply {
+            applicationInfo.flags = applicationInfo.flags or android.content.pm.ApplicationInfo.FLAG_SUPPORTS_RTL
+        }
+        val rtlView = ExactView(rtlActivity, false) {}
+        val rtlParent = FrameLayout(rtlActivity).apply {
+            layoutDirection = android.view.View.LAYOUT_DIRECTION_RTL
+            addView(rtlView)
+        }
+        rtlView.layoutDirection = android.view.View.LAYOUT_DIRECTION_RTL
+        rtlParent.measure(android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.EXACTLY))
+        rtlParent.layout(0, 0, 0, 0)
+        assertEquals(android.view.View.LAYOUT_DIRECTION_RTL, rtlView.layoutDirection)
+        val rtlScrolling = Scrolling(rtlView)
+        val down = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 100f, 100f, 0)
+        rtlScrolling.touch(down); down.recycle()
+        rtlScrolling.under(rtlScrolling.serial, intArrayOf(0, 1, 0, 1, 2, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0, 200f.toBits(), 200f.toBits()))
+        val rtlScroller = (v.scrollers.get(rtlScrolling) as Map<*, *>)[1] as Scrolling.Scroller
+        v.indicate.invoke(rtlScrolling, rtlScroller)
+        assertEquals(0f, requireNotNull(rtlScroller.bar).translationX, 0f)
+
+        // Horizontal scroller uses a bottom strip.
+        val h = Fixture(1)
+        h.down(); h.under(h.reply(0)); h.told(1); h.indicate()
+        val hBar = requireNotNull(h.scroller().bar)
+        assertNull(h.scroller().barH)
+        assertEquals(200, hBar.width)
+        assertTrue("horizontal indicator height (${hBar.height}) must be much shorter than port (200)", hBar.height < 200)
+        assertEquals(0f, hBar.translationX, 0f)
+        assertEquals(200 - hBar.height.toFloat(), hBar.translationY, 0f)
+        assertEquals(200, hBar.extentX)
+
+        // Two-axis scroller mounts both edge strips and clears both on retirement.
+        val both = Fixture(3)
+        both.down(); both.under(both.reply(0)); both.told(3); both.indicate()
+        val bV = requireNotNull(both.scroller().bar)
+        val bH = requireNotNull(both.scroller().barH)
+        assertTrue(bV.width < 200 && bV.height == 200)
+        assertTrue(bH.width == 200 && bH.height < 200)
+        both.scrolling.told(intArrayOf(1f.toBits()))
+        assertNull(bV.parent)
+        assertNull(bH.parent)
     }
 }

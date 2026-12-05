@@ -1,8 +1,8 @@
 import {test, expect} from 'bun:test';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {cpSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, realpathSync, renameSync, chmodSync} from 'node:fs';
-import {resolve, dirname} from 'node:path';
+import {cpSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, realpathSync, renameSync, chmodSync, symlinkSync} from 'node:fs';
+import {resolve, dirname, relative} from 'node:path';
 import {tmpdir} from 'node:os';
 import {agreePins, pinRecorder, copyProofProducts, withProofBuild, buildInputHash, ensureBuildReceipt, ensureLinuxReceipts, pinInputs, proofInputFiles, proofInputReader, proofInputs} from './proof.mjs';
 import {writeFixtureFile} from './tests/proof-helpers.mjs';
@@ -644,6 +644,103 @@ test('external repositories apply their own ignores and excludes with tracked pr
 });
 
 
+test.skipIf(process.platform === 'win32')('proof input links keep their inventory and receipt entries with or without Git', async () => {
+  const {inventory} = await import('./proof-snapshot.mjs');
+  const {proofProductChanges} = await import('../scripts/agent-launch.mjs');
+  const root = realpathSync(mkdtempSync(resolve(tmpdir(), 'proof-linked-inputs-')));
+  const app = resolve(root, 'game/games/sample'), cache = resolve(root, 'target/digests.json');
+  const link = 'host/apple/tests/Linked', target = '../../../packages/linked/apple';
+  const fileLink = 'game/games/sample/art/linked.png';
+  const git = (...args) => { const r = spawnSync('git', args, {cwd:root, encoding:'utf8'}); expect(r.status, r.stderr).toBe(0); };
+  const retarget = target => { rmSync(resolve(root, link), {force:true}); symlinkSync(target, resolve(root, link), 'dir'); };
+  const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+  try {
+    const image = writeFixtureFile(root, 'shared-images/real.png', 'pixels');
+    mkdirSync(resolve(app, 'art'), {recursive:true});
+    symlinkSync('../../../../shared-images/real.png', resolve(root, fileLink), 'file');
+    writeFixtureFile(root, 'packages/linked/apple/Fixture.swift', 'apple');
+    writeFixtureFile(root, 'packages/linked/other/Fixture.swift', 'other');
+    mkdirSync(dirname(resolve(root, link)), {recursive:true});
+    retarget(target);
+    const binary = writeFixtureFile(root, 'target/game', 'binary');
+    const copy = () => copyProofProducts(root, app, {binary}, resolve(root, 'target/products'));
+    const expected = {[fileLink]:sha256('pixels'), [link]:sha256(target)};
+    const files = proofInputFiles(root, app);
+    expect(files).toEqual([fileLink, link,
+      'packages/linked/apple/Fixture.swift', 'packages/linked/other/Fixture.swift']);
+    expect(JSON.parse(readFileSync(copy().receipt)).inputs).toMatchObject(expected);
+    const untracked = proofInputs(root, app, cache).all;
+    const untrackedSnapshot = inventory(root, app);
+
+    git('init', '-q');
+    git('add', '--', fileLink, link);
+    expect(proofInputFiles(root, app)).toEqual(files);
+    const tracked = proofInputs(root, app, cache).all, trackedSnapshot = inventory(root, app);
+    expect(tracked).toBe(untracked);
+    expect(trackedSnapshot).toEqual(untrackedSnapshot);
+    const products = copy();
+    const changes = () => proofProductChanges(products.receipt, products.binary, {dir:app}, root);
+    expect(JSON.parse(readFileSync(products.receipt)).inputs).toMatchObject(expected);
+    expect(changes()).toEqual([]);
+
+    writeFileSync(image, 'new pixels');
+    expect(changes()).toEqual([fileLink]);
+    const edited = proofInputs(root, app, cache).all;
+    expect(edited).not.toBe(tracked);
+    expect(inventory(root, app)['app/art/linked.png']).not.toBe(trackedSnapshot['app/art/linked.png']);
+
+    const otherTarget = '../../../packages/linked/other';
+    retarget(otherTarget);
+    expect(changes()).toEqual([fileLink, link]);
+    const dirty = proofInputs(root, app, cache).all;
+    expect(dirty).not.toBe(edited);
+    expect(inventory(root, app)[`sdk/${link}`]).not.toBe(untrackedSnapshot[`sdk/${link}`]);
+    expect(proofInputs(root, app, cache).reads).toBe(0);
+    retarget(otherTarget + '/.');
+    expect(proofInputs(root, app, cache).all).not.toBe(dirty);
+  } finally { rmSync(root, {recursive:true, force:true}); }
+});
+
+test.skipIf(process.platform === 'win32').each(['git', 'no index', 'external'])('a proof refuses a directory link in its game (%s)', async index => {
+  const {inventory} = await import('./proof-snapshot.mjs');
+  const {proofProductChanges} = await import('../scripts/agent-launch.mjs');
+  const {warmGameInputs} = await import('../host/web-js/module.mjs');
+  const root = realpathSync(mkdtempSync(resolve(tmpdir(), 'proof-game-link-')));
+  const sdk = index === 'external' ? resolve(root, 'sdk') : root;
+  const app = resolve(root, index === 'external' ? 'external' : 'game/games/sample');
+  const git = (...args) => { const r = spawnSync('git', args, {cwd:sdk, encoding:'utf8'}); expect(r.status, r.stderr).toBe(0); };
+  try {
+    const image = writeFixtureFile(root, 'shared-images/real.png', 'pixels');
+    mkdirSync(resolve(app, 'art'), {recursive:true});
+    const binary = writeFixtureFile(sdk, 'target/game', 'binary');
+    if (index !== 'no index') git('init', '-q');
+    if (index === 'external') {
+      writeFixtureFile(sdk, 'engine/lib.rs', 'sdk');
+      git('add', '--', 'engine/lib.rs');
+    }
+    const copy = destination => copyProofProducts(sdk, app, {binary}, resolve(sdk, 'target', destination));
+    const products = copy('products');
+    const link = resolve(app, 'art/shared');
+    symlinkSync(relative(dirname(link), dirname(image)), link, 'dir');
+    if (index === 'git') git('add', '--', relative(sdk, link));
+    const message = 'art/shared is a link to a directory, and a proof cannot list the files a build reads through it; copy the directory into the game';
+    expect(proofInputFiles(sdk, app)).toContain(relative(sdk, link));
+    expect(proofInputs(sdk, app).refusal).toBe(message);
+    expect(proofInputReader(sdk, app)).toThrow(message);
+    expect(() => inventory(sdk, app)).toThrow(message);
+    expect(() => copy('next-products')).toThrow(message);
+    expect(() => proofProductChanges(products.receipt, products.binary, {dir:app}, sdk)).toThrow(message);
+    // warmGameInputs scans this checkout, the root its module holds, so one case asks.
+    const env = {...process.env, EXACT_GAME_PROOF_PROFILE:'gpu-dev', EXACT_UPDATE_TRUST:'development'};
+    if (index === 'external') expect(warmGameInputs({dir:app, target:resolve(root, 'target'), id:'sample', manifest:{game:{}}}, env)).toBe(null);
+
+    // The index still names the link once the directory is copied in.
+    rmSync(link); writeFixtureFile(link, 'real.png', 'pixels');
+    expect(proofInputFiles(sdk, app)).toEqual(expect.not.arrayContaining([relative(sdk, link)]));
+    expect(Object.keys(JSON.parse(readFileSync(copy('copied-products').receipt)).inputs)).toContain(relative(sdk, resolve(link, 'real.png')));
+  } finally { rmSync(root, {recursive:true, force:true}); }
+}, 30000);
+
 test('two snapshots execute their private validated products while shared builds change', async () => {
   const {snapshot} = await import('./proof-snapshot.mjs');
   const {proofProductChanges} = await import('../scripts/agent-launch.mjs');
@@ -926,3 +1023,108 @@ test('warm web reuse validates env! dependencies, build-script inputs and compil
     expect(takeWarmGame(app,out,env)).toBe(false);
   } finally { rmSync(dir,{recursive:true,force:true}); }
 }, 30000);
+
+test('binary data files inside game crates are proof inputs, while crate test fixtures and root bins stay excluded', () => {
+  const root = mkdtempSync(resolve(tmpdir(), 'proof-crate-bin-'));
+  const app = resolve(root, 'game/games/sample');
+  try {
+    writeFixtureFile(app, 'logic/Cargo.toml', '[package]\nname = "sample-logic"\nversion = "0.1.0"\n');
+    writeFixtureFile(app, 'render/Cargo.toml', '[package]\nname = "sample-render"\nversion = "0.1.0"\n');
+    writeFixtureFile(app, 'logic/src/sine.bin', Buffer.from([0x00, 0xff, 0xfe, 0x80]));
+    writeFixtureFile(app, 'logic/data/table.bin', Buffer.from([0x01, 0x02, 0x03]));
+    writeFixtureFile(app, 'logic/tests/fixtures/ref.bin', 'ref');
+    writeFixtureFile(app, 'render/data/lut.bin', 'lut');
+    writeFixtureFile(app, 'render/tests/fixture.bin', 'test');
+    writeFixtureFile(app, 'render/examples/demo.bin', 'demo');
+    writeFixtureFile(app, 'data/lut.bin', 'data-lut');
+    writeFixtureFile(app, 'gpu/lut.bin', 'gpu-lut');
+    writeFixtureFile(app, 'scratch.bin', 'scratch');
+    const files = proofInputFiles(root, app);
+    for (const kept of [
+      'game/games/sample/logic/src/sine.bin',
+      'game/games/sample/logic/data/table.bin',
+      'game/games/sample/render/data/lut.bin',
+      'game/games/sample/data/lut.bin',
+      'game/games/sample/gpu/lut.bin',
+    ]) expect(files).toContain(kept);
+    for (const dropped of [
+      'game/games/sample/logic/tests/fixtures/ref.bin',
+      'game/games/sample/render/tests/fixture.bin',
+      'game/games/sample/render/examples/demo.bin',
+      'game/games/sample/scratch.bin',
+    ]) expect(files).not.toContain(dropped);
+
+    // Mutating logic/data/*.bin changes gpu/authored/all but not host; mutating data/*.bin changes both gpu and host.
+    const before = proofInputs(root, app);
+    writeFixtureFile(app, 'logic/data/table.bin', Buffer.from([0x01, 0x02, 0x04]));
+    const afterLogic = proofInputs(root, app);
+    expect(afterLogic.all).not.toBe(before.all);
+    expect(afterLogic.authored).not.toBe(before.authored);
+    expect(afterLogic.gpu).not.toBe(before.gpu);
+    expect(afterLogic.host).toBe(before.host);
+
+    writeFixtureFile(app, 'data/lut.bin', 'data-lut-v2');
+    const afterData = proofInputs(root, app);
+    expect(afterData.gpu).not.toBe(afterLogic.gpu);
+    expect(afterData.host).not.toBe(afterLogic.host);
+  } finally { rmSync(root, {recursive:true, force:true}); }
+});
+
+test('lintGame lints render --lib by default (for proof snapshots) and --all-targets when renderTests is true', async () => {
+  const { gameDefaults, lintGame, prepareGame } = await import('./app/shells.mjs');
+  const { snapshot } = await import('./proof-snapshot.mjs');
+  const sdk = resolve(import.meta.dir, '..');
+  const dir = mkdtempSync(resolve(tmpdir(), 'proof-render-lint-'));
+  const snapRoot = resolve(dir, 'snap');
+  try {
+    const app = resolve(dir, 'sample');
+    writeFixtureFile(app, 'app.contract', 'component App\n  view\n    text "hi"\n');
+    writeFixtureFile(app, 'app.json', JSON.stringify({
+      game: { render: { crate: 'sample-render', hooks: 'sample_render::SampleHooks' } },
+    }, null, 2) + '\n');
+    writeFixtureFile(app, 'proof.mjs', 'export {};\n');
+    writeFixtureFile(app, 'pins.json', '{}\n');
+    writeFixtureFile(app, 'logic/Cargo.toml', '[package]\nname = "sample-logic"\nversion = "0.1.0"\nedition = "2021"\nworkspace = "../.shells"\n\n[dependencies]\nexact-game.workspace = true\n');
+    writeFixtureFile(app, 'logic/src/lib.rs', [
+      'use exact_game::{Args, Game, Input, World};',
+      'pub const LUT: &[u8] = include_bytes!("../data/lut.bin");',
+      '#[derive(Args, Default)] pub struct Options {}',
+      'pub struct Sample;',
+      'impl Game for Sample {',
+      '  const ID: &\'static str = "sample";',
+      '  type Args = Options;',
+      '  fn setup(_: &mut World, _: &Options) { let _ = LUT; }',
+      '  fn tick(_: &mut World, _: &Input, _: &Options) {}',
+      '}',
+    ].join('\n') + '\n');
+    writeFixtureFile(app, 'logic/data/lut.bin', Buffer.from([0x00, 0xff, 0x7f, 0x80]));
+    writeFixtureFile(app, 'logic/tests/fixtures/ref.bin', Buffer.from([1, 2, 3, 4]));
+    writeFixtureFile(app, 'render/Cargo.toml', '[package]\nname = "sample-render"\nversion = "0.1.0"\nedition = "2021"\nworkspace = "../.shells"\n\n[dependencies]\nexact-game-render.workspace = true\n');
+    writeFixtureFile(app, 'render/src/lib.rs', [
+      '#[derive(Default)] pub struct SampleHooks;',
+      'impl exact_game_render::Hooks for SampleHooks {}',
+      '#[cfg(test)]',
+      'mod tests {',
+      '  #[test]',
+      '  fn uses_excluded_fixture() { assert_eq!(include_bytes!("../../logic/tests/fixtures/ref.bin").len(), 4); }',
+      '}',
+    ].join('\n') + '\n');
+
+    const record = snapshot(sdk, app, snapRoot);
+    // Binary bytes are copied verbatim into the proof snapshot, while tests/ fixtures are excluded.
+    expect(readFileSync(resolve(record.src, 'logic/data/lut.bin'))).toEqual(Buffer.from([0x00, 0xff, 0x7f, 0x80]));
+    expect(existsSync(resolve(record.src, 'logic/tests/fixtures/ref.bin'))).toBe(false);
+
+    const game = gameDefaults(record.src).game;
+    const targetDir = process.env.CARGO_TARGET_DIR ?? resolve(sdk, 'target');
+    const env = { ...process.env, CARGO_TARGET_DIR: targetDir, CARGO_BUILD_BUILD_DIR: process.env.CARGO_BUILD_BUILD_DIR ?? targetDir };
+    prepareGame(record.src, game, resolve(sdk, 'game'), { env });
+    // Default (renderTests: false) lints only --lib so proof snapshots without tests/ fixtures succeed.
+    expect(() => lintGame(record.src, game, { env })).not.toThrow();
+    // Explicit renderTests: true runs --all-targets, which fails on the missing test fixture in the snapshot.
+    expect(() => lintGame(record.src, game, { env, renderTests: true })).toThrow('render lints refused');
+    // Library warnings are still caught even when renderTests is false.
+    writeFixtureFile(record.src, 'render/src/lib.rs', '#[derive(Default)] pub struct SampleHooks;\nimpl exact_game_render::Hooks for SampleHooks {}\npub fn unused_warn() { let unused = 1; }\n');
+    expect(() => lintGame(record.src, game, { env })).toThrow('render lints refused');
+  } finally { rmSync(dir, {recursive:true, force:true}); }
+}, 120_000);

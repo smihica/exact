@@ -133,7 +133,7 @@ pub fn emit_checked(checked: &Checked, name: &str) -> Result<String, CompileErro
     // The same expansion, every prop's and inject's argument ascribed its
     // declared type: the checker's judgment of each use rides along.
     let (mut typed, _) = contract_syntax::expand_typed(checked.file);
-    typed.root.view = contract_lower::expand_row_deletes(&typed.root.view, &checked.file.styles);
+    typed.root.view = contract_lower::expand_row_deletes(&typed, &checked.file.styles);
     let mut e = Emitter {
         out: String::new(),
         checked,
@@ -912,7 +912,11 @@ impl Emitter<'_> {
                     }
                     // The format locale, last, as lowering passes it.
                     if f.localized() {
-                        if self.format_records().is_some() {
+                        let iso_time = matches!(
+                            (f, args.get(2)),
+                            (exact_plan::Stdlib::FormatTime, Some(Expr::Str(s, _))) if s == "iso"
+                        );
+                        if !iso_time && self.format_records().is_some() {
                             self.format_used.set(true);
                             parts.push(format!("(.var {})", string(FORMAT)));
                         } else {

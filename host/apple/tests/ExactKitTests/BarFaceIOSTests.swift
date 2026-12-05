@@ -49,6 +49,24 @@ final class BarFaceIOSTests: XCTestCase {
         XCTAssertLessThan(pixel.0, 15)
     }
 
+    func testABadgeDrawsTheBoxesIndividualCorner() throws {
+        let p = Presenter()
+        defer { p.reset() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [255, 0, 0, 255],
+             "border_radius_top_left": 8, "box_sizing": "border-box", "row_gap": 4, "column_gap": 6]],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "AB", "semanticTag": "p"]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+        ]))
+        let face = try XCTUnwrap(BadgeFace(box: try XCTUnwrap(p.views[1])))
+        XCTAssertEqual(face.text, "AB")
+        let rounded = CGSize(width: 8, height: 8)
+        XCTAssertEqual(face.corners, [rounded, .zero, .zero, .zero])
+        let image = try XCTUnwrap(face.image.cgImage)
+        XCTAssertEqual(try XCTUnwrap(SharePictureCase.rgba(image, x: 0, y: 0)).3, 0)
+        XCTAssertEqual(try XCTUnwrap(SharePictureCase.rgba(image, x: image.width - 1, y: 0)).3, 255)
+    }
+
     func testBadgeTextSizeAndWeightChangeItsImage() throws {
         let p = Presenter()
         defer { p.reset() }
@@ -137,7 +155,8 @@ final class BarFaceIOSTests: XCTestCase {
             ["op": "create", "id": 100, "kind": "view", "props": ["semanticTag": "header"]],
             ["op": "create", "id": 1, "kind": "button", "props": ["testId": "avatar"]],
             ["op": "create", "id": 2, "kind": "view", "style": round.merging(["background_color": [0, 0, 255, 255], "width": 36, "height": 36]) { $1 }],
-            ["op": "create", "id": 3, "kind": "image", "props": ["imageSource": source], "style": ["object_fit": "cover", "width": 36, "height": 36]],
+            ["op": "create", "id": 3, "kind": "image", "props": ["imageSource": source, "accessibilityLabel": "Profile photo"], "style": ["object_fit": "cover", "width": 36, "height": 36]],
+            ["op": "create", "id": 4, "kind": "text", "props": ["text": "AB"]],
             ["op": "children", "id": 2, "ids": [3]], ["op": "children", "id": 1, "ids": [2]],
             ["op": "children", "id": 100, "ids": [1]], ["op": "roots", "ids": [100]],
         ]))
@@ -147,6 +166,7 @@ final class BarFaceIOSTests: XCTestCase {
         let pending = try XCTUnwrap(BadgeFace(box: box), "a box holding only a picture is a badge before it loads")
         XCTAssertNil(pending.picture)
         XCTAssertEqual(pending.pictureNode, 3)
+        XCTAssertEqual(HeaderShape.Item(try XCTUnwrap(p.views[1])).label, "Profile photo")
         // As the bar marks it when it stands for the header (`project`).
         header.isHidden = true; image.drawnByBar = true
         let fill = try XCTUnwrap(pending.image.cgImage)
@@ -167,6 +187,125 @@ final class BarFaceIOSTests: XCTestCase {
         XCTAssertLessThan(centre.2, 15)
         let corner = try XCTUnwrap(SharePictureCase.rgba(drawn, x: 0, y: 0))
         XCTAssertEqual(corner.3, 0, "the box's corners clip the picture")
+
+        p.apply(wireBatch([["op": "children", "id": 2, "ids": [3, 4]]]))
+        let withText = try XCTUnwrap(BadgeFace(box: box))
+        XCTAssertEqual(withText.text, "AB")
+        let withTextImage = try XCTUnwrap(withText.image.cgImage)
+        let withTextCentre = try XCTUnwrap(SharePictureCase.rgba(withTextImage, x: withTextImage.width / 2, y: withTextImage.height / 2))
+        XCTAssertGreaterThan(withTextCentre.0, 240, "the loaded picture still wins when text is present")
+        XCTAssertLessThan(withTextCentre.2, 15)
+    }
+
+    /// A route title group's avatar photo is marked `drawnByBar` by `NavigationHost` when projected into the bar,
+    /// loads although its authored header is hidden, and redraws `HeaderTitleView` when it arrives. A tablist that
+    /// claims the title view clears `drawnByBar` on the unpresented title avatar.
+    func testATitleAvatarsPictureLoadsInAHeaderTheBarDraws() throws {
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1
+        let png = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20), format: format).image { context in
+            UIColor.red.setFill(); context.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        }.pngData())
+        let source = "data:image/png;base64," + png.base64EncodedString()
+        let session = ExactApp.shared.makeSession(label: "title-avatar-picture")
+        _ = session.boot(plan: Data(), size: CGSize(width: 390, height: 844))
+        let view = ExactView(session: session)
+        let host = UIViewController()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = host
+        defer { session.destroy(); window.isHidden = true }
+        view.frame = host.view.bounds; host.view.addSubview(view); window.makeKeyAndVisible()
+        let p = session.presenter
+        let round: [String: Any] = ["border_radius_top_left": 16, "border_radius_top_right": 16, "border_radius_bottom_left": 16, "border_radius_bottom_right": 16]
+        p.apply(wireBatch([
+            ["op": "create", "id": 10, "kind": "view", "props": ["navigationKey": "chat", "navigationBack": "back"]],
+            ["op": "create", "id": 20, "kind": "view", "props": ["navigationKey": "chat"]],
+            ["op": "create", "id": 100, "kind": "view", "props": ["semanticTag": "header"]],
+            ["op": "create", "id": 101, "kind": "button", "handlers": ["press"], "props": ["testId": "title-group"]],
+            ["op": "create", "id": 102, "kind": "view", "props": ["faceBoxSize": "32x32"],
+             "style": round.merging(["background_color": [0, 0, 255, 255], "width": 32, "height": 32]) { $1 }],
+            ["op": "create", "id": 103, "kind": "image", "props": ["imageSource": source, "accessibilityLabel": "Maya photo"],
+             "style": ["object_fit": "cover", "width": 32, "height": 32]],
+            ["op": "create", "id": 104, "kind": "text", "props": ["text": "Maya", "accessibilityRole": "heading", "accessibilityHeadingLevel": "2"]],
+            ["op": "children", "id": 102, "ids": [103]],
+            ["op": "children", "id": 101, "ids": [102, 104]],
+            ["op": "children", "id": 100, "ids": [101]],
+            ["op": "children", "id": 20, "ids": [100]],
+            ["op": "children", "id": 10, "ids": [20]],
+            ["op": "roots", "ids": [10]],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 0.0, "w": 390.0, "h": 844.0],
+            ["op": "frame", "id": 20, "x": 0.0, "y": 0.0, "w": 390.0, "h": 844.0],
+            ["op": "frame", "id": 100, "x": 0.0, "y": 0.0, "w": 390.0, "h": 44.0],
+            ["op": "frame", "id": 101, "x": 120.0, "y": 0.0, "w": 150.0, "h": 44.0],
+            ["op": "frame", "id": 102, "x": 0.0, "y": 6.0, "w": 32.0, "h": 32.0],
+            ["op": "frame", "id": 103, "x": 0.0, "y": 0.0, "w": 32.0, "h": 32.0],
+            ["op": "frame", "id": 104, "x": 40.0, "y": 10.0, "w": 80.0, "h": 24.0],
+        ]))
+        let header = try XCTUnwrap(p.views[100]), image = try XCTUnwrap(p.views[103])
+        let route = try XCTUnwrap(p.navigationHost.activeRoute)
+        let titleView = try XCTUnwrap(route.navigationItem.titleView as? HeaderTitleView)
+        XCTAssertTrue(header.isHidden, "the projected header is hidden")
+        XCTAssertTrue(image.drawnByBar, "the title avatar photo is marked drawnByBar")
+
+        waitFor("the title avatar photo loads") { image.raster != nil }
+        XCTAssertNotNil(image.raster, "the hidden title avatar photo decodes")
+
+        let drawn = try XCTUnwrap(titleView.avatar.image?.cgImage)
+        let centre = try XCTUnwrap(SharePictureCase.rgba(drawn, x: drawn.width / 2, y: drawn.height / 2))
+        XCTAssertGreaterThan(centre.0, 240, "barPictureArrived redraws HeaderTitleView with the loaded photo")
+        XCTAssertLessThan(centre.2, 15)
+        let corner = try XCTUnwrap(SharePictureCase.rgba(drawn, x: 0, y: 0))
+        XCTAssertEqual(corner.3, 0, "the avatar's rounded corners clip the photo")
+
+        // Replacing the avatar's child with fallback initials, then mounting a new unloaded photo
+        // node alongside those initials without changing title text, must invalidate BarSource so
+        // drawnByBar tracks the new node and barPictureArrived redraws the new photo.
+        let greenPng = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20), format: format).image { context in
+            UIColor.green.setFill(); context.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        }.pngData())
+        let greenSource = "data:image/png;base64," + greenPng.base64EncodedString()
+        p.apply(wireBatch([
+            ["op": "create", "id": 105, "kind": "text", "props": ["text": "M"]],
+            ["op": "children", "id": 102, "ids": [105]],
+            ["op": "frame", "id": 105, "x": 0.0, "y": 0.0, "w": 32.0, "h": 32.0],
+        ]))
+        XCTAssertFalse(image.drawnByBar, "removing the photo node clears drawnByBar")
+
+        p.apply(wireBatch([
+            ["op": "create", "id": 106, "kind": "image", "props": ["imageSource": greenSource, "accessibilityLabel": "Maya updated photo"],
+             "style": ["width": 32, "height": 32]],
+            ["op": "children", "id": 102, "ids": [105, 106]],
+            ["op": "frame", "id": 106, "x": 0.0, "y": 0.0, "w": 32.0, "h": 32.0],
+        ]))
+        let image2 = try XCTUnwrap(p.views[106])
+        XCTAssertTrue(image2.drawnByBar, "mounting an unloaded photo node alongside initials invalidates BarSource and marks drawnByBar")
+        waitFor("the updated title avatar photo loads") { image2.raster != nil }
+        let updatedTitle = try XCTUnwrap(route.navigationItem.titleView as? HeaderTitleView)
+        let drawn2 = try XCTUnwrap(updatedTitle.avatar.image?.cgImage)
+        let centre2 = try XCTUnwrap(SharePictureCase.rgba(drawn2, x: drawn2.width / 2, y: drawn2.height / 2))
+        XCTAssertGreaterThan(centre2.1, 240, "barPictureArrived redraws HeaderTitleView with the newly mounted photo")
+        XCTAssertLessThan(centre2.0, 15)
+
+        // When a tablist takes the title view, HeaderShape.presented suppresses the drawn title group,
+        // so the unpresented title avatar no longer stays marked drawnByBar; removing it restores it.
+        p.apply(wireBatch([
+            ["op": "create", "id": 200, "kind": "view", "props": ["accessibilityRole": "tablist"]],
+            ["op": "create", "id": 201, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab", "accessibilitySelected": "true"]],
+            ["op": "create", "id": 202, "kind": "text", "props": ["text": "All"]],
+            ["op": "create", "id": 203, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab"]],
+            ["op": "create", "id": 204, "kind": "text", "props": ["text": "Unread"]],
+            ["op": "children", "id": 201, "ids": [202]],
+            ["op": "children", "id": 203, "ids": [204]],
+            ["op": "children", "id": 200, "ids": [201, 203]],
+            ["op": "children", "id": 100, "ids": [101, 200]],
+        ]))
+        XCTAssertTrue(route.navigationItem.titleView is UISegmentedControl)
+        XCTAssertFalse(image2.drawnByBar, "an unpresented title avatar is cleared from drawnByBar")
+
+        p.apply(wireBatch([
+            ["op": "children", "id": 100, "ids": [101]],
+        ]))
+        XCTAssertTrue(route.navigationItem.titleView is HeaderTitleView)
+        XCTAssertTrue(image2.drawnByBar, "removing segments restores drawnByBar on the title avatar")
     }
 
     /// A native button's title size and weight, written on it or on its
@@ -199,7 +338,7 @@ final class BarFaceIOSTests: XCTestCase {
         XCTAssertTrue(shape[0].ownGlass)
         let items = p.navigationHost.barItems(shape, RouteController(header)).filter { $0.title != nil }
         XCTAssertEqual(items.count, 3)
-        let unsaid = HeaderShape.Item.titleFont(bold: false)
+        let unsaid = HeaderShape.Item.titleFont(buttons[0].traitCollection)
         for state: UIControl.State in [.normal, .highlighted, .disabled] {
             let font = try XCTUnwrap(items[0].titleTextAttributes(for: state)?[.font] as? UIFont, "state \(state.rawValue)")
             XCTAssertEqual(font.pointSize, 12, "the author's size")
@@ -266,34 +405,83 @@ final class BarFaceIOSTests: XCTestCase {
         }
         let clock = try XCTUnwrap(HeaderShape.Item(buttons[0]).font)
         XCTAssertEqual(clock.pointSize, 12)
-        XCTAssertEqual(TextEngine.controlWeight(clock), TextEngine.controlWeight(HeaderShape.Item.titleFont(bold: true)))
-        XCTAssertGreaterThan(TextEngine.controlWeight(clock), TextEngine.controlWeight(HeaderShape.Item.titleFont(bold: false)))
+        let traits = buttons[0].traitCollection
+        let bold = HeaderShape.Item.titleFont(traits)
+        let regular = HeaderShape.Item.titleFont(traits.modifyingTraits { $0.legibilityWeight = .regular })
+        XCTAssertEqual(TextEngine.controlWeight(clock), TextEngine.controlWeight(bold))
+        XCTAssertGreaterThan(TextEngine.controlWeight(clock), TextEngine.controlWeight(regular))
         let edit = try XCTUnwrap(HeaderShape.Item(buttons[1]).font, "an authored 400, stepped, is the author's")
         XCTAssertEqual(TextEngine.controlWeight(edit), 600)
     }
 
     /// The font a row left unsaid keeps (`titleFont`) is the one UIKit
-    /// draws a plain bar item's title in, read from a laid-out bar, with
-    /// Bold Text and without.
+    /// draws a plain bar item's title in, read from a laid-out bar at text
+    /// sizes below, at and past the two its size grows between, with Bold
+    /// Text and without. An item in that bar that writes only a weight has
+    /// the stock title's size, and one that writes a size keeps it.
     func testTheUnsaidTitleFontIsUIKits() throws {
-        for bold in [false, true] {
-            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
-            if bold { window.traitOverrides.legibilityWeight = .bold }
-            let root = UIViewController()
-            root.navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Edit", style: .plain, target: nil, action: nil)
-            let nav = UINavigationController(rootViewController: root)
-            window.rootViewController = nav
-            window.isHidden = false
-            defer { window.isHidden = true }
-            nav.view.layoutIfNeeded()
-            nav.navigationBar.layoutIfNeeded()
-            func labels(_ view: UIView) -> [UILabel] { (view as? UILabel).map { [$0] } ?? view.subviews.flatMap(labels) }
-            let edit = try XCTUnwrap(labels(nav.navigationBar).first { $0.text == "Edit" }, "the item's title label")
-            let expected = HeaderShape.Item.titleFont(bold: bold)
-            XCTAssertEqual(edit.traitCollection.legibilityWeight == .bold, bold)
-            XCTAssertEqual(edit.font.pointSize, expected.pointSize, "bold \(bold)")
-            XCTAssertEqual(edit.font.fontName, expected.fontName, "bold \(bold)")
-            XCTAssertEqual(TextEngine.controlWeight(edit.font), TextEngine.controlWeight(expected), "bold \(bold)")
+        let categories: [UIContentSizeCategory] = [
+            .extraSmall, .large, .extraLarge, .extraExtraLarge, .extraExtraExtraLarge, .accessibilityExtraExtraExtraLarge
+        ]
+        var weighted = ButtonFace()
+        weighted.title = "Save"
+        weighted.rows.title = ["font_weight": .number(300)]
+        var sized = ButtonFace()
+        sized.title = "Done"
+        sized.rows.title = ["font_size": .number(12)]
+        func labels(_ view: UIView) -> [UILabel] { (view as? UILabel).map { [$0] } ?? view.subviews.flatMap(labels) }
+
+        for category in categories {
+            for legibility: UILegibilityWeight in [.regular, .bold] {
+                let context = "\(category.rawValue), \(legibility == .bold ? "bold" : "regular") legibility"
+                let traits = UITraitCollection {
+                    $0.preferredContentSizeCategory = category
+                    $0.legibilityWeight = legibility
+                }
+                let p = Presenter()
+                defer { p.reset() }
+                p.buttonFace = { $0 == 1 ? weighted : sized }
+                let header = NodeView(id: 100, kind: "view", presenter: p)
+                header.props["semanticTag"] = "header"
+                let shape = (1...2).map { id in
+                    let button = NodeView(id: UInt32(id), kind: "control", presenter: p)
+                    button.props["type"] = "button"
+                    header.container.addSubview(button)
+                    button.traitOverrides.preferredContentSizeCategory = category
+                    button.traitOverrides.legibilityWeight = legibility
+                    button.updateTraitsIfNeeded()
+                    return HeaderShape.Item(button)
+                }
+                let items = p.navigationHost.barItems(shape, RouteController(header))
+                let stock = UIBarButtonItem(title: "Edit", style: .plain, target: nil, action: nil)
+                let root = UIViewController()
+                root.navigationItem.rightBarButtonItems = [stock] + items
+                let nav = UINavigationController(rootViewController: root)
+                let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+                window.traitOverrides.preferredContentSizeCategory = category
+                window.traitOverrides.legibilityWeight = legibility
+                window.rootViewController = nav
+                window.isHidden = false
+                defer { window.isHidden = true }
+                nav.view.layoutIfNeeded()
+                nav.navigationBar.layoutIfNeeded()
+
+                let titles = labels(nav.navigationBar)
+                let edit = try XCTUnwrap(titles.first { $0.text == "Edit" }, "\(context), stock title")
+                let save = try XCTUnwrap(titles.first { $0.text == "Save" }, "\(context), weight-only title")
+                let done = try XCTUnwrap(titles.first { $0.text == "Done" }, "\(context), size-only title")
+                let writtenWeight = try XCTUnwrap(shape[0].font, "\(context), weight-only font")
+                let expected = HeaderShape.Item.titleFont(traits)
+                XCTAssertEqual(edit.traitCollection.legibilityWeight, legibility, context)
+                XCTAssertEqual(edit.font.pointSize, expected.pointSize, "\(context), stock size")
+                XCTAssertEqual(edit.font.fontName, expected.fontName, "\(context), stock font name")
+                XCTAssertEqual(TextEngine.controlWeight(edit.font), TextEngine.controlWeight(expected), "\(context), stock weight")
+                XCTAssertEqual(save.font.pointSize, edit.font.pointSize, "\(context), weight-only size")
+                XCTAssertEqual(TextEngine.controlWeight(writtenWeight), 300, "\(context), authored weight")
+                // UIKit's label steps the weight it is given under Bold Text
+                if legibility == .regular { XCTAssertEqual(TextEngine.controlWeight(save.font), 300, "\(context), weight as drawn") }
+                XCTAssertEqual(done.font.pointSize, 12, "\(context), authored size")
+            }
         }
     }
 }

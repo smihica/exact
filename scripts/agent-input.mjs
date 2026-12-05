@@ -229,6 +229,8 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
       // AppKit phases the gesture. Linux's completion fixture supplies a reader
       // sample only to a scroller that handles scrollend; other carriers refuse.
       const readerSample = host === 'linux' && node.handlers?.includes('scrollend');
+      if (opts.paced && !(host === 'macos' || host === 'mac'))
+        throw new Error(`${host} cannot pace a wheel; \`paced\` is the AppKit carrier's`);
       if (opts.gesture && !(host === 'macos' || host === 'mac' || readerSample))
         throw new Error(`${host} cannot phase a wheel; \`gesture\` is the AppKit carrier's`);
       if ((opts.fling || opts.hold || opts.release) && !(host === 'macos' || host === 'mac'))
@@ -557,7 +559,7 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
     /** A share another app sends (LLP 1133.024 D9): `type <root> "share:?text=…&files=<path>"`, handed with the
      * app's `share_target` to the host's claim path; the web takes its text as its GET share target's location. */
     async share(target, href) {
-      const shareTarget = appShareTarget(app),
+      const shareTarget = appShareTarget(app, host),
         share = driverShare(href, process.cwd());
       if (host === 'web') return s.type(target, webShareLocation(shareTarget, share));
       const node = await s.find(target);

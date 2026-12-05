@@ -46,10 +46,10 @@ export async function appFile(path, appId) {
 const urlPending = new Map();
 /** An `app:/` source for an `image` or `video` (D7): an object URL for the
  * app's current file in its store, or this page's unstored pick — or '' when
- * there is none. A file that changed gets a new URL; the last one is revoked.
- * Concurrent readers of the same path share the newest in-flight lookup instead
- * of observing an empty cache while the later read is still pending, and
- * completed misses retain no map entries. */
+ * there is none. A file that changed gets a new URL; the last one is revoked,
+ * as a deleted file's is (`retire`). Concurrent readers of the same path share
+ * the newest in-flight lookup instead of observing an empty cache while the
+ * later read is still pending, and completed misses retain no map entries. */
 async function appURL(path, appId) {
   let promise;
   promise = (async () => {
@@ -60,8 +60,8 @@ async function appURL(path, appId) {
     } catch {
       if (urlPending.get(path) !== promise) return urlPending.get(path) ?? urls.get(path)?.[0] ?? '';
       const was = urls.get(path);
-      if (was) URL.revokeObjectURL(was[0]);
       urls.delete(path);
+      if (was) retire(was[0]);
       return ''; // no such file, or not an app:/data|cache|tmp path: nothing to show
     } finally {
       if (urlPending.get(path) === promise) urlPending.delete(path);
@@ -73,12 +73,23 @@ async function appURL(path, appId) {
 function made(path, blob, version) {
   const was = urls.get(path);
   if (was && was[1] === version) return was[0];
-  if (was) URL.revokeObjectURL(was[0]);
   const url = URL.createObjectURL(blob);
   urls.set(path, [url, version]);
+  if (was) retire(was[0]);
   return url;
 }
+// A URL the cache has stopped answering is revoked in the next task, not at
+// once. An element shown the cached URL earlier in this task (symbols.js
+// `appSource`, at its mount) resolves it in a microtask (HTML, "update the
+// image data"), and in Chromium a URL revoked before that microtask fails to
+// load. By the next task that fetch holds its blob, which a revoke does not
+// take from it (URL Standard, "blob URL entry"), and the reader this lookup
+// answers has taken the new URL.
+function retire(url) {
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
 globalThis.exact.appURL = appURL;
+globalThis.exact.appURLCached = path => urls.get(path)?.[0] ?? null;
 
 // A bundled page's given files (LLP 1020.001 D7): for a page of the app's origin
 // under its `assets/` or `deck/` (an .html or .htm file), read as the URL parser
@@ -276,6 +287,43 @@ globalThis.exact.picker = function install(host) {
       if (typeof navigator.canShare !== 'function' || !navigator.canShare(members)) return 'share: refused: this browser cannot share these files';
       return navigator.share(members).then(() => 'share: shared', e => e?.name === 'AbortError' ? 'share: dismissed' : `share: refused: ${e?.name ?? e}`);
     },
+    /** `showFile(path, title=)` (LLP 1069.012 D3): read `app:/` bytes and either
+     * navigate the synchronously opened, opener-severed `tab` to a strictly
+     * allowlisted passive inline MIME Blob URL (PDF, plain text, raster image,
+     * audio, video) or force an `application/octet-stream` `<a download>` for
+     * active/scriptable/unknown types (.html, .htm, .xhtml, .svg, .xml, etc.). */
+    async showFile(path, title, tab) {
+      let blob;
+      try {
+        blob = (await appFile(path, host.appId)).blob;
+      } catch (e) {
+        try { tab?.close?.(); } catch {}
+        return `showFile: refused: ${e?.message ?? e}`;
+      }
+      const base = path.split('/').pop() || 'file';
+      const safeMime = passiveInlineMime(base);
+      if (safeMime && tab) {
+        const url = URL.createObjectURL(new Blob([blob], { type: safeMime }));
+        try {
+          if (typeof tab.location?.replace === 'function') tab.location.replace(url);
+          else tab.location.href = url;
+        } catch {
+          try { tab.location = url; } catch {}
+        }
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        return 'showFile: opened';
+      }
+      try { tab?.close?.(); } catch {}
+      const cleanName = (typeof title === 'string' && title.trim() ? title.trim() : base)
+        .replace(/[/\\\x00-\x1f\x7f]/g, '_');
+      const url = URL.createObjectURL(new Blob([blob], { type: 'application/octet-stream' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = cleanName && cleanName !== '.' && cleanName !== '..' ? cleanName : base;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      return 'showFile: opened';
+    },
     /** The element's own `change`: what the person chose. */
     change: (el, id) => el.files?.length ? deliver(id, [...el.files], since()).finally(() => { el.value = ''; }) : Promise.resolve(),
     cancel: (id) => since()(id, 27, ''),
@@ -307,4 +355,42 @@ function typeFor(name) {
     bmp: 'image/bmp', ico: 'image/vnd.microsoft.icon',
     svg: 'image/svg+xml', mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg', mp4: 'video/mp4', mov: 'video/quicktime', m4v: 'video/x-m4v', webm: 'video/webm', pdf: 'application/pdf', html: 'text/html', htm: 'text/html', xhtml: 'application/xhtml+xml', xml: 'application/xml', json: 'application/json', md: 'text/markdown', markdown: 'text/markdown', txt: 'text/plain', log: 'text/plain', csv: 'text/csv', tsv: 'text/tab-separated-values', css: 'text/css', yaml: 'application/yaml', yml: 'application/yaml' };
   return Object.hasOwn(types, ext) ? types[ext] : 'application/octet-stream';
+}
+
+// Strictly passive inline MIME allowlist for `showFile` (LLP 1069.012 D3).
+// Excludes .html, .htm, .xhtml, .svg, .xml, scripts, and unknown types to prevent
+// same-origin Blob XSS.
+const PASSIVE_INLINE_MIME = {
+  pdf: 'application/pdf',
+  txt: 'text/plain;charset=utf-8',
+  log: 'text/plain;charset=utf-8',
+  md: 'text/plain;charset=utf-8',
+  markdown: 'text/plain;charset=utf-8',
+  csv: 'text/plain;charset=utf-8',
+  tsv: 'text/plain;charset=utf-8',
+  json: 'text/plain;charset=utf-8',
+  yaml: 'text/plain;charset=utf-8',
+  yml: 'text/plain;charset=utf-8',
+  css: 'text/plain;charset=utf-8',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  ogg: 'audio/ogg',
+  flac: 'audio/flac',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  m4v: 'video/x-m4v',
+};
+function passiveInlineMime(name) {
+  const ext = name.includes('.') ? name.toLowerCase().split('.').pop() : '';
+  return Object.hasOwn(PASSIVE_INLINE_MIME, ext) ? PASSIVE_INLINE_MIME[ext] : null;
 }

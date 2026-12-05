@@ -15,8 +15,11 @@
 //!    `navigate` handler.
 //!
 //! With no navigation root, or no visit beneath and no control, nothing
-//! takes it, and the shell leaves the app. A node that merely has
-//! `id="back"` is not a Back control: the root names it.
+//! takes it, and the shell leaves the app — except on Android, where Back at
+//! the root of another declared tab returns to the first declared tab through
+//! `navigate` or `select` after layers, authored controls and Android TV's
+//! Escape target have nothing to take (LLP 1115.001 D6). A node that merely
+//! has `id="back"` is not a Back control: the root names it.
 //!
 //! Who asks: Android's system Back (`canvas/keys.rs`), and on a desktop
 //! (LLP 1115.000 D5.4) a mouse's back button and the keys a desktop goes
@@ -238,8 +241,8 @@ impl<D: DataSource> Presenter<D> {
 
     /// Whether Back would go to the route now, as D6 orders it, and could
     /// take it away: no surface of the top layer takes it first and the
-    /// route's Back control is not refused. What a predictive Back may
-    /// preview (`stage/touch.rs`); a handler can still keep the route.
+    /// route's Back control is not refused. The preview draws a pop within the
+    /// selected stack (`stage/touch.rs`); cross-tab returns switch on release.
     pub(super) fn back_previewable(&self) -> bool {
         !self.surface_takes_back()
             && matches!(
@@ -248,11 +251,41 @@ impl<D: DataSource> Presenter<D> {
             )
     }
 
+    /// Set Android's start-destination Back rule explicitly in unit tests.
+    #[cfg(test)]
+    pub(crate) fn serve_android_back(&mut self, enabled: bool) {
+        self.requests.android_tab_back = enabled;
+        self.back_changed();
+    }
+
+    /// Android Back at the root of another declared tab returns to the first
+    /// declared tab (LLP 1115.001 D6), after layers, `self.back()` and
+    /// Android TV's Escape target have nothing to take.
+    fn tab_root_back(&self) -> Option<(ViewId, u64)> {
+        if !self.requests.android_tab_back {
+            return None;
+        }
+        let target = self.host.runner().tab_back_target()?;
+        let root = self.navigation_root()?;
+        let node = self.host.kernel().node(root)?;
+        if node.node_type == NodeType::WebView {
+            return None;
+        }
+        let selected = node.props.str(PropId::NavigationKey)?;
+        if selected.parse::<u64>().ok() != Some(target.from) {
+            return None;
+        }
+        Some((root, target.from))
+    }
+
     /// Whether system Back would be taken now: what a shell's back callback
     /// is enabled by, so that Back with nowhere to go leaves the app with
     /// the system's own animation (D6).
     pub fn back_goes(&mut self) -> bool {
-        self.surface_takes_back() || self.back().is_some() || self.remote_back_target().is_some()
+        self.surface_takes_back()
+            || self.back().is_some()
+            || self.remote_back_target().is_some()
+            || self.tab_root_back().is_some()
     }
 
     /// The first hosted view needs the current identities before it registers a callback.
@@ -297,18 +330,16 @@ impl<D: DataSource> Presenter<D> {
     }
 
     pub(crate) fn back_layers(&mut self) -> BackLayers {
-        let route = self.back().is_some() || self.remote_back_target().is_some();
+        let route = self.back().is_some()
+            || self.remote_back_target().is_some()
+            || self.tab_root_back().is_some();
         let (stacked_sheets, selected) = self.back_sheets();
         let sheet = selected.filter(|_| route);
         BackLayers {
             route,
             sheet: sheet.unwrap_or_default(),
             stacked_sheets,
-            popover: self
-                .alert
-                .as_ref()
-                .filter(|_| self.alert_root().is_some() && self.alert_takes_back())
-                .map_or(0, |open| open.serial),
+            popover: self.dismissible_alert().map_or(0, |open| open.serial),
             menu: self.menu.unwrap_or_default(),
             window: self.surface().map_or(0, |window| window.serial),
             opening: self.requests.opening_back_layers.clone(),
@@ -328,11 +359,25 @@ impl<D: DataSource> Presenter<D> {
     /// control refused it (journaled, as a key's is). `None` with nowhere
     /// to go back to.
     pub(crate) fn agent_back(&mut self, now_ms: f64) -> Option<serde_json::Value> {
+        self.live_painted_menu();
         let (what, refused) = if self.surface_takes_back() {
+            let layer = (
+                self.menu,
+                self.surface_mark().0,
+                self.dismissible_alert().map(|a| a.serial),
+            );
             self.system_back(now_ms);
-            ("dialog", self.surface_takes_back().then_some("the surface stayed open: its closedby is \"none\", it is a manual popover, or a `cancel` handler prevented the close"))
-        } else {
-            let refused = matches!(self.back()?, Back::Refused);
+            let stayed_open = match layer {
+                (Some(menu), _, _) => self.menu == Some(menu),
+                (_, Some(window), _) => self.surface_mark().0 == Some(window),
+                (_, _, Some(alert)) => self.alerts.iter().any(|a| a.serial == alert),
+                _ => unreachable!("a surface takes Back"),
+            };
+            let reason = "the surface stayed open: its closedby is \"none\", it is a manual \
+                          popover, or a `cancel` handler prevented the close";
+            ("dialog", stayed_open.then_some(reason))
+        } else if let Some(back) = self.back() {
+            let refused = matches!(back, Back::Refused);
             self.system_back(now_ms);
             (
                 "route",
@@ -340,6 +385,11 @@ impl<D: DataSource> Presenter<D> {
                     "the route's navigationBack control is disabled or has no press handler",
                 ),
             )
+        } else if self.remote_back_target().is_none() && self.tab_root_back().is_some() {
+            self.system_back(now_ms);
+            ("route", None)
+        } else {
+            return None;
         };
         let mut answer = serde_json::json!({ "back": what, "delivery": "platform" });
         if let Some(why) = refused {
@@ -354,6 +404,7 @@ impl<D: DataSource> Presenter<D> {
         // D6 step 2: an open select's menu, or an open surface of the top
         // layer (D10), closes before any route is asked, where its own rule
         // lets Back close it.
+        self.live_painted_menu();
         if self.close_menu() || self.dismiss_surface(now_ms) {
             return true;
         }
@@ -408,21 +459,39 @@ impl<D: DataSource> Presenter<D> {
     fn route_back(&mut self, now_ms: f64) -> bool {
         let Some(back) = self.back() else {
             // A TV's remote has no Escape key: its Back is one (LLP 1115.001.003 D3).
-            return self.remote_back(now_ms);
+            if self.remote_back(now_ms) {
+                return true;
+            }
+            let Some((root, visit)) = self.tab_root_back() else {
+                return false;
+            };
+            let error = self.not_the_persons(|p| {
+                p.host
+                    .host_tab_back(root, visit, now_ms)
+                    .or(p.after_commit())
+            });
+            if let Some(error) = error {
+                self.host.log(error);
+            }
+            self.stage_back_done(now_ms);
+            return true;
         };
         let error = match back {
             Back::Press(control) => {
                 self.activate_with(control, now_ms, false);
                 None
             }
-            Back::Navigate(root, location) => self
-                .host
-                .dispatch_at(root, Event::Navigate(location), now_ms)
-                .or(self.after_commit()),
-            Back::Pop(visit) => match self.host.host_back(visit, now_ms) {
-                Ok(_) => self.after_commit(),
+            // A Back by the root's `navigate` or a pop starts no work of the person's (LLP 1123
+            // D6); the authored control's press above is theirs
+            Back::Navigate(root, location) => self.not_the_persons(|p| {
+                (p.host)
+                    .dispatch_at(root, Event::Navigate(location), now_ms)
+                    .or(p.after_commit())
+            }),
+            Back::Pop(visit) => self.not_the_persons(|p| match p.host.host_back(visit, now_ms) {
+                Ok(_) => p.after_commit(),
                 Err(error) => Some(error),
-            },
+            }),
             Back::Refused => Some(
                 "system Back refused: the route's navigationBack control is disabled or has no press handler"
                     .into(),
@@ -451,7 +520,9 @@ impl<D: DataSource> Presenter<D> {
         let Some(root) = self.navigation_root() else {
             return false;
         };
-        let error = self.host.host_forward(root, now_ms).or(self.after_commit());
+        // A Forward starts no work of the person's, as a Back by the root's `navigate` (LLP 1123 D6)
+        let error =
+            self.not_the_persons(|p| p.host.host_forward(root, now_ms).or(p.after_commit()));
         if let Some(error) = error {
             self.host.log(error);
         }

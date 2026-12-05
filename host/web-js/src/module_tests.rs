@@ -2,6 +2,8 @@
 //! third-party interface (LLP 1133.030 D12).
 use exact_runner::{agent, Dispatch, Outcome, Reply, Request, Runner, Value, Work};
 use serde_json::{json, Value as Json};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const EPOCH: u64 = 1_800_000_000_000;
@@ -26,17 +28,20 @@ impl exact_runner::DataSource for Granted {
     }
 }
 
-fn plan() -> exact_plan::Plan {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = root.join(format!(
-        "target/module-substitute-{}-{}",
+fn fixture_dir() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../target/module-substitute-{}-{}",
         std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn plan() -> exact_plan::Plan {
+    let dir = fixture_dir();
     let package = dir.join("node_modules/@fixture/chime");
     std::fs::create_dir_all(&package).unwrap();
-    let fixture = root.join("contract/cli/tests/chime");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contract/cli/tests/chime");
     let mut interface: Json =
         serde_json::from_slice(&std::fs::read(fixture.join("exact.json")).unwrap()).unwrap();
     interface["permission"][0]["requires"] = json!({"web": ["ping"]});
@@ -92,10 +97,14 @@ fn prefer(name: &str, state: &str) -> Json {
 
 type Replies = Arc<Mutex<Vec<Json>>>;
 
-/// Data code's call of a module name, in the person's cause: a call with none is refused (LLP 1133.023 D7a).
-fn data_call(r: &mut Runner<Granted>, body: &Json, replies: &Replies) {
+/// Data code's call of a module name, in the person's cause unless `uncaused` (LLP 1133.023 D7a).
+fn data_call(r: &mut Runner<Granted>, body: &Json, replies: &Replies, uncaused: bool) {
     let request = Request::native(body.to_string().into_bytes());
-    let Dispatch::Run(work) = r.as_person(|r| r.native_work(&request)) else {
+    let Dispatch::Run(work) = (if uncaused {
+        r.native_work(&request)
+    } else {
+        r.as_person(|r| r.native_work(&request))
+    }) else {
         panic!("a module call is work");
     };
     let replies = replies.clone();
@@ -137,12 +146,14 @@ fn snapshot(r: &mut Runner<Granted>, replies: &Replies) -> Json {
         r,
         &json!({"extension": "chime", "source": "chimeStatus"}),
         &status,
+        false,
     );
     let listed = Arc::new(Mutex::new(Vec::new()));
     data_call(
         r,
         &json!({"extension": "chime", "source": "chimes"}),
         &listed,
+        false,
     );
     json!({"entries": entries, "permissions": ext["chime"]["permissions"], "held": held,
         "listed": listed.lock().unwrap().last(),
@@ -150,7 +161,7 @@ fn snapshot(r: &mut Runner<Granted>, replies: &Replies) -> Json {
         "heard": r.slot("heard").and_then(Value::as_number).map(|n| n as u64)})
 }
 
-fn runner(plan: &exact_plan::Plan, steps: &[Json]) -> Vec<Json> {
+fn boot(plan: &exact_plan::Plan) -> Runner<Granted> {
     let mut r = exact_runner::time::launching(
         Some(exact_runner::time::WallTime {
             epoch_at_zero: EPOCH as f64,
@@ -168,6 +179,11 @@ fn runner(plan: &exact_plan::Plan, steps: &[Json]) -> Vec<Json> {
         },
     );
     r.set_module_target("web");
+    r
+}
+
+fn runner(plan: &exact_plan::Plan, steps: &[Json]) -> Vec<Json> {
+    let mut r = boot(plan);
     let replies = Replies::default();
     let mut out = Vec::new();
     for step in steps {
@@ -175,7 +191,7 @@ fn runner(plan: &exact_plan::Plan, steps: &[Json]) -> Vec<Json> {
             r.act("arm", Vec::new()).unwrap();
         }
         if let Some(body) = step.get("call") {
-            data_call(&mut r, body, &replies);
+            data_call(&mut r, body, &replies, step["uncaused"] == true);
         }
         if let Some(body) = step.get("prefer") {
             let mut body = body.clone();
@@ -217,40 +233,15 @@ fn runner(plan: &exact_plan::Plan, steps: &[Json]) -> Vec<Json> {
 }
 
 fn js(plan: &exact_plan::Plan, steps: &[Json]) -> Json {
-    let mut rows = serde_json::Map::new();
-    for m in &plan.modules {
-        let source = &plan.sources[m.source.0 as usize];
-        let options: Json = if source.params.len == 0 {
-            Json::Null
-        } else {
-            serde_json::from_str(&crate::emit::surface_type_json(
-                plan,
-                plan.source_params[source.params.start as usize].ty,
-            ))
-            .unwrap()
-        };
-        rows.insert(
-            plan.str(source.name).into(),
-            json!([
-                format!("{}.{}", plan.str(m.extension), plan.str(m.declared)),
-                m.send,
-                serde_json::from_str::<Json>(plan.str(m.substitute)).unwrap(),
-                serde_json::from_str::<Json>(&crate::emit::surface_type_json(plan, source.ty))
-                    .unwrap(),
-                plan.str(m.request),
-                options,
-                m.live,
-            ]),
-        );
-    }
-    let script = format!(
-        "const rows={}; const steps={}; const epoch={EPOCH};\n{DRIVE}",
-        Json::Object(rows),
-        json!(steps)
-    );
+    run_js(plan, &format!("const steps={};\n{DRIVE}", json!(steps)))
+}
+
+fn run_js(plan: &exact_plan::Plan, drive: &str) -> Json {
+    let rows = crate::facts::module_rows(plan);
+    let script = format!("const rows={rows}; const epoch={EPOCH};\n{MODULE_PRELUDE}\n{drive}");
     let out = std::process::Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
         .args(["-e", &script])
-        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .output()
         .unwrap();
     assert!(
@@ -261,7 +252,7 @@ fn js(plan: &exact_plan::Plan, steps: &[Json]) -> Json {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-const DRIVE: &str = r#"
+const MODULE_PRELUDE: &str = r#"
 import {mock} from 'bun:test';
 mock.module('./host/web-js/navigation.js', () => import('./host/web/navigation.js'));
 for (const n of ['prompt-glue', 'alert-message', 'menu-rows']) mock.module(`./host/web-js/${n}.js`, () => ({}));
@@ -271,13 +262,16 @@ globalThis.location = new URL(`http://fixture.invalid/?agent&epoch=${epoch}`);
 const {modules} = await import('./host/web-js/modules.js');
 const rt = await import('./host/web-js/rt.js');
 rt.clock.agent = true;
+"#;
+
+const DRIVE: &str = r#"
 rt.data.grants = 'device.alarms timer';
 let heard = 0;
 modules(rows, {}, {}, {'chime.chimeclick': [() => () => { heard++; }, 'activation', 4, ['s'], 'heardChime']});
 const ext = exact.extensions, replies = [], out = [];
 for (const step of steps) {
   if (step.arm) rt.every(500, () => { rt.Hosts.holdChime('app', ['t']); return true; }, true, 'pauseOnSeek');
-  if (step.call) ext.call(step.call).then(v => replies.push(v));
+  if (step.call) (step.uncaused ? ext.call(step.call) : rt.Origin.run('app', () => ext.call(step.call))).then(v => replies.push(v));
   if (step.prefer) { const v = ext.prefer(step.prefer); if (v.error) throw Error(v.error); }
   if (step.clock != null) rt.advance(step.clock);
   if (step.answer) { const v = ext.answer({op:'tap', ticket:ext.holds()[0].ticket, choice:step.answer}); if (v.error) throw Error(v.error); }
@@ -285,11 +279,296 @@ for (const step of steps) {
   await Promise.resolve();
   const entries = ext.declared().chimes.map(({ref, ...e}) => e);
   out.push({entries, permissions:ext.state().chime.permissions, held:ext.holds().map(h=>h.device.args.capability),
-    status:await ext.call({extension:'chime',source:'chimeStatus'}),
-    listed:await ext.call({extension:'chime',source:'chimes'}), replies:[...replies], heard});
+    status:await rt.Origin.run('app', () => ext.call({extension:'chime',source:'chimeStatus'})),
+    listed:await rt.Origin.run('app', () => ext.call({extension:'chime',source:'chimes'})), replies:[...replies], heard});
 }
 console.log(JSON.stringify(out));
 "#;
+
+/// An app with three readers of `placedWidgets` (LLP 1126.005 D4): `library` in
+/// the root, `progress` in a child component, and `perItem`, asked once for each
+/// element of a list. `widget_plan` writes `EDITION` and `LIBRARY_FIELDS`.
+const WIDGET_APP: &str = r#"use placedWidgets from "@exact/widgets"
+
+shape LibraryChoice
+  book: option<string>
+  shelf: option<string>
+EDITION
+shape ProgressChoice
+  shelf: option<string>
+  book: option<string>
+
+shape PlacedLibrary
+LIBRARY_FIELDS
+
+shape PlacedProgress
+  placements: ProgressChoice[]
+  readAt: option<number>
+
+component App
+  resource library = placedWidgets(kind="library") as shape PlacedLibrary else empty()
+  resource perItem = placedWidgets(kind="library") for item in [1, 2] as shape PlacedLibrary
+  view
+    Child()
+
+component Child
+  resource progress = placedWidgets(kind="progress") as shape PlacedProgress else empty()
+  view
+    text "progress"
+
+shape Props
+  title: string
+
+component Library
+  props
+    title: string
+  inject
+    snapshot_configuration: LibraryChoice
+  view
+    text "library widget"
+
+component Progress
+  props
+    title: string
+  inject
+    snapshot_configuration: ProgressChoice
+  view
+    text "progress widget"
+"#;
+
+/// `WIDGET_APP` compiled. Without `extra_field` the two choices hold the same
+/// fields in opposite orders and both outer shapes put `placements` first, so
+/// the readers' type codes are equal and only the field names tell them apart.
+/// With it the library's choice has an `edition`, which the progress choice
+/// lacks, and its outer shape puts `readAt` first.
+fn widget_plan(extra_field: bool) -> exact_plan::Plan {
+    let dir = fixture_dir();
+    let package = dir.join("node_modules/@exact/widgets");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/widgets");
+    for file in ["package.json", "exact.json", "apple/exact.json"] {
+        std::fs::create_dir_all(package.join(file).parent().unwrap()).unwrap();
+        std::fs::copy(source.join(file), package.join(file)).unwrap();
+    }
+    let widget = |kind: &str, component: &str, fields: &[&str]| {
+        let parameters: Vec<_> = fields
+            .iter()
+            .map(|name| json!({"name":name,"title":name,"type":"entity","entity":name}))
+            .collect();
+        json!({"kind":kind,"families":["systemSmall"],"component":component,"props":"Props",
+            "refresh":format!("refresh{component}"),"preview":{"title":"Preview"},
+            "configuration":{"title":kind,"parameters":parameters}})
+    };
+    let (library, edition, fields) = if extra_field {
+        (
+            widget("library", "Library", &["book", "shelf", "edition"]),
+            "  edition: option<string>\n",
+            "  readAt: option<number>\n  placements: LibraryChoice[]",
+        )
+    } else {
+        (
+            widget("library", "Library", &["book", "shelf"]),
+            "",
+            "  placements: LibraryChoice[]\n  readAt: option<number>",
+        )
+    };
+    let manifest = json!({"name":"T","app":{"id":"com.example.t","name":"T"},
+        "intents":{"entities":{"book":{"title":"Book"},"shelf":{"title":"Shelf"},"edition":{"title":"Edition"}}},
+        "widgets":[library, widget("progress", "Progress", &["shelf", "book"])]});
+    std::fs::write(dir.join("app.json"), manifest.to_string()).unwrap();
+    let entry = dir.join("app.contract");
+    std::fs::write(
+        &entry,
+        WIDGET_APP
+            .replace("EDITION", edition)
+            .replace("LIBRARY_FIELDS", fields),
+    )
+    .unwrap();
+    let compiled = contract::compile_path_all(&entry, false);
+    std::fs::remove_dir_all(dir).unwrap();
+    compiled.unwrap_or_else(|e| panic!("{e:?}")).0
+}
+
+const WIDGET_DRIVE: &str = r#"
+modules(rows);
+const out = [];
+for (const value of values) {
+  const result = exact.extensions.prefer({extension: {'widgets.placedWidgets': value}});
+  const answers = await Promise.all(names.map(async (name, i) => {
+    try {
+      return await rt.data.reserved.placedWidgets(null, [[i === 1 ? 'progress' : 'library']], name);
+    } catch (e) { return {error: e.message}; }
+  }));
+  out.push({error: result.error ?? null, answers});
+}
+console.log(JSON.stringify(out));
+"#;
+
+/// After each of `values` is preferred: the refusal, if any, and what each
+/// reader is answered, on the JS target (a record is its fields in the reader's
+/// order) and in the runner (the agent's `state`).
+fn widget_snapshots(extra_field: bool, values: &[Json]) -> Json {
+    let plan = widget_plan(extra_field);
+    let child = plan
+        .resources
+        .iter()
+        .map(|r| plan.str(r.name))
+        .find(|name| name.starts_with("progress#"))
+        .expect("the child reader has a component suffix");
+    let names = ["library", child, "perItem"];
+    let js = run_js(
+        &plan,
+        &format!(
+            "const names={}; const values={};\n{WIDGET_DRIVE}",
+            json!(names),
+            json!(values)
+        ),
+    );
+    let mut r = boot(&plan);
+    let runner: Vec<Json> = values
+        .iter()
+        .map(|value| {
+            let req = json!({"op":"prefer","extension":{"widgets.placedWidgets":value}});
+            let result = r.extension_agent(&req.to_string()).unwrap().1;
+            let state: Json = serde_json::from_str(&agent::state(&r)).unwrap();
+            let answers = names.map(|name| &state["resources"][name]);
+            json!({"error":result.err(),"answers":answers})
+        })
+        .collect();
+    json!({"js":js,"runner":runner})
+}
+
+const NFC_APP: &str = r#"use write, makeReadOnly, NDEFWriteResult, NDEFMessageInit, NDEFRecordInit from "@exact/nfc"
+
+component App
+  mutation written as shape NDEFWriteResult
+  mutation locked as shape NDEFWriteResult
+  action writeUrl
+    send written = write(message=NDEFMessageInit(records=[NDEFRecordInit(recordType="url", mediaType=none, id=none, encoding=none, lang=none, data=some("https://example.com/"))]))
+  action lock
+    send locked = makeReadOnly()
+  view
+    text "nfc"
+"#;
+
+/// An app that writes and locks through `@exact/nfc`, whose lock asks a
+/// permission of its own, `nfc-lock`: separate permissions let a test grant a
+/// write before an earlier lock.
+fn nfc_plan() -> exact_plan::Plan {
+    let dir = fixture_dir();
+    let package = dir.join("node_modules/@exact/nfc");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/nfc");
+    let files = [
+        "package.json",
+        "apple/exact.json",
+        "android/exact.json",
+        "web/exact.json",
+    ];
+    for file in files {
+        std::fs::create_dir_all(package.join(file).parent().unwrap()).unwrap();
+        std::fs::copy(source.join(file), package.join(file)).unwrap();
+    }
+    let mut interface: Json =
+        serde_json::from_slice(&std::fs::read(source.join("exact.json")).unwrap()).unwrap();
+    let nfc = interface["permission"].take();
+    let lock = json!({"name": "nfc-lock", "denied": nfc["denied"], "targets": nfc["targets"]});
+    interface["permission"] = json!([nfc, lock]);
+    for name in interface["names"].as_array_mut().unwrap() {
+        if name["request"] == true {
+            let lock = name["send"] == "makeReadOnly";
+            name["permission"] = json!(if lock { "nfc-lock" } else { "nfc" });
+        }
+    }
+    std::fs::write(package.join("exact.json"), interface.to_string()).unwrap();
+    let entry = dir.join("app.contract");
+    std::fs::write(&entry, NFC_APP).unwrap();
+    let compiled = contract::compile_path_all(&entry, false);
+    std::fs::remove_dir_all(dir).unwrap();
+    compiled.unwrap_or_else(|e| panic!("{e:?}")).0
+}
+
+const NFC_DRIVE: &str = r#"
+rt.data.grants = 'device.nfc';
+modules(rows);
+const ext = exact.extensions, replies = [], writes = [];
+const message = {records: [{recordType: 'url', data: 'https://example.com/'}]};
+const send = (send, args = {}) => rt.Origin.run('app', () => ext.call({extension: 'nfc', send, args})).then(v => replies.push([send, v]));
+const waiting = async () => {
+  await Promise.resolve();
+  writes.push(ext.holds().filter(h => h.device.capability === 'write').map(h => h.device.args.request));
+};
+const allow = permission => {
+  const v = ext.answer({op: 'tap', ticket: ext.holds().find(h => h.device.args.capability === permission).ticket, choice: 'allow'});
+  if (v.error) throw Error(v.error);
+  return waiting();
+};
+send('makeReadOnly');
+send('write', {message});
+await allow('nfc');
+await allow('nfc-lock');
+ext.prefer({permission: {nfc: 'prompt'}});
+send('write', {message});
+await waiting();
+await allow('nfc');
+send('makeReadOnly');
+await waiting();
+console.log(JSON.stringify({writes, replies}));
+"#;
+
+/// The JS target's half of `module_nfc.rs`'s test of this name, then a lock
+/// held outright, which replaces the write as it is held.
+#[test]
+fn a_call_claims_the_reader_when_its_permission_is_granted() {
+    let abort = json!({"error": "AbortError"});
+    let (write, lock) = (json!(["write"]), json!(["makeReadOnly"]));
+    assert_eq!(
+        run_js(&nfc_plan(), NFC_DRIVE),
+        json!({
+            "writes": [write, lock, lock, write, lock],
+            "replies": [["write", abort], ["makeReadOnly", abort], ["write", abort]],
+        })
+    );
+}
+
+/// Readers whose type codes are equal are each answered in their own field order.
+#[test]
+fn placed_widgets_decode_equal_type_codes_in_reader_order() {
+    let value = json!({"readAt":12,"placements":[{"book":"b1","shelf":"reading"}]});
+    let js_library = json!([[["b1", "reading"]], 12]);
+    assert_eq!(
+        widget_snapshots(false, std::slice::from_ref(&value)),
+        json!({
+            "js": [{"error":null,"answers":[js_library,[[["reading","b1"]],12],js_library]}],
+            "runner": [{"error":null,"answers":[value,value,[value,value]]}],
+        })
+    );
+}
+
+/// One preferred value answers every reader, so a value one reader's shape does
+/// not take is refused, naming that reader, and the earlier value still answers.
+#[test]
+fn placed_widgets_check_a_preferred_value_against_every_reader() {
+    let value = json!({"readAt":12,"placements":[{"book":"b1","shelf":"reading"}]});
+    let refused =
+        json!({"readAt":34,"placements":[{"book":"b2","shelf":"done","edition":"first"}]});
+    let js_library = json!([12, [["b1", "reading", null]]]);
+    let js = json!([js_library, [[["reading", "b1"]], 12], js_library]);
+    let library =
+        json!({"readAt":12,"placements":[{"book":"b1","shelf":"reading","edition":null}]});
+    let runner = json!([library, value, [library, library]]);
+    assert_eq!(
+        widget_snapshots(true, &[value, refused]),
+        json!({
+            "js": [
+                {"error":null,"answers":js},
+                {"error":"prefer extension: widgets.placedWidgets.placements[0]: field `edition` is not in the shape, as `progress` reads it","answers":js},
+            ],
+            "runner": [
+                {"error":null,"answers":runner},
+                {"error":"prefer extension: widgets.placedWidgets: field `placements`: field `edition` is not in the shape, as `progress` reads it","answers":runner},
+            ],
+        })
+    );
+}
 
 fn compare(plan: &exact_plan::Plan, steps: &[Json]) {
     let js = js(plan, steps);
@@ -461,4 +740,38 @@ fn empty_notification_tags_neither_replace_nor_close_posts() {
                 .all(|e| e["delivered"] == true));
         }
     }
+}
+
+#[test]
+fn uncaused_data_call_and_origin_none_match_the_runner() {
+    let mut plan = plan();
+    let i = plan
+        .modules
+        .iter()
+        .position(|m| plan.str(m.declared) == "setChime")
+        .unwrap();
+    let mut sub: Json = serde_json::from_str(plan.str(plan.modules[i].substitute)).unwrap();
+    sub["origin"] = json!({"none": ["device", "tool"]});
+    plan.set_module_substitute(i, &sub.to_string());
+    let mut uncaused_req = call("requestChime", json!({}));
+    uncaused_req["uncaused"] = json!(true);
+    let mut uncaused_set = schedule(json!({"duration": 60000}));
+    uncaused_set["uncaused"] = json!(true);
+    let steps = vec![
+        // Prompting permission without a cause is refused person-required on both targets.
+        uncaused_req,
+        prefer("chime", "granted"),
+        prefer("ping", "granted"),
+        // Even with permission granted, origin: {"none": ["device", "tool"]} refuses an uncaused data call (device)
+        // and admits a person's call on both targets.
+        uncaused_set,
+        schedule(json!({"duration": 60000})),
+    ];
+    compare(&plan, &steps);
+    let runner_out = runner(&plan, &steps);
+    let replies = runner_out.last().unwrap()["replies"].as_array().unwrap();
+    assert_eq!(replies[0]["error"], "NotAllowedError");
+    assert_eq!(replies[1]["error"], "NotAllowedError");
+    assert_eq!(replies[1]["message"], "person-required");
+    assert_eq!(replies[2], Json::Null);
 }

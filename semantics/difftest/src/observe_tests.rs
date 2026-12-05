@@ -64,10 +64,7 @@ fn missing_and_invalid_state_paths_never_match_none() {
             ),
             Default::default(),
         )];
-        assert!(
-            crate::expectations_on(&missing, &plan, &lines).is_err(),
-            "{path}"
-        );
+        assert!(crate::expectations(&missing).is_err(), "{path}");
     }
     for path in [
         "gateway.missing",
@@ -114,7 +111,6 @@ fn state_paths_match_on_runner_and_lean_observations() {
         let plan = compile(&s.case).unwrap();
         let (runner, lean) = outcome.observations.unwrap();
         for lines in [runner, lean] {
-            crate::expectations_on(s, &plan, &lines).unwrap();
             let last = crate::chunks(&lines).last().copied().unwrap();
             assert_eq!(
                 crate::state_path::value(&plan, last, "held.phase.state"),
@@ -221,6 +217,26 @@ fn queued_commits_name_the_mutation_and_then_names_the_action() {
 }
 
 #[test]
+fn refused_queue_turns_account_for_at_most_one_dropped_send_each() {
+    let before = ["slot seen 0", "queued save 2", "queued post 1"].map(str::to_string);
+    let refused = ["ran queue save refused", "ran queue save refused"].map(str::to_string);
+    for (after, refusals, moved) in [
+        (["slot seen 0", "queued save 1", "queued post 1"], 1, false),
+        (["slot seen 1", "queued save 1", "queued post 1"], 1, true),
+        (["slot seen 0", "queued save 1", "queued post 0"], 1, true),
+        (["slot seen 0", "queued save 3", "queued post 1"], 1, true),
+        (["slot seen 0", "queued save 0", "queued post 1"], 1, true),
+        (["slot seen 0", "queued save 0", "queued post 1"], 2, false),
+    ] {
+        assert_eq!(
+            observe::moved_untraced(&before, &after.map(str::to_string), &refused[..refusals]),
+            moved,
+            "{after:?} with {refusals} refusals"
+        );
+    }
+}
+
+#[test]
 fn land_has_no_timer_commit_and_an_unmodeled_receipt_is_marked() {
     let source = include_str!("../../corpus/properties/land.contract");
     let mut s = script::scripted("land", source, None).unwrap().remove(0);
@@ -311,7 +327,7 @@ test "type in both fields"
         Oracle::for_case(&plan, &s.case),
         &s.case.events,
     );
-    crate::expectations_on(&s, &plan, &lines).unwrap();
+    crate::expectations(&s).unwrap();
     assert_eq!(
         lines
             .iter()
@@ -366,7 +382,7 @@ fn a_module_read_is_a_host_fact_and_its_source_a_module() {
         Oracle::for_case(&plan, &s.case),
         &s.case.events,
     );
-    crate::expectations_on(&s, &plan, &lines).unwrap();
+    crate::expectations(&s).unwrap();
     let oracle = oracle.unwrap();
     assert_eq!(oracle.host_sources(), ["geolocationStatus"]);
     let text = oracle.text();
@@ -434,17 +450,11 @@ test "bounds"
     ));
     let s = script::scripted("bounds", source, None).unwrap().remove(0);
     assert!(s.delivery.stopped.is_none());
-    let plan = compile(&s.case).unwrap();
-    let (lines, _) = observe::run(
-        plan.clone(),
-        Oracle::for_case(&plan, &s.case),
-        &s.case.events,
-    );
-    crate::expectations_on(&s, &plan, &lines).unwrap();
+    crate::expectations(&s).unwrap();
     let wrong = script::scripted("bounds", &source.replace("n >= -2", "n >= -1"), None)
         .unwrap()
         .remove(0);
-    assert!(crate::expectations_on(&wrong, &plan, &lines)
+    assert!(crate::expectations(&wrong)
         .unwrap_err()
         .contains("does not hold"));
 }
@@ -460,12 +470,12 @@ fn an_unanswered_module_read_is_no_fact() {
         .unwrap()
         .remove(0);
     let plan = compile(&s.case).unwrap();
-    let (lines, oracle) = observe::run(
+    let (_, oracle) = observe::run(
         plan.clone(),
         Oracle::for_case(&plan, &s.case),
         &s.case.events,
     );
-    crate::expectations_on(&s, &plan, &lines).unwrap();
+    crate::expectations(&s).unwrap();
     let oracle = oracle.unwrap();
     assert!(oracle.host_sources().is_empty());
     let text = oracle.text();
@@ -576,7 +586,7 @@ fn a_test_chooses_a_sources_answers_and_changes_them_between_steps() {
         Oracle::for_case(&plan, &s.case),
         &s.case.events,
     );
-    crate::expectations_on(&s, &plan, &lines).unwrap();
+    crate::expectations(&s).unwrap();
     let oracle = data.unwrap();
     let boot = oracle.text();
     assert!(boot.contains(r#""idle""#) && !boot.contains(r#""123456""#));
@@ -719,7 +729,7 @@ fn a_walk_presses_the_keys_its_key_handlers_hold() {
     let source = format!("{KEYED}\ntest \"focus traversal\"\n  type \"window\" key \"Tab\"\n");
     let tests = contract_syntax::parse(&source).unwrap().tests;
     let inputs = crate::walk::Inputs::new(&source, tests.into_iter());
-    let walk = crate::walk::generate(&plan, &base, None, 3, 0, 40, &inputs);
+    let (walk, _) = crate::walk::generate(&plan, &base, None, 3, 0, 40, &inputs);
     let keys: Vec<_> = walk
         .scripted
         .case
@@ -859,4 +869,207 @@ fn due_commands_stay_with_the_due_step_and_fold_ahead_of_the_handlers() {
     assert_eq!(steps[1][0], "== due");
     assert!(steps[2].contains(&"ran handler broken refused".into()));
     assert!(!steps[2].iter().any(|l| l == observe::OMITTED_COMMIT));
+}
+
+#[test]
+fn prefer_platform_in_script_sets_launch_platform_and_page_fact() {
+    let source = "\
+shape Page
+  platform: string
+
+component App
+  resource page = exactPage() as shape Page
+  view
+    column
+      text page.platform testId=\"os\"
+      if page.platform == \"macos\"
+        text \"Mac\" testId=\"branch\"
+      else
+        text \"Other\" testId=\"branch\"
+
+test \"mac branch\"
+  prefer platform macos
+  expect text \"os\" == \"macos\"
+  expect text \"branch\" == \"Mac\"
+";
+    let s = script::scripted("prefer platform", source, None)
+        .unwrap()
+        .remove(0);
+    assert!(s.delivery.stopped.is_none(), "{:?}", s.delivery.stopped);
+    assert_eq!(
+        s.case.launch.platform,
+        Some(exact_runner::page::Platform::Macos)
+    );
+    let plan = compile(&s.case).unwrap();
+    let (_, oracle) = observe::run(
+        plan.clone(),
+        Oracle::for_case(&plan, &s.case),
+        &s.case.events,
+    );
+    crate::expectations(&s).unwrap();
+    let text = oracle.unwrap().text();
+    assert!(
+        text.contains("fact \"page\" R\"Page\"{\"macos\"}"),
+        "{text}"
+    );
+}
+
+#[test]
+fn source_faults_stop_delivery_outside_lean_oracle() {
+    let source = "\
+shape Line
+  text: string
+
+component App
+  resource items = loadItems() as shape Line else empty(text=\"empty\")
+  view
+    text items.text testId=\"items\"
+
+test \"launch source fault\"
+  fail source loadItems \"boom\"
+  expect text \"items\" == \"empty\"
+
+test \"mid-test pass source\"
+  pass source loadItems
+";
+    let scripts = script::scripted("source faults", source, None).unwrap();
+    for s in &scripts {
+        let (_, _, reason) = s.delivery.stopped.as_ref().expect("must stop for Lean");
+        assert!(reason.contains("LLP 1109 D3"), "{reason}");
+    }
+}
+
+#[test]
+fn expect_text_reads_field_values_controls_and_descendant_text() {
+    let source = "\
+component App
+  state draft = \"hello\"
+  state secret = \"hunter2\"
+  state done = true
+  state choice = \"b\"
+  action setDraft(v: string)
+    draft = v
+  action toggle
+    done = not done
+  view
+    column
+      input value=draft input=setDraft testId=\"field\"
+      input type=\"password\" value=secret testId=\"pw\"
+      input type=\"checkbox\" checked=done testId=\"chk\"
+      select value=choice testId=\"sel\"
+        option value=\"a\"
+          text \"Alpha\"
+        option value=\"b\"
+          text \"Beta\"
+      row testId=\"row-1\"
+        text \"One\"
+        text \" + \"
+        text \"Two\"
+      button press=toggle testId=\"btn\"
+        text \"Toggle\"
+      text \"\" testId=\"blank\"
+      row testId=\"empty-row\"
+        text \"\"
+      text \"x\" testId=\"paragraph\"
+        text \"run\"
+
+test \"reads text, values, checked, and descendants like agent-test\"
+  expect text \"field\" == \"hello\"
+  expect text \"pw\" == \"•••\"
+  expect text \"chk\" == \"true\"
+  expect text \"sel\" == \"b\"
+  expect text \"row-1\" == \"One + Two\"
+  expect text \"btn\" == \"Toggle\"
+  expect text \"blank\" == \"\"
+  expect text \"empty-row\" == \"\"
+  expect text \"paragraph\" == \"xrun\"
+  type \"field\" \"world\"
+  tap \"btn\"
+  expect text \"field\" == \"world\"
+  expect text \"chk\" == \"false\"
+";
+    let s = script::scripted("expect text kinds", source, None)
+        .unwrap()
+        .remove(0);
+    crate::expectations(&s).unwrap();
+
+    // Canonical view lines stay untouched for Lean parity (`-` on non-text nodes).
+    let plan = compile(&s.case).unwrap();
+    let (lines, _) = observe::run(
+        plan.clone(),
+        Oracle::for_case(&plan, &s.case),
+        &s.case.events,
+    );
+    assert!(lines.iter().any(|l| l == "view \"field\" -"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "view \"row-1\" -"), "{lines:?}");
+    // A paragraph's line is its own value: its runs are other nodes.
+    assert!(
+        lines.iter().any(|l| l == "view \"paragraph\" \"x\""),
+        "{lines:?}"
+    );
+
+    // Mismatched field value or descendant text still fails and retains `; the runner shows`.
+    let bad = format!("{source}\ntest \"wrong field\"\n  expect text \"field\" == \"nope\"\n");
+    let wrong = script::scripted("wrong field", &bad, None)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let err = crate::expectations(&wrong).unwrap_err();
+    assert!(err.contains("(got \"hello\")"), "{err}");
+    assert!(err.contains("; the runner shows"), "{err}");
+}
+
+/// A refused boot or a poisoned commit leaves no configuration to read (LLP
+/// 1151 D2): no expectation holds from there on, `expect tree missing`
+/// included, and the live runner's failure says what ended the run.
+#[test]
+fn no_expectation_holds_once_the_run_has_ended() {
+    // The runner refuses a virtualized list whose estimated row height is zero.
+    let script = |open: bool, steps: &str| {
+        let source = format!(
+            "component App\n  state open = {open}\n  state est = 0\n  action show\n    open = true\n  view\n    column\n      button \"Go\" press=show testId=\"go\"\n      text \"Hi\" testId=\"hi\"\n      if open\n        list virtualized=true estimated-item-height=est height=200 testId=\"rows\"\n          for x in [1, 2] key=x\n            text `${{x}}`\n\ntest \"ended\"\n{steps}"
+        );
+        script::scripted("ended", &source, None).unwrap().remove(0)
+    };
+    let expects = [
+        "tree missing \"rows\"",
+        "tree has \"go\"",
+        "text \"hi\" == \"Hi\"",
+        "state est == 0",
+    ];
+    let all: String = expects.map(|e| format!("  expect {e}\n")).concat();
+    crate::expectations(&script(false, &all)).unwrap();
+    for (open, steps, ended) in [
+        (
+            false,
+            "  tap \"go\"\n",
+            "the runner was poisoned at step 1: ",
+        ),
+        (true, "", "the runner never booted: "),
+    ] {
+        for expect in expects {
+            let e = crate::expectations(&script(open, &format!("{steps}  expect {expect}\n")))
+                .unwrap_err();
+            assert!(
+                e.contains(&format!("does not hold ({ended}"))
+                    && e.contains("estimated item height must be positive and finite"),
+                "{expect}: {e}"
+            );
+        }
+    }
+    // `contract verify` prints the summary alone under the oracle's data: it
+    // is whole whatever the test id says.
+    let s = script(true, "  expect tree missing \"rows; the runner shows\"\n");
+    let plan = compile(&s.case).unwrap();
+    let (_, _, unmet) = crate::run_expectations(&s, &plan, Oracle::for_case(&plan, &s.case));
+    let unmet = unmet.unwrap_err();
+    assert!(
+        unmet.step == 0
+            && unmet.summary.contains(
+                r#"Tree("rows; the runner shows", false) does not hold (the runner never booted: "#
+            )
+            && unmet.summary.ends_with(')'),
+        "{}",
+        unmet.summary
+    );
 }

@@ -84,6 +84,12 @@ impl<T: DataSource + ?Sized> DataSourceWrapper for Box<T> {
     fn ambient_taint(&self, source: &str) -> (bool, bool) {
         (**self).ambient_taint(source)
     }
+    fn dropped_reply(&mut self, store: &mut Store, outcome: &Outcome) {
+        (**self).dropped_reply(store, outcome)
+    }
+    fn abandoned_work_in_flight(&self) -> bool {
+        (**self).abandoned_work_in_flight()
+    }
     fn launch(&self) -> Option<crate::request::Launch> {
         (**self).launch()
     }
@@ -232,6 +238,9 @@ impl<T: DataSource + ?Sized> DataSourceWrapper for Box<T> {
     }
     fn abort_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
         (**self).abort_wake(wake)
+    }
+    fn changes(&mut self, changed: crate::Changed) {
+        (**self).changes(changed)
     }
     fn activate(&mut self) -> Result<(), DataError> {
         (**self).activate()

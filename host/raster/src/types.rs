@@ -3,11 +3,50 @@
 /// Unique decoded allocations plus in-flight output/scratch/copy reservations,
 /// for a session made without a budget of its own, and the minimum budget.
 pub const SESSION_BYTES: u64 = 32 * 1024 * 1024;
-pub const RUNNING_DECODES: usize = 2;
-pub const DELIVERY_CELLS: usize = 2;
+/// Minimum and maximum process-wide concurrent decodes chosen from CPU cores.
+pub const MIN_RUNNING_DECODES: usize = 2;
+pub const MAX_RUNNING_DECODES: usize = 4;
+/// Unclaimed ready results a session may hold before admission skips it for
+/// other sessions (LLP 1010 §6.3).
+pub const DELIVERY_CELLS: usize = 8;
+
+/// Bounded decode concurrency for a machine with `cores` logical CPUs:
+/// `clamp(cores / 2, 2, 4)` — 2 on 2–4 core devices, 3 on 6–7 core devices,
+/// 4 on 8+ core devices.
+pub const fn running_decodes_for_cores(cores: usize) -> usize {
+    let half = cores / 2;
+    if half < MIN_RUNNING_DECODES {
+        MIN_RUNNING_DECODES
+    } else if half > MAX_RUNNING_DECODES {
+        MAX_RUNNING_DECODES
+    } else {
+        half
+    }
+}
+
+/// Process default decode concurrency from [`std::thread::available_parallelism`].
+pub fn default_running_decodes() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(MIN_RUNNING_DECODES * 2);
+    running_decodes_for_cores(cores)
+}
 /// Queued (waiting on the budget or not), running, and ready-but-untaken
 /// decodes; a delivered picture and a failed decode hold no place.
 pub const PENDING_JOBS: usize = 64;
+/// Extra pending places kept for reveal requests above [`PENDING_JOBS`],
+/// enforced apart from ordinary demand (LLP 1145 D6).
+pub const REVEAL_PENDING_JOBS: usize = 16;
+/// Maximum reveal wait time per frame, in milliseconds (LLP 1145 D6).
+pub const REVEAL_WAIT_LIMIT_MS: u64 = 4;
+/// Maximum `decoding="sync"` pictures waited for in one frame (LLP 1145 D6).
+pub const REVEAL_MAX_PICTURES: usize = 16;
+/// Maximum encoded bytes for a picture waited on by a reveal (LLP 1145 D6).
+pub const REVEAL_MAX_ENCODED_BYTES: u64 = 512 * 1024;
+/// Maximum natural pixels (1 MiPx) for a picture waited on by a reveal (LLP 1145 D6).
+pub const REVEAL_MAX_SOURCE_PIXELS: u64 = 1024 * 1024;
+/// Maximum aggregate output pixels (2 MiPx) waited for in one frame (LLP 1145 D6).
+pub const REVEAL_MAX_OUTPUT_PIXELS: u64 = 2 * 1024 * 1024;
 /// Live subscriptions plus detached cache entries pinned by external leases.
 pub const SUBSCRIPTIONS: usize = 1024;
 pub const COLD_ENTRIES: usize = 256;
@@ -155,6 +194,8 @@ pub struct Demand {
     pub metadata: Metadata,
     pub cost: DecodeCost,
     pub priority: Priority,
+    /// Ordering within [`Priority`]; smaller values are admitted first.
+    pub rank: u32,
 }
 
 /// Opaque, process-unique ID; native FFI preserves all 64 bits.

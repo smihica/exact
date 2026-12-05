@@ -1,15 +1,21 @@
-import { expect, test } from 'bun:test';
+import { afterAll, expect, test } from 'bun:test';
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { bundleHostModule } from './glue.mjs';
+
+// The globals the viewport test stands in for the browser; the file leaves them as it found them.
+const pageGlobals = ['location', 'document', 'addEventListener', 'matchMedia', 'screen', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'getComputedStyle', 'visualViewport'];
+const globalsNow = () => pageGlobals.map(key => [key, globalThis[key]]);
+const globalsBefore = globalsNow();
+afterAll(() => expect(globalsNow()).toEqual(globalsBefore));
 
 // LLP 1139.003 D2: a plan that reads only `exactViewport()` shares the
 // session's one page reporter, so the agent's `prefer gpu-tier` reaches its
 // `gpuTier`; with no prefer it is the agent's launch value, `high`.
 test('a viewport-only plan reads the tier the agent prefers', async () => {
   const media = new Map(), orientation = Object.assign(new EventTarget(), {type: "portrait-primary", angle: 0});
-  const priorScreen = Object.getOwnPropertyDescriptor(globalThis, "screen");
+  const prior = pageGlobals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
   Object.assign(globalThis, {
     location: { search: '?agent', href: 'http://127.0.0.1/?agent' },
     document: { createElement: () => ({}), addEventListener() {}, documentElement: { style: { setProperty() {} } } },
@@ -68,8 +74,10 @@ test('a viewport-only plan reads the tier the agent prefers', async () => {
     expect(geometry()).toEqual([24, 34, [[844, 0, 185, 0], [844, 205, 185, 0]]]);
     expect(globalThis.exact.page.read()['gpu-tier']).toBe('low');
   } finally {
-    if (priorScreen) Object.defineProperty(globalThis, "screen", priorScreen);
-    else delete globalThis.screen;
+    for (const [key, descriptor] of prior) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -145,8 +153,6 @@ export function R(r){data.reserved[r.source](null,null,r.name);} export function
     // A canvas's `presented` is the host's fact of this launch: never kept.
     boot({count:'n',presented:'b'}); exact.surfaceRecord('world','{"count":4,"presented":true}');
     expect(read()).toEqual([4,true]); boot({count:'n',presented:'b'}); expect(read()).toEqual([4,false]);
-    boot(); exact.surfaceRecord('world','{"count":8}'); data.keepSurfaceAnswers = false;
-    boot(); expect(read()).toEqual([0]); expect(saved.size).toBe(0); data.keepSurfaceAnswers = true;
     Object.defineProperty(globalThis,'localStorage',{configurable:true,get(){throw Error('storage blocked');}});
     boot(); expect(read()).toEqual([0]);
   } finally {
@@ -342,4 +348,125 @@ test("a geometry reader that reads other arguments, or has gone, keeps no snapsh
     for (const a of After) a();
     expect(commits).toEqual([]);
   } finally { Object.assign(globalThis, prior); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a scroll answers a geometry fact again, and what the browser reports of a correction's layout continues its chain", async () => {
+  // LLP 1123 D6, D17: a scroll moves the boxes it holds without a commit, so the fact is compared once a frame after
+  // one; a box whose resize handler answers its own growth stops at the bound of eight corrections rather than
+  // restarting it at each report, while the person's input and a commit with another cause start a new chain
+  const rects = { hero: { left: 10, top: 120, width: 200, height: 80 } };
+  const element = (id) => rects[id] && { getClientRects: () => [rects[id]], getBoundingClientRect: () => rects[id] };
+  const listeners = {}, frames = [];
+  const prior = { document: globalThis.document, addEventListener: globalThis.addEventListener, requestAnimationFrame: globalThis.requestAnimationFrame };
+  Object.assign(globalThis, {
+    document: { getElementById: element }, scrollX: 0, scrollY: 0,
+    addEventListener: (type, f) => { (listeners[type] ??= []).push(f); },
+    requestAnimationFrame: (f) => { frames.push(f); return frames.length; },
+  });
+  const fire = (type) => { for (const f of listeners[type] ?? []) f({ type }); };
+  const frame = () => { for (const f of frames.splice(0)) f(); };
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-geometry-scroll-'));
+  try {
+    writeFileSync(resolve(dir, 'facts.js'), await Bun.file(resolve(import.meta.dir, 'facts.js')).text());
+    writeFileSync(resolve(dir, 'navigation.js'), await bundleHostModule(resolve(import.meta.dir, '../..'), 'navigation.js'));
+    writeFileSync(resolve(dir, 'rt.js'), `export const deferForReplacement = () => false; export const data = {}, Sounds = {}, After = [], commits = [], said = [];
+      export const Reporting = { now: false };
+      export const Resources = [{ name: 'g', source: 'exactGeometry', asked: ['hero'] }];
+      export function R(r) { commits.at(-1).read.push(data.reserved.exactGeometry(null, r.asked, r.name)); }
+      export function commit(f, why) { commits.push({ why, read: [] }); f(); for (const a of After) a(); }
+      export const Refusal = Error, Kept = () => '', say = (m) => said.push(m);`);
+    const { geometry } = await import(resolve(dir, 'facts.js'));
+    const { data, commits, said, Reporting, commit } = await import(resolve(dir, 'rt.js'));
+    geometry({ g: [['available', 'frame'], null] });
+    const read = () => data.reserved.exactGeometry(null, ['hero'], 'g');
+    read();
+    // A scroll moves the box with no commit: once the frame comes, a commit of its own answers again
+    rects.hero = { ...rects.hero, top: 60 };
+    fire('scroll');
+    fire('scroll');
+    expect(commits).toEqual([]);
+    frame();
+    expect(commits.map(c => c.why)).toEqual(['geometry']);
+    // A box that grows by its own answer: eight corrections, then held; the resize report of its last layout, which
+    // its handler answers with a commit, continues that chain rather than starting another
+    commits.length = 0;
+    let width = 200;
+    // (each read lays the box out one wider than it read)
+    data.reserved.exactGeometry = ((inner) => (s, args, name) => {
+      const answer = inner(s, args, name);
+      rects.hero = { ...rects.hero, width: ++width };
+      return answer;
+    })(data.reserved.exactGeometry);
+    rects.hero = { ...rects.hero, width: ++width };
+    commit(() => {}, 'commit');
+    expect(commits.filter(c => c.why === 'geometry').length).toBe(8);
+    const reported = () => { Reporting.now = true; try { commit(() => {}, 'resize'); } finally { Reporting.now = false; } };
+    reported();
+    reported();
+    expect(commits.filter(c => c.why === 'geometry').length).toBe(8);
+    // The same report after the person's input starts a new chain, as a commit with another cause does
+    fire('pointerdown');
+    rects.hero = { ...rects.hero, width: ++width };
+    reported();
+    expect(commits.filter(c => c.why === 'geometry').length).toBe(16);
+    rects.hero = { ...rects.hero, width: ++width };
+    commit(() => {}, 'commit');
+    expect(commits.filter(c => c.why === 'geometry').length).toBe(24);
+    expect(said.filter(m => m.startsWith('geometry-feedback')).length).toBe(3);
+  } finally { Object.assign(globalThis, prior); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('exactPage answers lang and dir from resolved tables or manifest lang and refreshes selectively', async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-page-lang-dir-'));
+  const prior = globalThis.document;
+  try {
+    delete globalThis.document;
+    copyFileSync(resolve(import.meta.dir, 'facts.js'), resolve(dir, 'facts.js'));
+    writeFileSync(resolve(dir, 'navigation.js'), await bundleHostModule(resolve(import.meta.dir, '../..'), 'navigation.js'));
+    writeFileSync(resolve(dir, 'rt.js'), `
+      export const deferForReplacement = () => false;
+      export const data = {}, Sounds = {}, Resources = [
+        { name: 'both', source: 'exactPage' },
+        { name: 'dirOnly', source: 'exactPage' },
+        { name: 'onlineOnly', source: 'exactPage' },
+      ];
+      export const refreshed = [];
+      export let currentLanguage = null;
+      let onRefresh = null;
+      export const resolvedLanguage = () => currentLanguage;
+      export const setCurrentLanguage = v => { currentLanguage = v; };
+      export const untracked = f => f();
+      export const onLanguageRefresh = f => { onRefresh = f; };
+      export const triggerLanguageRefresh = dirChanged => onRefresh?.(dirChanged);
+      export function commit(f) { f(); }
+      export function R(r) { refreshed.push(r.name); }
+      export const Refusal = Error, Kept = () => '', say = () => {};
+    `);
+    const { page } = await import(resolve(dir, 'facts.js'));
+    const rt = await import(resolve(dir, 'rt.js'));
+    const readers = { both: [['lang', 'dir']], dirOnly: [['dir']], onlineOnly: [['onLine']] };
+    // Without strings tables and with no manifest lang: defaults to "en" and "ltr",
+    // ignoring a mutable `<html lang>` written by a head script.
+    globalThis.document = { documentElement: { lang: 'fr' } };
+    page(readers);
+    expect(rt.data.reserved.exactPage(null, null, 'both')).toEqual(['en', 'ltr']);
+    page(readers, 'en');
+    expect(rt.data.reserved.exactPage(null, null, 'both')).toEqual(['en', 'ltr']);
+    // Without strings tables, a manifest lang supplies page.lang while dir stays "ltr".
+    page(readers, 'pt-BR');
+    expect(rt.data.reserved.exactPage(null, null, 'both')).toEqual(['pt-BR', 'ltr']);
+    // Resolved strings tables win over the manifest lang and supply dir.
+    rt.setCurrentLanguage(['ar', 'rtl']);
+    expect(rt.data.reserved.exactPage(null, null, 'both')).toEqual(['ar', 'rtl']);
+    expect(rt.data.reserved.exactPage(null, null, 'dirOnly')).toEqual(['rtl']);
+    // Selective refresh: language-only change refreshes lang readers, not dir-only or onLine-only.
+    rt.triggerLanguageRefresh(false);
+    expect(rt.refreshed.splice(0)).toEqual(['both']);
+    // Direction change refreshes both lang and dir readers, still not onLine-only.
+    rt.triggerLanguageRefresh(true);
+    expect(rt.refreshed.splice(0)).toEqual(['both', 'dirOnly']);
+  } finally {
+    if (prior === undefined) delete globalThis.document; else globalThis.document = prior;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

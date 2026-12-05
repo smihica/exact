@@ -17,8 +17,8 @@ final class NavigationScrollerIOSTests: XCTestCase {
         super.tearDown()
     }
 
-    private func fixture(_ scene: UIWindowScene, plan: String = "NAVIGATION_SCROLLER") throws -> ExactSession {
-        let session = ExactApp.shared.makeSession(label: "navigation-scroller")
+    private func fixture(_ scene: UIWindowScene, plan: String = "NAVIGATION_SCROLLER", ownerLayout: Bool = false) throws -> ExactSession {
+        let session = ExactApp.shared.makeSession(label: "navigation-scroller", ownerLayout: ownerLayout)
         self.session = session
         let view = ExactView(session: session), host = UIViewController()
         let window = UIWindow(windowScene: scene)
@@ -114,7 +114,7 @@ final class NavigationScrollerIOSTests: XCTestCase {
             XCTAssertTrue(UIApplication.shared.sendAction(try XCTUnwrap(item.action), to: item.target, from: item, for: nil))
         }
         let counts = try node(session, "counts")
-        waitFor("both toolbar actions reach the route") { counts.accessibleText == "Favorites 1, additions 1" && route.toolbarItems?.last?.isEnabled == false && route.toolbarItems?.first?.menu != nil }
+        waitFor("both toolbar actions reach the route") { counts.drawnContent == "Favorites 1, additions 1" && route.toolbarItems?.last?.isEnabled == false && route.toolbarItems?.first?.menu != nil }
         XCTAssertTrue(try node(session, "tools").isHidden)
         XCTAssertTrue(try XCTUnwrap(route.toolbarItems?.last).accessibilityTraits.contains(.notEnabled))
         let scroll = try XCTUnwrap(try node(session, "content").scrollView)
@@ -263,6 +263,95 @@ final class NavigationScrollerIOSTests: XCTestCase {
         }
     }
 
+    func testToolbarButtonsJoinTheirAuthoredNodesAndReportAnUnjoinedControl() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit places the toolbar in a window") }
+        guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit exposes the toolbar buttons through its accessibility runtime") }
+        let session = try fixture(scene, plan: "BOTTOM_TOOLBAR_TABS"), agent = Agent(session: session)
+        let window = try XCTUnwrap(window)
+        try press(session, "open-type")
+        let route = try XCTUnwrap(session.presenter.navigationHost.activeRoute)
+        let reshape = try node(session, "reshape"), widget = try node(session, "widget")
+        let reshapeItem = try XCTUnwrap(route.bottomToolbar?.barItemsMade[reshape.id]?.bar)
+        let widgetItem = try XCTUnwrap(route.bottomToolbar?.barItemsMade[widget.id]?.bar)
+        waitFor("UIKit shows both toolbar buttons") {
+            route.transitionCoordinator == nil && !agent.nativeInFlight()
+                && [reshapeItem, widgetItem].allSatisfy { RouteGeometry.shownBar($0.projectedControl(in: window)) != nil }
+        }
+        let shown = try readAX(agent)
+        checkBarButton("Reshape", testId: "reshape", id: reshape.id, in: shown.elements)
+        checkBarButton("Widget", testId: "widget", id: widget.id, in: shown.elements)
+        XCTAssertTrue(barItemLimits(shown.coverage).isEmpty)
+
+        let control = try XCTUnwrap(reshapeItem.projectedControl(in: window))
+        let parent = try XCTUnwrap(control.superview), declared = parent.accessibilityElements
+        do {
+            // The control's container declares an element of its own in the control's place: the walk never meets the control.
+            let stand = UIAccessibilityElement(accessibilityContainer: parent)
+            stand.accessibilityLabel = "Reshape"
+            stand.accessibilityIdentifier = "reshape"
+            stand.accessibilityTraits = .button
+            stand.accessibilityFrameInContainerSpace = control.frame
+            parent.accessibilityElements = parent.subviews.map { $0 === control ? stand : $0 }
+            defer { parent.accessibilityElements = declared }
+            let unjoined = try readAX(agent)
+            let limits = barItemLimits(unjoined.coverage)
+            XCTAssertEqual(limits.count, 1)
+            XCTAssertEqual(limits.first?["reason"] as? String, "UIKit shows 1 bar button control the walk could not join to its authored node")
+            XCTAssertEqual(unjoined.coverage["complete"] as? Bool, false)
+            XCTAssertTrue(unjoined.elements.contains { $0["name"] as? String == "Reshape" })
+            XCTAssertFalse(unjoined.elements.contains { $0["id"] as? UInt32 == reshape.id })
+            checkBarButton("Widget", testId: "widget", id: widget.id, in: unjoined.elements)
+        }
+        do {
+            // Accessibility hidden above the control: no element is owed.
+            let wasHidden = parent.accessibilityElementsHidden
+            parent.accessibilityElementsHidden = true
+            defer { parent.accessibilityElementsHidden = wasHidden }
+            let hidden = try readAX(agent)
+            XCTAssertTrue(barItemLimits(hidden.coverage).isEmpty)
+            XCTAssertFalse(hidden.elements.contains { $0["id"] as? UInt32 == reshape.id })
+        }
+        checkBarButton("Reshape", testId: "reshape", id: reshape.id, in: try readAX(agent).elements)
+    }
+
+    func testNavigationBarButtonJoinsItsAuthoredNode() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit places the navigation bar in a window") }
+        guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit exposes the navigation bar buttons through its accessibility runtime") }
+        let session = try fixture(scene, plan: "HEADER_FAMILY"), agent = Agent(session: session)
+        let window = try XCTUnwrap(window)
+        try press(session, "open")
+        let route = try XCTUnwrap(session.presenter.navigationHost.activeRoute)
+        let save = try node(session, "save")
+        let item = try XCTUnwrap(route.barItemsMade[save.id]?.bar)
+        waitFor("UIKit shows the Save button") {
+            route.transitionCoordinator == nil && !agent.nativeInFlight() && RouteGeometry.shownBar(item.projectedControl(in: window)) != nil
+        }
+        let shown = try readAX(agent)
+        checkBarButton("Save", testId: "save", id: save.id, in: shown.elements)
+        XCTAssertTrue(barItemLimits(shown.coverage).isEmpty)
+    }
+
+    private func readAX(_ agent: Agent) throws -> (elements: [[String: Any]], coverage: [String: Any]) {
+        let ax = try XCTUnwrap(agent.accessibilityElementsTree(["ax": true])["ax"] as? [String: Any])
+        return (try XCTUnwrap(ax["elements"] as? [[String: Any]]), try XCTUnwrap(ax["coverage"] as? [String: Any]))
+    }
+
+    private func barItemLimits(_ coverage: [String: Any]) -> [[String: Any]] {
+        (coverage["excluded"] as? [[String: Any]] ?? []).filter { $0["root"] as? String == "bar-items" }
+    }
+
+    private func checkBarButton(_ name: String, testId: String, id: UInt32, in elements: [[String: Any]],
+                                file: StaticString = #filePath, line: UInt = #line) {
+        let matches = elements.filter { $0["name"] as? String == name || $0["testId"] as? String == testId }
+        XCTAssertEqual(matches.count, 1, name, file: file, line: line)
+        let button = matches.first
+        XCTAssertEqual(button?["role"] as? String, "button", file: file, line: line)
+        XCTAssertEqual(button?["id"] as? UInt32, id, file: file, line: line)
+        XCTAssertEqual(button?["name"] as? String, name, file: file, line: line)
+        XCTAssertEqual(button?["testId"] as? String, testId, file: file, line: line)
+        XCTAssertEqual(button?["via"] as? String, "owner", file: file, line: line)
+    }
+
     func testToolbarPointerDeliveryDoesNotWaitForGlassToFadeIn() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit draws the toolbar button in its window") }
         let session = try fixture(scene, plan: "BOTTOM_TOOLBAR"), agent = Agent(session: session)
@@ -362,12 +451,22 @@ final class NavigationScrollerIOSTests: XCTestCase {
 
     func testASidebarPaintsAndTakesTouchesWhenTheRoutesMoveClearOfIt() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "authored navigation scrolling needs UIKit containment") }
-        let session = try fixture(scene)
+        try sidebarPaintsBesideTheRoutes(try fixture(scene))
+    }
+
+    /// Under the owner layout the route, set off past the sidebar by its own inset, clears only what its box does not
+    /// of the safe area the sidebar's clearance grows (LLP 1123 D3), so it lies where its inset puts it, as on the web.
+    func testUnderTheOwnerLayoutARouteSetOffPastASidebarLiesWhereItsInsetPutsIt() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "authored navigation scrolling needs UIKit containment") }
+        try sidebarPaintsBesideTheRoutes(try fixture(scene, ownerLayout: true))
+    }
+
+    private func sidebarPaintsBesideTheRoutes(_ session: ExactSession) throws {
         let p = session.presenter, owner = try XCTUnwrap(p.navigationHost.primaryOwner)
         let root = try XCTUnwrap(p.navigationHost.container), outer = try XCTUnwrap(root.scroll)
         let sidebar = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "sidebar" })
         let route = try XCTUnwrap(p.navigationHost.activeRoute)
-        XCTAssertTrue(sidebar.superview === outer && owner.view.superview === outer)
+        XCTAssertTrue(sidebar.superview === outer.content && owner.view.superview === outer.content)
         XCTAssertEqual(sidebar.bounds.width, 80, accuracy: 0.5)
         XCTAssertEqual(route.node.convert(route.node.bounds, to: root).minX, 0, accuracy: 0.5)
         XCTAssertEqual(sidebar.navigationPaint, .sibling)
@@ -376,6 +475,14 @@ final class NavigationScrollerIOSTests: XCTestCase {
         try press(session, "inset")
         XCTAssertEqual(route.node.convert(route.node.bounds, to: root).minX, 80, accuracy: 0.5)
         XCTAssertEqual(sidebar.navigationPaint, .besideRoutes)
+        if session.ownerLayout {
+            // Set off past the sidebar by its own inset, the route's scroller reaches nothing under the sidebar once the
+            // sidebar's clearance grows the container's band to 80 (LLP 1123 D3, D13)
+            let content = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "content" && $0.window != nil }?.scrollView)
+            waitFor("the sidebar's clearance reaches the routes") { owner.additionalSafeAreaInsets.left >= 80 - 0.5 }
+            settle(session)
+            XCTAssertGreaterThanOrEqual(content.convert(content.bounds, to: root).minX, 80 - 0.5, "the route's scroller keeps clear of the sidebar")
+        }
         XCTAssertGreaterThan(sidebar.layer.zPosition, owner.view.layer.zPosition, "the sidebar paints above the native container")
         let point = sidebar.convert(CGPoint(x: sidebar.bounds.midX, y: sidebar.bounds.midY), to: window)
         let hit = try XCTUnwrap(window?.hitTest(point, with: nil))
@@ -383,7 +490,12 @@ final class NavigationScrollerIOSTests: XCTestCase {
         let reply = Agent(session: session).tap(["id": Int(sidebar.id)])
         XCTAssertEqual(reply["pressed"] as? Int, Int(sidebar.id), "\(reply)")
         settle(session)
-        XCTAssertEqual(route.node.convert(route.node.bounds, to: root).minX, 0, accuracy: 0.5)
+        if session.ownerLayout {
+            // Under the owner layout the route takes the sidebar's clearance back with its next update
+            waitFor("the route lies at the leading edge again") { abs(route.node.convert(route.node.bounds, to: root).minX) < 0.5 }
+        } else {
+            XCTAssertEqual(route.node.convert(route.node.bounds, to: root).minX, 0, accuracy: 0.5)
+        }
         XCTAssertEqual(sidebar.navigationPaint, .sibling)
         XCTAssertLessThanOrEqual(sidebar.layer.zPosition, owner.view.layer.zPosition, "overlapping restores the sidebar's authored paint order")
         let covered = try XCTUnwrap(window?.hitTest(point, with: nil))

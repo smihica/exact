@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+use worker::{TurnGuard, TurnRecord};
 
 fn unavailable(message: impl Into<String>) -> DataError {
     DataError::Unavailable(message.into())
@@ -33,6 +34,7 @@ pub type Obtain<D> = Box<dyn FnOnce() -> Result<D, DataError> + Send + 'static>;
 /// `Value` is not `Send`, so arguments cross as their canonical bytes.
 enum Job {
     SendReplacers(Vec<String>, Arc<OnceLock<SendReplacers>>),
+    Changes(exact_runner::Changed),
     Answer {
         instance: Option<exact_runner::ModuleInstance>,
         target: Option<Target>,
@@ -43,6 +45,7 @@ enum Job {
         clock: f64,
         /// The launch wall-clock epoch at `clock == 0` (`Store::epoch_at_zero`).
         epoch: f64,
+        guard: TurnGuard,
         reply: Reply,
     },
     Resume {
@@ -56,6 +59,7 @@ enum Job {
         snapshot: Vec<(String, Vec<u8>)>,
         clock: f64,
         epoch: f64,
+        guard: TurnGuard,
         reply: Reply,
     },
     /// What is still in flight, after a commit that let requests go: the
@@ -72,6 +76,7 @@ enum Job {
         snapshot: Vec<(String, Vec<u8>)>,
         clock: f64,
         epoch: f64,
+        guard: TurnGuard,
         reply: Reply,
     },
 }
@@ -290,6 +295,8 @@ pub struct Placed<D> {
     placement: Placement,
     spawn: Spawn<D>,
     app_id: String,
+    /// The base app's id, when `named` was given one: a replacement naming it takes `app_id` too.
+    base: Option<String>,
     grants: String,
     preloads: Vec<exact_runner::request::Preload>,
     launch: Option<exact_runner::request::Launch>,
@@ -330,9 +337,21 @@ pub struct Placed<D> {
     /// The host's wake, which the owner calls when it hands an abort over
     /// with no reply to bring the host (a let-go's).
     abort_wake: Arc<std::sync::Mutex<Option<AbortWake>>>,
+    /// Latest topic announcer passed via [`DataSource::changes`], forwarded to
+    /// a `Spawn::Build` worker on spawn or an existing owner via `Job::Changes`.
+    changes: Option<exact_runner::Changed>,
     storage_changed: Arc<std::sync::atomic::AtomicBool>,
     ambient_clock: Arc<std::sync::atomic::AtomicBool>,
     ambient_entropy: Arc<std::sync::atomic::AtomicBool>,
+    /// Dispatched turns and kept deliveries whose envelopes have not yet been parsed.
+    turn_records: HashMap<u64, Arc<TurnRecord>>,
+    delivery_records: HashMap<u64, Arc<TurnRecord>>,
+    /// Turns let go or discarded before their envelopes were parsed.
+    abandoned: Vec<Arc<TurnRecord>>,
+    abandoned_draws: usize,
+    abandoned_clocks: usize,
+    abandoned_clock: bool,
+    abandoned_entropy: bool,
     /// The sources the journal said don't overlay on the owner thread.
     told_overlay: std::collections::BTreeSet<String>,
 }
@@ -371,7 +390,15 @@ impl<D: DataSource + 'static> Placed<D> {
             storage_changed: Default::default(),
             ambient_clock: Default::default(),
             ambient_entropy: Default::default(),
+            turn_records: HashMap::new(),
+            delivery_records: HashMap::new(),
+            abandoned: Vec::new(),
+            abandoned_draws: 0,
+            abandoned_clocks: 0,
+            abandoned_clock: false,
+            abandoned_entropy: false,
             app_id: source.app_id().to_string(),
+            base: None,
             grants: source.grants().to_string(),
             preloads: source.preloads().to_vec(),
             launch: source.launch(),
@@ -404,6 +431,7 @@ impl<D: DataSource + 'static> Placed<D> {
             logs: Vec::new(),
             aborted: Default::default(),
             abort_wake: Default::default(),
+            changes: None,
             told_overlay: Default::default(),
         }
     }
@@ -413,15 +441,17 @@ impl<D: DataSource + 'static> Placed<D> {
         self.stages.len()
     }
 
-    /// The app's identity for a source that names none (`DataSource::app_id`'s
-    /// default), as `exact_logic::Swappable::named` gives one app.json's: a
-    /// generated host crate composes an unnamed data crate beside app.ts under
-    /// the module's identity (LLP 1153.003 D2), which `Mixed` requires both
-    /// sides to share. A source that names its own id keeps it.
-    pub fn named(mut self, app: &str) -> Self {
-        if self.app_id.is_empty() {
+    /// The app's identity for a source composed beside app.ts (LLP 1153.003
+    /// D2): `app` is the TypeScript module's, which `Mixed` requires both
+    /// sides to share, and `base` the base app's id under a selected variant
+    /// (the bake's `APP_BASE`). A source that names none or either takes
+    /// `app`; any other keeps its id, and `Mixed` refuses the pair
+    /// (`exact_runner::names_app`, LLP 1030.008 D2).
+    pub fn named(mut self, app: &str, base: Option<&str>) -> Self {
+        if exact_runner::names_app(&self.app_id, app, base) {
             self.app_id = app.into();
         }
+        self.base = base.map(str::to_owned);
         self
     }
 
@@ -514,10 +544,30 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
             .inner
             .as_ref()
             .map_or((false, false), |inner| inner.ambient_taint(source));
+        let (ac, ae) = self.abandoned_taint();
         (
-            ic || self.ambient_clock.load(Ordering::Acquire),
-            ie || self.ambient_entropy.load(Ordering::Acquire),
+            ic || self.ambient_clock.load(Ordering::Acquire) || ac,
+            ie || self.ambient_entropy.load(Ordering::Acquire) || ae,
         )
+    }
+
+    fn dropped_reply(&mut self, store: &mut Store, outcome: &Outcome) {
+        if self.owner.is_some() {
+            self.flush_abandoned(store);
+        } else if let Some(inner) = self.inner.as_mut() {
+            inner.dropped_reply(store, outcome);
+        }
+    }
+
+    fn abandoned_work_in_flight(&self) -> bool {
+        self.abandoned
+            .iter()
+            .any(|record| !record.done.load(Ordering::Acquire))
+            || (self.owner.is_none()
+                && self
+                    .inner
+                    .as_ref()
+                    .is_some_and(DataSource::abandoned_work_in_flight))
     }
 
     /// The wrapper's envelope lines, plus the inline module's journal.
@@ -537,6 +587,15 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
             DataSource::abort_wake(source, wake.clone());
         }
         *self.abort_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+    }
+
+    fn changes(&mut self, changed: exact_runner::Changed) {
+        self.changes = Some(changed.clone());
+        if let Some(owner) = &self.owner {
+            let _ = owner.lock().unwrap().sender.send(Job::Changes(changed));
+        } else if let Some(source) = &mut self.inner {
+            DataSource::changes(source, changed);
+        }
     }
 
     fn parse_tool(
@@ -722,10 +781,11 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
                 "a worker placement is unavailable on this host",
             ));
         }
-        let obtain: Obtain<D> = match self.spawn {
+        let (obtain, initial_changes): (Obtain<D>, Option<exact_runner::Changed>) = match self.spawn
+        {
             Spawn::Build(build) => {
                 let retired = self.retired.clone();
-                build(self.here()?, retired)
+                (build(self.here()?, retired), self.changes.clone())
             }
             Spawn::Move(moved) => {
                 let mut source = self
@@ -742,10 +802,10 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
                     &mut source,
                     self.queued_send_names.clone(),
                 ));
-                moved(source)
+                (moved(source), None)
             }
         };
-        self.spawn_owner(obtain)?;
+        self.spawn_owner(obtain, initial_changes)?;
         if self.queued_send_replacers.get().is_none() {
             self.request_send_replacers();
         }
@@ -883,6 +943,17 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
                 stages.push_back(Stage::Turn(live[k].expect("a recorded call")));
             }
         }
+        let live_turns: HashSet<u64> = self
+            .stages
+            .values()
+            .flatten()
+            .filter_map(|s| match s {
+                Stage::Turn(t) => Some(*t),
+                Stage::Yielded { .. } => None,
+            })
+            .collect();
+        self.abandon_turns(|t| !live_turns.contains(&t));
+        self.flush_abandoned(store);
         if let Some(owner) = &self.owner {
             let view: Vec<Flight> = in_flight
                 .iter()
@@ -925,6 +996,7 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
     }
 
     fn dispatch(&mut self, token: u64, store: &Store) -> Dispatch {
+        self.flush_abandoned(store);
         if let Some(slot) = self.deliveries.get(&token) {
             let outcome = slot.lock().unwrap().take();
             let Some(outcome) = outcome else {
@@ -992,6 +1064,9 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
         owner.lock().unwrap().unqueued.insert(token, key);
         // An abandoned closure (the host drops it unrun) leaves no entry.
         let guard = Unqueued(owner.clone(), token);
+        let record = Arc::new(TurnRecord::default());
+        self.turn_records.insert(token, record.clone());
+        let turn_guard = TurnGuard(record);
         Dispatch::Run(Work::Later(Box::new(move |reply| {
             let _guard = guard;
             let job = match outcome {
@@ -1003,6 +1078,7 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
                     snapshot,
                     clock,
                     epoch,
+                    guard: turn_guard,
                     reply,
                 },
                 Some((fetch, continuation, outcome)) => Job::Resume {
@@ -1016,6 +1092,7 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
                     snapshot,
                     clock,
                     epoch,
+                    guard: turn_guard,
                     reply,
                 },
             };
@@ -1033,6 +1110,7 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
     }
 
     fn release(&mut self, store: &Store) -> Vec<(u64, Dispatch)> {
+        self.flush_abandoned(store);
         let ready: Vec<_> = self
             .deliveries
             .iter()
@@ -1073,6 +1151,14 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
         if let Some(kept) = self.deliveries_of.get(&token).copied() {
             self.delivery_ended(kept);
             self.kept.remove(&kept);
+            if let Some(record) = self.delivery_records.remove(&kept) {
+                self.abandoned.push(record);
+                self.sweep_abandoned();
+            }
+        }
+        if let Some(record) = self.turn_records.remove(&token) {
+            self.abandoned.push(record);
+            self.sweep_abandoned();
         }
         if self.deliveries.remove(&token).is_some() {
             self.delivery_waiters.remove(&token);
@@ -1216,6 +1302,12 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
             // The delivery's envelope is back, whatever it holds: the Store
             // is free before it is applied, so a failing apply cannot hold it.
             self.delivery_ended(token);
+            if let Some(record) = self.delivery_records.remove(&token) {
+                if !envelope::is_turn(&outcome) {
+                    self.abandoned.push(record);
+                    self.flush_abandoned(store);
+                }
+            }
             envelope::apply(outcome, store, &mut self.logs)?;
             return Ok(None);
         };
@@ -1266,10 +1358,9 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
         }
     }
 
-    /// A replacement keeps its placement (LLP 1027.002 §6) and the name it
-    /// was given. A moved source
-    /// has no `Self` left here to pair; a built one is replaced through its
-    /// template.
+    /// A replacement keeps its placement (LLP 1027.002 §6) and is named as
+    /// this was. A moved source has no `Self` left here to pair; a built one
+    /// is replaced through its template.
     fn replacement(&self, plan: &[u8], receipt: &str, module: Vec<u8>) -> Result<Self, DataError> {
         match (&self.inner, &self.spawn) {
             (Some(inner), Spawn::Build(build)) => Ok(Self::with_spawn(
@@ -1277,13 +1368,13 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
                 self.placement,
                 Spawn::Build(*build),
             )
-            .named(&self.app_id)),
+            .named(&self.app_id, self.base.as_deref())),
             (Some(inner), Spawn::Move(moved)) => Ok(Self::with_spawn(
                 inner.replacement(plan, receipt, module)?,
                 self.placement,
                 Spawn::Move(*moved),
             )
-            .named(&self.app_id)),
+            .named(&self.app_id, self.base.as_deref())),
             (None, _) => Err(unavailable(
                 "a placed source is binary-bound once on its owner; rebuild it",
             )),

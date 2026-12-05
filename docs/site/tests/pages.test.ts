@@ -4,6 +4,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { marked } from 'marked';
+import { site as siteConfig } from '../constants/site.ts';
 import pages from '../content/pages.json';
 import { bySection } from '../tools/page-lists.ts';
 import { promptOf } from '../tools/prompts.ts';
@@ -22,7 +23,8 @@ beforeAll(async () => {
       probe.close(() => done(port));
     });
   });
-  server = Bun.spawn(['bun', 'x', 'wrangler', 'pages', 'dev', '--ip', '127.0.0.1', '--port', String(port)], { cwd: site, stdout: 'pipe', stderr: 'inherit' });
+  // Wrangler runs under node and starts esbuild and workerd. A process group of the server's own lets afterAll end them all.
+  server = Bun.spawn(['bun', 'x', 'wrangler', 'pages', 'dev', '--ip', '127.0.0.1', '--port', String(port)], { cwd: site, stdout: 'pipe', stderr: 'inherit', detached: true });
   let output = '';
   for await (const chunk of server.stdout as ReadableStream<Uint8Array>) {
     output += new TextDecoder().decode(chunk);
@@ -32,7 +34,26 @@ beforeAll(async () => {
   origin = `http://127.0.0.1:${port}`;
 }, 60000);
 
-afterAll(() => server?.kill());
+afterAll(async () => {
+  if (!server) return;
+  if (groupAlive(server.pid)) process.kill(-server.pid, 'SIGKILL');
+  await server.exited;
+  // The group's other processes may outlive its leader by a moment.
+  while (groupAlive(server.pid)) await Bun.sleep(20);
+}, 10000);
+
+// macOS answers EPERM while the group's last members are exiting but not yet reaped.
+function groupAlive(group: number) {
+  try {
+    process.kill(-group, 0);
+    return true;
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'EPERM') return true;
+    if (code === 'ESRCH') return false;
+    throw error;
+  }
+}
 
 async function get(path: string, headers: Record<string, string> = {}) {
   const response = await fetch(origin + path, { headers, redirect: 'manual' });
@@ -136,6 +157,18 @@ test('a chat fetcher gets Markdown at a published page path', async () => {
   expect(await get('/sitemap', fetcher)).toEqual({ status: 404, type: 'text/html', location: null });
 });
 
+test("a page sends the site's WebMCP origin trial token next to the discovery headers", async () => {
+  const response = await fetch(`${origin}/start`, { method: 'HEAD' });
+  expect([response.status, response.headers.get('Origin-Trial'), response.headers.get('X-Llms-Txt')])
+    .toEqual([200, siteConfig.webmcpOriginTrialToken, '/llms.txt']);
+  expect(response.headers.get('Link')).toContain('</llms.txt>; rel="llms-txt"');
+  const VERSION_SIGNATURE_AND_LENGTH_BYTES = 69;
+  const token = Buffer.from(siteConfig.webmcpOriginTrialToken, 'base64').subarray(VERSION_SIGNATURE_AND_LENGTH_BYTES);
+  const { origin: tokenOrigin, feature, expiry } = JSON.parse(token.toString());
+  expect([tokenOrigin, feature]).toEqual([`${siteConfig.origin}:443`, 'WebMCP']);
+  expect(expiry * 1000).toBeGreaterThan(Date.now());
+});
+
 test('a JSON HEAD 404 carries the Pages discovery headers', async () => {
   const response = await fetch(`${origin}/nope`, { method: 'HEAD', headers: { Accept: 'application/json' } });
   expect([response.status, response.headers.get('Content-Type'), response.headers.get('Vary'), response.headers.get('X-Llms-Txt')])
@@ -143,6 +176,14 @@ test('a JSON HEAD 404 carries the Pages discovery headers', async () => {
   expect(response.headers.get('Link')).toContain('</llms.txt>; rel="llms-txt"');
   expect([response.headers.get('Access-Control-Allow-Origin'), response.headers.get('Cache-Control')]).toEqual(['*', 'no-store']);
   expect(await response.text()).toBe('');
+});
+
+test('a page answers 406 with the Pages discovery headers when Accept names no type the site serves', async () => {
+  const response = await fetch(`${origin}/start`, { headers: { Accept: 'application/x-content-negotiation-probe' } });
+  expect([response.status, response.headers.get('Content-Type'), response.headers.get('Vary'), response.headers.get('X-Llms-Txt'), response.headers.get('Access-Control-Allow-Origin')])
+    .toEqual([406, 'text/plain; charset=utf-8', 'Accept, User-Agent', '/llms.txt', '*']);
+  expect(response.headers.get('Link')).toContain('</llms.txt>; rel="llms-txt"');
+  expect(await response.text()).toContain(`text/markdown: ${origin}/start.md`);
 });
 
 test('Markdown, the worker and the files it does not see', async () => {
@@ -153,11 +194,16 @@ test('Markdown, the worker and the files it does not see', async () => {
     .toEqual([200, 'text/markdown; charset=utf-8', 'Accept, User-Agent', link, '/llms.txt', 'noindex']);
   expect((await response.text()).startsWith('---\ntitle: ')).toBe(true);
   expect(await get('/start.md')).toEqual({ status: 200, type: 'text/markdown', location: null });
+  const copy = await fetch(`${origin}/start.md`);
+  expect(copy.headers.get('Link')).toBe(siteConfig.origin ? `${link}, <${siteConfig.origin}/start>; rel="canonical"` : link);
   expect(await get('/nope.md')).toEqual({ status: 404, type: 'text/markdown', location: null });
 
   const file = await fetch(`${origin}/app.plan`);
   expect([file.status, file.headers.get('X-Robots-Tag')]).toEqual([200, null]);
-  expect((await get('/.exact/install.json')).status).toBe(200);
+  const json = await fetch(`${origin}/.exact/install.json`);
+  expect([json.status, json.headers.get('X-Robots-Tag')]).toEqual([200, null]);
+  expect(await get('/openapi.json', { Accept: 'application/json' })).toEqual({ status: 404, type: 'application/json', location: null });
+  expect(await get('/.well-known/mcp.json')).toEqual({ status: 404, type: 'application/json', location: null });
   const install = await fetch(`${origin}/.exact/install/`);
   expect([install.status, install.headers.get('X-Robots-Tag')]).toEqual([200, 'noindex']);
 });
@@ -165,6 +211,16 @@ test('Markdown, the worker and the files it does not see', async () => {
 test("a font file has a cache lifetime, so the browser does not request it again when the runtime replaces the page's sheet", async () => {
   const font = await fetch(`${origin}/assets/fonts/Inter-Regular.ttf`, { method: 'HEAD' });
   expect([font.status, font.headers.get('Cache-Control')]).toEqual([200, 'public, max-age=604800']);
+});
+
+test("a root script and style sheet, named by their content, are cached for a year, and files under /assets/ get the host's default", async () => {
+  const files: string[] = Object.values((await Bun.file(resolve(site, 'dist.pages/routes.json')).json()).files);
+  const cacheControlOf = async (path: string) => (await fetch(`${origin}/${path}`, { method: 'HEAD' })).headers.get('Cache-Control');
+  const immutable = 'public, max-age=31536000, immutable';
+  expect(await cacheControlOf(files.find(f => f.endsWith('.js'))!)).toBe(immutable);
+  expect(await cacheControlOf(files.find(f => f.endsWith('.css'))!)).toBe(immutable);
+  expect(await cacheControlOf('assets/analytics.js')).toBeNull();
+  expect(await cacheControlOf('assets/scrollbar.css')).toBeNull();
 });
 
 test.if(existsSync(resolve(site, 'dist.pages/sitemap.xml')))('the agent catalog answers at /.well-known/ard.json and /.well-known/ai-catalog.json with the same entries, each at a URL on the site', async () => {

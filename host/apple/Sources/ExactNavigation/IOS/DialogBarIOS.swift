@@ -169,6 +169,10 @@ extension NavigationHost {
         // Again each time: a routeless app's navigation clears its covers at every sync (`reset`).
         coverDialogHeader(shape.header.id, .bar)
         if nav.isNavigationBarHidden { nav.setNavigationBarHidden(false, animated: false) }
+        #if os(iOS)
+        // A bar item's menu (MenuFocusIOS): the next touch on the dialog's sheet restores the focus it set aside
+        presenter.menus.focus.watch(nav.navigationBar)
+        #endif
         return true
     }
 
@@ -197,7 +201,10 @@ extension NavigationHost {
         guard covers[id] != cover else { return }
         covers[id] = cover
         countReport()
-        presenter.afterBatch { [weak self] in self?.deliverCovers() }
+        presenter.afterBatch { [weak self, weak presenter = livePresenter] in
+            guard let self, presenter != nil else { return }
+            deliverCovers()
+        }
     }
 
     /// The headers the dialogs' bars stand for: each takes no room.
@@ -205,6 +212,17 @@ extension NavigationHost {
         var out: [UInt32: HostCover] = [:]
         for bar in dialogBars.values { if let lifted = bar.lifted, presenter.views[lifted.id] === lifted { out[lifted.id] = .bar } }
         return out
+    }
+
+    /// Lifted header cover (`HostCover::Bar`, kind 26) for `dialog` before `deliverCovers` lands.
+    func dialogBarCovers(for dialog: NodeView) -> [(UInt32, UInt32)] {
+        if let lifted = dialogBars[dialog.id]?.lifted, presenter.views[lifted.id] === lifted {
+            return [(lifted.id, 26)]
+        }
+        if !ExactEnv.authoredChrome, let shape = HeaderShape.dialogBar(of: dialog), presenter.views[shape.header.id] === shape.header {
+            return [(shape.header.id, 26)]
+        }
+        return []
     }
 
     /// The dialog bars on screen, for the agent's aim and taps.

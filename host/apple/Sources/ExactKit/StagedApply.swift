@@ -350,10 +350,12 @@ extension StagePlan {
     /// op's motion value, or a paint value, which Apple's runtime sends in
     /// the node's whole `style` (`present_colors`, LLP 1055.000 D6); a
     /// style op passes with this batch's own values withheld (`withheld`).
-    /// The navigation roots' tabs a batch carries replace those shown, so
-    /// two that carry them keep their order.
+    /// The navigation roots' tabs a batch carries replace those shown, and
+    /// the segment groups it carries change those drawn, so two that carry
+    /// either keep their order.
     func disjoint(_ other: Batch) -> Bool {
         if other.rootTabs != nil, batch.rootTabs != nil { return false }
+        if other.segmentGroups != nil, batch.segmentGroups != nil { return false }
         if other.routeInspectors != nil, batch.routeInspectors != nil { return false }
         if other.splitChanged { return false }
         if changesLanguage, other.ops.contains(where: { $0.op != .present }) { return false }
@@ -432,20 +434,23 @@ final class StageFrames: NSObject {
 extension ExactSession {
     /// Whether a batch the runtime made still waits to apply: a stage being prepared or one behind it.
     package var batchesWaiting: Bool { stage != nil || !pending.isEmpty }
+    /// Under the agent's clock and `EXACT_FILL_SYNC` a staged batch leaves nothing to a later turn (T9, T12).
+    private var stagesAtOnce: Bool { clock != nil || !ExactEnv.postsLiveWork }
 
     /// Begins preparing a large batch (LLP 1072 T13): true when `batch` is
     /// staged, or was prepared and published here. Under the agent's clock
     /// and `EXACT_FILL_SYNC` the same preparation runs to its end at once
-    /// (T9, T12).
+    /// (T9, T12). A replacement's batch is never staged: `presentCommitted`
+    /// needs its tree in to replay held reports and end its autofocus.
     func stages(_ batch: Batch, landed: (() -> Void)? = nil, dropped: (() -> Void)? = nil) -> Bool {
-        guard stage == nil, !applying, !fillLanding, !presenter.revealsStage, let plan = presenter.stagePlan(batch) else { return false }
+        guard stage == nil, !applying, !fillLanding, !batch.replacesTree, !presenter.revealsStage, let plan = presenter.stagePlan(batch) else { return false }
         plan.epoch = viewsEpoch
         plan.onLanded = landed
         plan.onDropped = dropped
         stage = plan
         // Its timers and frames are the runtime's latest: a deadline before the reveal is asked on time.
         followRunner(batch, shown: false)
-        if clock != nil || !ExactEnv.postsLiveWork { finishStage(); return true }
+        if stagesAtOnce { finishStage(); return true }
         // Motion its commits began on its nodes starts at the reveal; what already runs runs on (LLP 1003.001).
         runtime.unshown(Array(plan.structural.union(plan.written.keys)))
         let frames = StageFrames(self)
@@ -490,6 +495,7 @@ extension ExactSession {
         plan.onLanded = nil; plan.onDropped = nil
         applyNow(plan.reveal(), landed: landed, dropped: dropped)
         presenter.revealing = nil
+        if stagesAtOnce { presenter.finishTeardown() } // the views it took down leave with it
         if plan.frames != nil { runtime.unshown([]) }
         landing = outer
         landFill()
@@ -549,11 +555,16 @@ extension ExactSession {
     /// presenter here, whenever the batch applies (`takeEventResults`).
     func order(_ entry: PendingBatch) {
         var entry = entry
+        // A person's act's own dispatch: the act ends once this lands or is dropped (`PersonActs.swift`)
+        (entry.landed, entry.dropped) = actLanding(entry.landed, entry.dropped)
         guard state != .destroyed, !entry.batch.busy, !entry.batch.held else {
             entry.dropped?()
             return
         }
         entry.cause = coversCause
+        #if os(iOS) || os(tvOS)
+        entry.fromOwners = presenter.owners.isInTell
+        #endif
         takeEventResults(&entry.batch)
         if entry.batch.sequence == 0 { entry.batch.sequence = runtime.sequence.next() }
         let made = entry.batch.sequence
@@ -562,11 +573,12 @@ extension ExactSession {
             entry.presentation = .full
         }
         if !landing, !insideApply, publicationsClear {
-            let mine = footprint(entry.batch)
+            if stage == nil && pending.isEmpty { return land(entry) }
+            let mine = pending.isEmpty ? nil : footprint(entry.batch)
             let mayPass = !entry.barrier
-                ? (passes(entry.batch) && pending.allSatisfy { $0.batch.sequence > made || $0.footprint.admits(mine) })
+                ? (passes(entry.batch) && (mine == nil || pending.allSatisfy { $0.batch.sequence > made || $0.footprint.admits(mine!) }))
                 : (stage == nil && pending.allSatisfy { $0.batch.sequence > made })
-            if mayPass { supersede(mine, before: made); return land(entry) }
+            if mayPass { if let mine { supersede(mine, before: made) }; return land(entry) }
         }
         wait(entry)
         if !landing, !insideApply { landFill() }
@@ -663,12 +675,19 @@ extension ExactSession {
             plan.passed(entry.batch)
             entry.batch = plan.withheld(entry.batch) { [unowned self] in presenter.views[$0]?.style }
         }
-        inCoversChain(entry.cause) {
+        let run = {
             if entry.presentation == .full {
-                applyNow(entry.batch, beside: stage, barrier: entry.barrier, landed: entry.landed, dropped: entry.dropped)
+                self.applyNow(entry.batch, beside: self.stage, barrier: entry.barrier, landed: entry.landed, dropped: entry.dropped)
             } else {
-                applyUnlessEmptyNow(entry.batch, presentation: entry.presentation, scrolled: entry.scrolled, resized: entry.resized, beside: stage, barrier: entry.barrier, landed: entry.landed, dropped: entry.dropped)
+                self.applyUnlessEmptyNow(entry.batch, presentation: entry.presentation, scrolled: entry.scrolled, resized: entry.resized, beside: self.stage, barrier: entry.barrier, landed: entry.landed, dropped: entry.dropped)
             }
+        }
+        inCoversChain(entry.cause) {
+            #if os(iOS) || os(tvOS)
+            if entry.fromOwners { presenter.owners.applyFromOwners(run) } else { run() }
+            #else
+            run()
+            #endif
         }
     }
     /// Whether a tick's or an advance's batch waits. The next advance is held
@@ -727,16 +746,16 @@ extension ExactSession {
             natives.hatchSeq(q.1)
             newestCommit = max(newestCommit, batch.sequence)
         }
-        frames.motion = newest.motion
-        frames.spatial = newest.spatial
-        frames.presentOnly = newest.presentOnly
-        frames.canvas2d = newest.canvas
-        frames.tasks = newest.frames
+        frames.motion = !drainingForQuit && newest.motion
+        frames.spatial = !drainingForQuit && newest.spatial
+        frames.presentOnly = !drainingForQuit && newest.presentOnly
+        frames.canvas2d = !drainingForQuit && newest.canvas
+        frames.tasks = !drainingForQuit && newest.frames
         updateTimerState(newest)
         timerDue = newest.timerDueMs; timerLanding = newest.landing
         scheduleClock(due: newest.timerDueMs)
         guard shown else { return }
-        canvasOwed = newest.canvasOwed
+        canvasOwed = !drainingForQuit && newest.canvasOwed
         if canvasOwed { askCanvasDraw() }
     }
 
@@ -774,6 +793,7 @@ struct PendingBatch {
     var footprint = BatchFootprint()
     /// A navigation correction keeps its chain across the wait. An owner publication has none.
     var cause: AnyObject?
+    var fromOwners = false
     var epoch = 0
 }
 
@@ -810,6 +830,7 @@ struct BatchFootprint {
         for (id, read) in batch.controlReads ?? [:] { written[id, default: []].formUnion(read.parts) }
         if batch.routeInspectors != nil { written[.max, default: []].insert("routeInspectors") }
         if batch.rootTabs != nil { written[.max, default: []].insert("rootTabs") }
+        if batch.segmentGroups != nil { written[.max, default: []].insert("segmentGroups") }
         if batch.splitChanged { written[.max, default: []].insert("split") }
         for op in batch.ops {
             if op.op == .style { styled.insert(op.id); if sampling { paints.insert(op.id) } }

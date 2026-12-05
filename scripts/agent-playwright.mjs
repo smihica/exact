@@ -1,7 +1,7 @@
 // Firefox and WebKit carrier for scripts/agent.mjs. Chrome deliberately stays
 // in agent-web.mjs on its direct CDP pipe; importing Playwright is deferred until
 // one of these browsers is selected.
-import { storedScript, substitutesScript } from './agent-web.mjs';
+import { pageStateLine, storedScript, substitutesScript, unbootedPage } from './agent-web.mjs';
 import { MalformedOperation, keyArguments } from './agent-keys.mjs';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -129,10 +129,18 @@ const init = `
   });
 `;
 
-async function waitForBoot(page, why = 'the page never booted') {
-  try { await page.waitForFunction(() => document.getElementById('exact-root')?.dataset.bootMs != null, null, { timeout: 30000 }); }
-  catch { throw new Error(typeof why === 'function' ? why() : why); }
-  await page.evaluate(() => globalThis.exact.ready);
+/** The page's boot time once its runtime is ready. A page that has not booted and become ready within `timeout` fails
+ * with `what`, the wait's own error (a timeout, a closed target), the page's state and the last of its `lines`. */
+export async function waitForBoot(page, what = 'the page never booted', { lines = [], timeout = 30000 } = {}) {
+  // The first frame precedes the runtime's readiness, which a deferred module's fetch can hold: one limit covers both.
+  // `exact.ready` is a promise where something is awaited (the wasm host, a development JS build's agent clock), else `true`.
+  // No built page has its mark and an `exact` without `ready`: mount.js stamps the mark in the task where the entry assigns `ready`, the wasm host's `ready` is a getter from before its boot, and a rendered page's HTML holds no mark.
+  try { await page.waitForFunction(() => document.getElementById('exact-root')?.dataset.bootMs != null && !!globalThis.exact && Promise.resolve(globalThis.exact.ready).then(() => true), null, { timeout }); }
+  catch (cause) {
+    // `waitForFunction` has a limit where `evaluate` has none: a page whose script never yields cannot hold the error back.
+    const state = await pageStateLine(page.waitForFunction(unbootedPage, null, { timeout: 1000 }).then(seen => seen.jsonValue()));
+    throw new Error([what, `wait: ${String(cause?.message ?? cause).split('\n')[0]}`, state, ...lines.slice(-20)].join('\n'), { cause });
+  }
   return Number(await page.locator('#exact-root').getAttribute('data-boot-ms'));
 }
 
@@ -241,6 +249,19 @@ export function poolBrowsers() {
   };
 }
 
+/** Pass an agent request through Playwright's `page.evaluate`, preserving `__proto__` keys and non-JSON values on `req.faults`. */
+export async function evaluateAgentRequest(page, req) {
+  const faultEntries = req.faults && typeof req.faults === 'object' && !Array.isArray(req.faults)
+    ? Object.entries(req.faults)
+    : null;
+  return JSON.parse(await page.evaluate(
+    ([request, entries]) => globalThis.exact.agentSettled(
+      entries ? { ...request, faults: Object.fromEntries(entries) } : request,
+    ).then(JSON.stringify),
+    [faultEntries ? { ...req, faults: null } : req, faultEntries],
+  ));
+}
+
 /** Open Firefox or WebKit through Playwright. The page still owns Exact's
  * deterministic runner/motion clock; Playwright carries only browser IO. */
 export async function openPlaywrightWeb({ browser: name, plan, world, size, url: pageURL, app, webDist, onProcess, reuse, storage, facts: givenFacts, parity = '', port = null, env = process.env }) {
@@ -251,8 +272,6 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
   let browserServer, browser, context, page, poolKey;
   // Only Chrome keeps a named store's profile between drives (agent-web.mjs `openWeb`); here it is this drive's own.
   const hostLines = [...pageURL ? [] : builtSettingLines(resolve(webDist ?? defaultWebDist(resolveApp(app)))), ...storage === undefined ? [] : [`${name}: --storage ${storage} is this drive's own profile, emptied when it ends; Chrome keeps a store between drives`]];
-  // Why a page never booted: its last 20 lines when the wait gave up, as a hangup's report (agent-wire.mjs).
-  const neverBooted = what => () => `${what}; ${hostLines.slice(-20).join('\n')}`;
   const closeFiles = () => {
     hosted.server.close();
     if (hosted.planBuild) rmSync(hosted.planBuild, { recursive: true, force: true });
@@ -270,7 +289,9 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
       onProcess?.(browserServer.process());
       browser = await playwright[name].connect(browserServer.wsEndpoint());
     }
-    context = await browser.newContext({ ...net.context, viewport: { width: size[0], height: size[1] }, screen: { width: size[0], height: size[1] }, deviceScaleFactor: 1, hasTouch: false /* fine pointer and hover, as Chrome's oracle; input is the mouse's */, colorScheme: 'light', reducedMotion: 'no-preference', contrast: 'no-preference' });
+    // Firefox's Browser.setTimezoneOverride refuses Etc/UTC; pass UTC there.
+    const timezoneId = name === 'firefox' && facts.timeZone === 'Etc/UTC' ? 'UTC' : facts.timeZone;
+    context = await browser.newContext({ ...net.context, timezoneId, viewport: { width: size[0], height: size[1] }, screen: { width: size[0], height: size[1] }, deviceScaleFactor: 1, hasTouch: false /* fine pointer and hover, as Chrome's oracle; input is the mouse's */, colorScheme: 'light', reducedMotion: 'no-preference', contrast: 'no-preference' });
     page = await context.newPage();
   } catch (error) {
     await context?.close().catch(() => {});
@@ -327,7 +348,7 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
     const stored = storedScript(env, address.origin);
     const seedScript = stored && await page.addInitScript(stored);
     await page.goto(address.href, { waitUntil: 'commit' });
-    let boot = await waitForBoot(page, neverBooted('the page never booted'));
+    let boot = await waitForBoot(page, 'the page never booted', { lines: hostLines });
     if (seedScript) {
       await seedScript.dispose();
       if (await page.evaluate(() => !!globalThis.__exactSeedStored)) throw new Error('stored: the web build did not load the initial persisted state');
@@ -365,7 +386,7 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
       }
       if (req.op === 'tap' && req.back !== undefined) { const r = await backLayer(req, { evaluate, escape: () => page.keyboard.press('Escape'), frame }); if (r) return r; } // an open dialog's Escape, else the page's Back (LLP 1116.006 D4)
       if (req.op === 'clock' && await page.evaluate(() => typeof ImageDecoder === 'undefined' && [...document.images].some(i => /\.(gif|webp)(?:[?#]|$)/i.test(i.currentSrc || i.src)))) throw new Error(`${name} clock refuses: this engine has no ImageDecoder, so an animated GIF/WebP would run on wall time`);
-      return JSON.parse(await page.evaluate(req => globalThis.exact.agentSettled(req).then(JSON.stringify), req));
+      return evaluateAgentRequest(page, req);
     };
     const ask = req => rawAsk(req).then(MalformedOperation.reply);
     const heldKeys = new Map();
@@ -436,7 +457,7 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
         if (keep) await reloadPlaywrightPage(page, destination);
         // Firefox treats an unchanged fragment URL as same-document navigation.
         else if (await page.goto(destination, { waitUntil: 'commit' }) === null) await page.reload({ waitUntil: 'commit' });
-        this.boot = await waitForBoot(page, neverBooted('the reused page never booted'));
+        this.boot = await waitForBoot(page, 'the reused page never booted', { lines: hostLines });
       },
       ask,
       async reveal(id) { const r = await ask({ op: 'reveal', id }); if (r.scrolled) await frame(); return r; },

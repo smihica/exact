@@ -243,7 +243,7 @@ const PLAIN: &[&str] = &[
 /// as `-exact-layout-transition` and `-exact-symbol-effect`), a scroll
 /// offset.
 fn holding_attr(name: &str) -> bool {
-    let name = contract_syntax::state::state_of(name).map_or(name, |(_, row)| row);
+    let name = contract_syntax::media::base_attr(name);
     let name = name.strip_prefix("-exact-").unwrap_or(name);
     exact_plan::EventKind::from_name(name).is_some()
         || matches!(
@@ -272,23 +272,25 @@ impl<'c> Held<'c> {
     /// Whether any descendant keeps state or another instance-owned value.
     fn holds<'a>(&self, mut body: impl Iterator<Item = contract_checking::Visit<'a>>) -> bool {
         body.any(|node| {
+            if node.region().is_some_and(|tag| self.owning.contains(&tag)) {
+                return true;
+            }
             if let Some((tag, _, attrs)) = node.element() {
                 !PLAIN.contains(&tag)
                     || attrs.iter().any(|a| {
                         holding_attr(&a.name) || a.name == "class" && self.class_holds(&a.value)
                     })
             } else {
-                node.region().is_some_and(|tag| self.owning.contains(&tag))
-                    || node.component_use().is_some()
-                    || node.is_slot()
+                node.component_use().is_some() || node.is_slot()
             }
         })
     }
 
-    /// `class=Name` or `class=(cond ? A : B)` naming a style that holds.
+    /// `class=Name`, `class=none`, or a nested ternary naming a style that holds.
     fn class_holds(&self, value: &Expr) -> bool {
         match value {
             Expr::Ident(name, _) => self.styles.contains(name.as_str()),
+            Expr::None(_) => false,
             Expr::Ternary(_, a, b, _) => self.class_holds(a) || self.class_holds(b),
             _ => !self.styles.is_empty(),
         }

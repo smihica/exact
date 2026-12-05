@@ -20,11 +20,12 @@
 mod alert_parts;
 mod alert_role;
 pub mod anatomy;
+mod anchor_inset;
 mod aspect_fit;
 mod atoms;
 mod box_transform;
 mod bundled;
-pub use bundled::image_svg_paths;
+pub use bundled::{image_svg_paths, image_svg_paths_from_view};
 mod buttons;
 mod cells;
 mod class;
@@ -36,6 +37,7 @@ pub mod controls;
 pub mod dataset;
 mod decorations;
 mod disabled_look;
+mod disclosure;
 mod edits;
 mod error;
 pub mod expr;
@@ -56,6 +58,7 @@ mod keyframes;
 mod lint;
 mod live_time;
 mod media;
+mod media_rules;
 mod menu_rows;
 mod menus;
 mod metrics;
@@ -65,10 +68,13 @@ mod native;
 mod native_typed;
 mod nodes;
 mod overflow;
+mod overscan;
+mod panels;
 pub mod params;
 mod popover_surface;
 mod prose;
 mod provenance;
+mod prune;
 mod resource_args;
 mod roles;
 mod root_names;
@@ -99,6 +105,7 @@ mod timers;
 mod tips;
 mod tools;
 mod transfer;
+mod transform_drag;
 mod type_tokens;
 mod values;
 pub mod var_tokens;
@@ -109,8 +116,8 @@ mod warnings;
 mod zoom;
 
 pub use dataset::{data_words, hatch_words};
-pub use error::LowerError;
 pub(crate) use error::{err, err_one};
+pub use error::{DistinctSet, LowerError};
 pub use fields::Profile;
 pub use identity::compiler_identity;
 pub use lint::{lint, lint_unused};
@@ -122,55 +129,10 @@ pub use states::PRESS_OPACITY_TO;
 pub use swipe_rows::expand_row_deletes;
 pub use theme::{names_tokens_outside_views, vocab as forma_vocab};
 
-/// The base scale's names (LLP 1121 stage 11, the lead's ruling 2).
-pub const BASE_SCALE: [&str; 9] = theme::packages::BASE;
-
-/// A line of a design joined with its packages' (LLP 1121 D11): the
-/// package design's index and its line in that file; none for the app's.
-pub fn package_line(line: u32) -> Option<(usize, u32)> {
-    theme::packages::band(line)
-}
-
-/// `design` (the app's, or none) with its packages' designs' tokens joined,
-/// as the build folds them (LLP 1121 D11); what it refuses of them is the
-/// build's to say.
-pub fn with_package_designs(
-    design: Option<exact_forma::Design>,
-    packages: &[contract_syntax::DesignSource],
-) -> Option<exact_forma::Design> {
-    theme::packages::merge(design, packages).0
-}
-
-/// [`with_package_designs`], and what the build refuses of the packages'
-/// designs before the fold (each at its line in its file).
-pub fn join_package_designs(
-    design: Option<exact_forma::Design>,
-    packages: &[contract_syntax::DesignSource],
-) -> (Option<exact_forma::Design>, Vec<LowerError>) {
-    theme::packages::merge(design, packages)
-}
-
-/// What the build refuses of a folded joined design's package tokens: a
-/// name, a pair or a dial that isn't theirs to name (LLP 1121 D11).
-pub fn package_references(
-    folding: &exact_forma::Folding,
-    packages: &[contract_syntax::DesignSource],
-    all: &[params::ParamToken],
-    identities: &[String],
-) -> Vec<LowerError> {
-    theme::packages::references(folding, packages, all, identities)
-}
-
-/// Package `band`'s `line` as a joined design numbers it, and a message's
-/// `line N` in a band as its file's line (LLP 1121 D11).
-pub fn package_band_line(band: usize, line: u32) -> u32 {
-    theme::packages::banded(band, line)
-}
-
-/// A message with each `line N` in a package's band as that file's line.
-pub fn package_unband(message: &str) -> String {
-    theme::packages::unband(message)
-}
+pub use theme::packages::{
+    join_package_designs, package_band_line, package_line, package_references, package_unband,
+    with_package_designs, BASE_SCALE,
+};
 /// What a design is checked against (LLP 1121 D2): the schema's roles.
 pub use theme::retained::{
     before_view, first_refusal, offer_design_scan, retention_only, take_design_scan,
@@ -189,7 +151,7 @@ use exact_plan::{
     ArmsId, BindingKind, BindingsRow, Code, EventKind, NodesId, Plan, RegionKind, StacksId,
     TypeKind, TypesId, Value,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 /// A test's file or directory, removed when dropped (on a panic too).
@@ -235,15 +197,20 @@ pub(crate) fn prop_row(id: exact_kernel::PropId, expr: Code, written: bool) -> B
 
 pub(crate) struct Lowerer<'a> {
     pub b: PlanBuilder,
+    window_margin_themes: std::cell::OnceCell<Vec<exact_kernel::style::theme::Table>>,
+    margin_values:
+        &'a std::collections::BTreeMap<contract_syntax::Span, (contract_syntax::Span, Box<str>)>,
     source_places: Option<&'a contract_syntax::Expanded>,
     /// The app's theme, resolved (LLP 1095 D4).
     pub theme: Vec<theme::ThemeEntry>,
-    var_tokens: var_tokens::FileTokens<'a>,
+    var_tokens: &'a var_tokens::FileTokens<'a>,
     sites: Option<Sites>,
     text_styles: Option<&'a mut warnings::TextStyles>,
     pub types: &'a Types,
     sharing: sharing::Sharing,
     pub root: &'a contract_syntax::Component,
+    file: &'a File,
+    whole_literals: std::cell::OnceCell<theme::WholeLiterals<'a>>,
     picture_ids: std::cell::OnceCell<stmts::PictureIds<'a>>,
     pub canvas_targets: std::collections::BTreeSet<String>,
     pub ty_ids: BTreeMap<String, TypesId>,
@@ -262,6 +229,8 @@ pub(crate) struct Lowerer<'a> {
     pub actions: Vec<exact_plan::ActionsId>,
     /// The file's `style` declarations, by name (LLP 1017 P6).
     pub styles: BTreeMap<String, Vec<Attr>>,
+    /// Inset attribute spans whose unexpanded authored value is not a string literal.
+    non_literal_insets: std::collections::BTreeSet<Span>,
     /// Literal decoration rows and the aliases visible to each source file.
     pub decorations: BTreeMap<String, serde_json::Value>,
     pub decoration_scopes: BTreeMap<u32, Vec<(String, String)>>,
@@ -277,6 +246,8 @@ pub(crate) struct Lowerer<'a> {
     /// index, with the scope in force inside it: what a lifted child state
     /// owned by that arm is initialized in (LLP 1017 P4c).
     pub arm_scopes: BTreeMap<(u32, u8), (exact_plan::ArmsId, Scope)>,
+    /// The arms that own a lifted declaration (`prune::declaration_arms`).
+    declaration_arms: HashSet<(u32, u8)>,
     /// Every generic and declared family name to its stack id.
     pub font_stacks: BTreeMap<String, StacksId>,
     /// Declared families, for the literal weight/style synthesis diagnostic.
@@ -344,6 +315,8 @@ pub(crate) struct Lowerer<'a> {
     menu_parent: Option<menu_rows::Parent>,
     /// Where the element being lowered sits relative to a navigation root.
     nav_place: routes::NavPlace,
+    /// Whether the element being lowered is inside a navigation bar or toolbar (not a popover/dialog/menu inside it).
+    bar_context: bool,
     host_transforms: std::collections::BTreeSet<(Span, u32)>,
 }
 
@@ -361,7 +334,7 @@ struct FontUse {
     italic: Option<bool>,
 }
 
-/// At most this many refusals from one lowering.
+/// At most this many distinct refusals from one lowering.
 pub const MAX_REFUSALS: usize = 20;
 
 /// Lower a checked file to a plan.
@@ -380,7 +353,7 @@ pub fn lower(
 /// appearance decisions. Every row's grammar is linked (LLP 1053.000 §2).
 pub fn lower_all(
     checked: &Checked<'_>,
-    analysis: &Analysis,
+    _analysis: &Analysis,
     asset_root: Option<&Path>,
     output: impl Into<SourceOutput>,
     profile: Profile,
@@ -395,6 +368,12 @@ pub fn lower_all(
             span: checked.expanded.root.span,
         }]);
     }
+    let mut var_tokens = var_tokens::FileTokens::new(checked.file);
+    let (carried, fallbacks) = var_tokens::carry(checked, &mut var_tokens);
+    let checked = carried.as_ref().unwrap_or(checked);
+    let pruned = prune::prune_checked(checked);
+    let lifted = panels::lift_checked(checked, pruned);
+    let checked = lifted.as_ref().unwrap_or(checked);
     let (mut asset_errors, mut notes) = asset_root
         .filter(|_| !theme::retained::stops_at_retention())
         .map(|root| {
@@ -406,7 +385,7 @@ pub fn lower_all(
     let mut text_styles = warnings::TextStyles::new();
     let result = lower_with_sites(
         checked,
-        analysis,
+        &var_tokens,
         asset_root,
         output,
         profile,
@@ -414,30 +393,36 @@ pub fn lower_all(
     );
     asset_errors.extend(routes::placed(checked, &mut notes));
     if let Some((selection, out)) = warned {
+        notes.extend(var_tokens::fallback_warning(&fallbacks));
         // Lowering's refusals hold the placement warning (`warnings::with_text_styles`)
-        let refused = result.is_err();
-        let earned = warnings::with_text_styles(checked, &text_styles, refused, notes, selection);
-        out.extend(earned);
+        out.extend(warnings::with_text_styles(
+            checked,
+            &var_tokens,
+            &text_styles,
+            result.is_err(),
+            notes,
+            selection,
+        ));
     }
     asset_errors.extend(warnings::header_bar::refused(checked, profile));
     let result = match result {
         Ok(built) if asset_errors.is_empty() => Ok(built),
-        Ok(_) => {
-            asset_errors.truncate(MAX_REFUSALS);
-            Err(asset_errors)
-        }
+        Ok(_) => Err(asset_errors),
         Err(errors) => {
             asset_errors.extend(errors);
-            asset_errors.truncate(MAX_REFUSALS);
             Err(asset_errors)
         }
     };
-    result.map_err(theme::shown_errors)
+    result.map_err(|all| {
+        let mut errors = theme::shown_distinct(all, MAX_REFUSALS);
+        values::name_template_holes(checked, &mut errors);
+        errors
+    })
 }
 
 fn lower_with_sites(
     checked: &Checked<'_>,
-    _analysis: &Analysis,
+    var_tokens: &var_tokens::FileTokens<'_>,
     asset_root: Option<&Path>,
     output: SourceOutput,
     profile: Profile,
@@ -460,14 +445,18 @@ fn lower_with_sites(
     let source_places = (output != SourceOutput::Comparison).then_some(ex);
     let mut l = Lowerer {
         b: nodes::builder(source_places),
+        window_margin_themes: std::cell::OnceCell::new(),
+        margin_values: &checked.file.names.margin_values,
         source_places,
         theme: Vec::new(),
-        var_tokens: var_tokens::FileTokens::new(file),
+        var_tokens,
         sites: (output == SourceOutput::Mapped).then(|| Sites::declared(ex)),
         text_styles,
         types,
         sharing: sharing::Sharing::new(ex),
         root,
+        file,
+        whole_literals: Default::default(),
         picture_ids: Default::default(),
         canvas_targets: file
             .components
@@ -485,6 +474,7 @@ fn lower_with_sites(
         mutation_names: root_names::first(root.mutations.iter().map(|m| m.name.as_str())),
         actions: Vec::new(),
         styles: BTreeMap::new(),
+        non_literal_insets: anchor_inset::non_literal_insets(checked),
         decorations: BTreeMap::new(),
         decoration_scopes: file.decoration_scopes.clone(),
         atoms: BTreeMap::new(),
@@ -512,8 +502,10 @@ fn lower_with_sites(
         role_cache: alert_role::RoleCache::default(),
         menu_parent: None,
         nav_place: Default::default(),
+        bar_context: false,
         host_transforms: Default::default(),
         arm_scopes: BTreeMap::new(),
+        declaration_arms: prune::declaration_arms(ex),
         font_stacks: BTreeMap::new(),
         declared_fonts: BTreeMap::new(),
         font_files: Vec::new(),
@@ -541,21 +533,16 @@ fn lower_with_sites(
             // LLP 1101.003 D9: the plan says which medium it was written for.
             plan.surface = match profile {
                 Profile::Terminal => "terminal",
-                Profile::Web => "gui",
+                // The watch runs the GUI's runner and kernel.
+                Profile::Web | Profile::Watch => "gui",
             }
             .into();
             Ok((plan, l.sites))
         }
         Err(fatal) => {
-            let mut all = std::mem::take(&mut l.errors);
-            for e in fatal {
-                if !all.contains(&e) {
-                    all.push(e);
-                }
-            }
+            let mut all = l.errors;
+            all.extend(fatal);
             handlers::swipe::supersede(&mut all);
-            all.truncate(MAX_REFUSALS);
-            values::name_template_holes(checked, &mut all);
             Err(all)
         }
     }
@@ -576,6 +563,8 @@ fn lower_body(
     } = checked;
     let root = &ex.root;
     let root_types = &types.components[0];
+    let params = params::tokens(file);
+    theme::set_shown(params.clone());
     l.declare_fonts(file, asset_root)?;
     l.declare_sounds(file, asset_root)?;
     // Bound before any style is parsed, the profiles first: an entry may be
@@ -586,6 +575,7 @@ fn lower_body(
         root,
         names_tokens_outside_views(file, root_types),
         asset_root,
+        params,
     );
     // The design server's build: what it reads is known (`retention_only`).
     if theme::retained::stops_at_retention() {
@@ -594,64 +584,19 @@ fn lower_body(
     if theme::retained::stops_at_refusal() && !l.errors.is_empty() {
         return Err(Vec::new());
     }
+    // @ref LLP 1084.000 D1 — each row's chevron, found once the app's icons are declared; its refusals
+    // join the rest
+    l.errors
+        .extend(disclosure::find_row_disclosures(l, checked));
     l.declare_decorations(file)?;
     l.declare_atoms(file)?;
-    // Styles: rows only, literal only (the parser holds the second), by name.
-    for s in &file.styles {
-        for a in &s.attrs {
-            // A state part's row is checked as the row it is; which rows a
-            // state takes is the fold's (`states`, LLP 1121 D8).
-            let name =
-                contract_syntax::state::state_of(&a.name).map_or(a.name.as_str(), |(_, row)| row);
-            // Lowering's own row for `:active`'s opacity (LLP 1121 D8).
-            let name = if name == states::PRESS_OPACITY_TO {
-                ""
-            } else {
-                name
-            };
-            match tags::attr_valued(name, &a.value) {
-                Some(tags::AttrTarget::Styles(_) | tags::AttrTarget::Flex | tags::AttrTarget::Shorthand) => {}
-                Some(tags::AttrTarget::Prop(p)) if p.styleable() => {} // LLP 1069.011 D12, 1081 Q3
-                Some(_) => l.errors.push(LowerError {
-                    id: "lower-style-attr",
-                    message: format!(
-                        "`{}` cannot be in `style {}`: a style holds style rows and styleable props (`backgroundMaterial`, `glassGroup`, `buttonStyle`) only — no `testId`, no handlers, no other props",
-                        a.name, s.name
-                    ),
-                    span: a.span,
-                }),
-                None if a.name.starts_with("--exact-") => {
-                    l.errors.extend(lint::host_name_declared(a));
-                }
-                None => {
-                    let hint = (name.is_empty() && !a.name.is_empty())
-                        .then(|| "; the press's opacity is `opacity` in an `:active` part (LLP 1121 D8)".to_string())
-                        .or_else(|| fields::part_hint(&a.name))
-                        .or_else(|| route_parts::hint(&a.name))
-                        .or_else(|| lint::css_hint(&a.name))
-                        .or_else(|| tags::renamed(&a.name).map(|n| {
-                            if n.starts_with(":active ") { lint::active_migration_hint(&a.name, n) }
-                            else { format!("; `{}` is spelled `{n}` here", a.name) }
-                        }))
-                        .or_else(|| tags::similar_attr(&a.name, true).map(|n| format!("; did you mean `{n}`?")))
-                        .unwrap_or_default();
-                    l.errors.push(LowerError {
-                        id: "lower-unknown-attr",
-                        message: format!("`style {}` has no attribute `{}`{hint}", s.name, a.name),
-                        span: a.span,
-                    });
-                }
-            }
-        }
-        if l.styles.insert(s.name.clone(), s.attrs.clone()).is_some() {
-            l.errors.push(LowerError {
-                id: "lower-style-duplicate",
-                message: format!("`style {}` is declared twice", s.name),
-                span: s.span,
-            });
-        }
+    l.declare_styles(file);
+    {
+        let mut refusals = error::Refusals::new();
+        lint::action_targets(checked, &mut refusals);
+        transform_drag::check_view(checked, &mut refusals);
+        l.errors.extend(refusals.into_vec());
     }
-    lint::action_targets(checked, &mut l.errors);
     l.check_anatomy(file);
     l.errors.extend(provenance::check(checked));
     let refused = l.declare_keyframes(file);
@@ -923,7 +868,18 @@ impl<'a> Lowerer<'a> {
         Ok(match t {
             Ty::Number => self.b.primitive(TypeKind::Number),
             Ty::String => self.b.primitive(TypeKind::String),
-            Ty::Enum(values) => self.b.string_enum(values),
+            Ty::Enum(e) => {
+                if let Some(name) = &e.name {
+                    if let Some(id) = self.ty_ids.get(name) {
+                        return Ok(*id);
+                    }
+                    let id = self.b.named_string_enum(name, &e.values);
+                    self.ty_ids.insert(name.clone(), id);
+                    id
+                } else {
+                    self.b.string_enum(&e.values)
+                }
+            }
             Ty::Bool => self.b.primitive(TypeKind::Bool),
             Ty::Unit => self.b.primitive(TypeKind::Unit),
             Ty::Option(inner) => {
@@ -995,53 +951,18 @@ impl<'a> Lowerer<'a> {
         parent_tag: Option<&str>,
     ) -> Result<(), LowerError> {
         match n {
-            Node::Element { .. } => {
+            Node::Element { panel, span, .. } => {
                 let step = self
                     .prepare_element(n, parent, arm, order, scope, locals, parent_tag)
                     .map_err(|e| native::name_the_fix(n, e))?;
-                self.svg_depth += step.enters as u32;
-                let parent_positioned =
-                    std::mem::replace(&mut self.parent_positioned, step.positioned);
-                let new_button_context = step.button_context.or(self.button_context);
-                let button_context =
-                    std::mem::replace(&mut self.button_context, new_button_context);
-                let menu_parent = std::mem::replace(&mut self.menu_parent, step.menu_parent);
-                let bounded = std::mem::replace(&mut self.parent_bounded_column, step.bounded);
-                let stacks = std::mem::replace(&mut self.parent_stacks, step.stacks);
-                let nav_place = std::mem::replace(&mut self.nav_place, step.nav_place);
-                let parent_axis =
-                    std::mem::replace(&mut self.parent_horizontal_flex, step.horizontal_flex);
-                // A grouped list's rows are its sections' group's (a
-                // `column`), not a header's or footer's text.
-                let below = match step.rows {
-                    0 if self.row_depth == 2 && step.tag != "column" => 0,
-                    0 => self.row_depth.saturating_sub(1),
-                    n => n,
-                };
-                let row_depth = std::mem::replace(&mut self.row_depth, below);
-                let site_parent = self.site_parent.replace(step.id.0);
-                let group = parent_tag == Some("dl") && tables::is_div(step.tag);
-                let in_dl_group = std::mem::replace(&mut self.in_dl_group, group);
-                let lowered = self.nodes(
-                    step.children.as_ref(),
-                    Some(step.id),
+                self.lower_element_children(
+                    step,
+                    panel.map(|tag| (tag, *span)),
                     arm,
                     scope,
                     locals,
-                    Some(step.tag),
-                );
-                self.site_parent = site_parent;
-                self.in_dl_group = in_dl_group;
-                self.parent_horizontal_flex = parent_axis;
-                self.nav_place = nav_place;
-                self.row_depth = row_depth;
-                self.parent_bounded_column = bounded;
-                self.parent_stacks = stacks;
-                self.button_context = button_context;
-                self.menu_parent = menu_parent;
-                self.parent_positioned = parent_positioned;
-                self.svg_depth -= step.enters as u32;
-                lowered
+                    parent_tag,
+                )
             }
             Node::Use { name, span, .. } => err(
                 "lower-uninlined-use",
@@ -1059,24 +980,19 @@ impl<'a> Lowerer<'a> {
                 then,
                 otherwise,
                 ..
-            } => {
-                let subject = self.expr_code(cond, scope, locals)?;
-                let unit = self.b.constant(&Value::Unit);
-                let (_r, arms) =
-                    self.b
-                        .region(RegionKind::When, parent, arm, order, subject, unit, 2);
-                if let Some(sites) = &mut self.sites {
-                    sites.region(*tag);
-                }
-                let mut inner = scope.clone();
-                inner.push_none();
-                self.arm_scopes.insert((*tag, 0), (arms[0], inner.clone()));
-                self.arm_scopes.insert((*tag, 1), (arms[1], inner.clone()));
-                self.under_guard(cond, |l| {
-                    l.nodes(then, None, Some(arms[0]), &inner, locals, parent_tag)
-                })?;
-                self.nodes(otherwise, None, Some(arms[1]), &inner, locals, parent_tag)
-            }
+            } => self.lower_when(
+                *tag,
+                cond,
+                parent,
+                arm,
+                order,
+                scope,
+                locals,
+                |l, arm, inner, index| {
+                    let children = [then, otherwise][index];
+                    l.nodes(children, None, Some(arm), inner, locals, parent_tag)
+                },
+            ),
             Node::Each {
                 tag,
                 var,
@@ -1157,6 +1073,7 @@ impl<'a> Lowerer<'a> {
         handlers: &mut Vec<(EventKind, exact_plan::ActionsId, Vec<Code>)>,
         surface: &mut Option<exact_plan::SurfacesId>,
         font: &[FontUse],
+        whole: bool,
     ) -> Result<(), LowerError> {
         match a.name.as_str() {
             "decorations" => return self.bind_decorations(tag, a, scope, locals, bindings),
@@ -1165,6 +1082,10 @@ impl<'a> Lowerer<'a> {
             "keep-mounted" => return self.bind_keep_mounted(a, scope, locals, bindings),
             _ => {}
         }
+        if let Some((row, css)) = anchor_inset::row(a) {
+            bindings.push(style_row(row, self.b.constant(&Value::str(css)), true));
+            return Ok(());
+        }
         let Some(mut target) = handlers::swipe::attr_valued(tag, a) else {
             return Err(unknown_attr(tag, a));
         };
@@ -1172,7 +1093,7 @@ impl<'a> Lowerer<'a> {
         if matches!(target, tags::AttrTarget::Styles([])) {
             return Ok(());
         }
-        crate::var_tokens::carried(a, &self.var_tokens)?;
+        crate::var_tokens::carried(a, self.var_tokens)?;
         // @ref LLP 1021 §5.3, LLP 1133.025 D11 item 4 — stable menu ids,
         // never localized titles.
         if a.name == "-exact-menu" {
@@ -1238,6 +1159,13 @@ impl<'a> Lowerer<'a> {
             return err(
                 "lower-attr-tag",
                 format!("`alt` belongs to `image`, not `{tag}`; another element's accessible name is `aria-label`"),
+                a.span,
+            );
+        }
+        if a.name == "decoding" && tag != "image" {
+            return err(
+                "lower-attr-tag",
+                format!("`decoding` belongs to `image`, not `{tag}`"),
                 a.span,
             );
         }
@@ -1333,7 +1261,9 @@ impl<'a> Lowerer<'a> {
                 }
             }
             tags::AttrTarget::Styles(rows) => {
-                let a = &*values::fallback_tokens(a, rows)?;
+                let fallback = values::fallback_tokens(a, rows)?;
+                let unchanged_fallback = matches!(fallback, std::borrow::Cow::Borrowed(_));
+                let a = &*fallback;
                 if rows == [StyleId::FontFamily] {
                     if self.family_token(a, scope, locals, bindings)? {
                         return Ok(());
@@ -1393,7 +1323,21 @@ impl<'a> Lowerer<'a> {
                 let pressed = rows
                     .contains(&StyleId::PressTranslate)
                     .then(|| crate::lint::press_translation_arms(a, self.root, scope));
-                self.check_style(pressed.as_ref().unwrap_or(a), rows, &ty, font, scope)?;
+                values::check_whole_style_value(
+                    pressed.as_ref().unwrap_or(a),
+                    rows,
+                    &ty,
+                    font,
+                    scope,
+                    &self.types.shapes,
+                    || {
+                        whole
+                            && unchanged_fallback
+                            && written.is_none()
+                            && pressed.is_none()
+                            && self.is_authored_whole(a)
+                    },
+                )?;
                 for &row in rows {
                     bindings.push(style_row(row, code, a.written));
                 }
@@ -1443,6 +1387,9 @@ impl<'a> Lowerer<'a> {
                     asm.call(exact_plan::Stdlib::Join);
                     ty = Ty::String;
                 }
+                self.lower_transfer_prop(
+                    prop, value, a.span, scope, locals, &mut asm, &mut depth, &mut ty,
+                )?;
                 values::check_prop_value(&a.name, value, a.span, prop, &ty)?;
                 // ARIA's word-valued states; a bool is written as `true`/`false`.
                 if values::aria_words(prop).is_some_and(|(_, w)| values::aria_takes_bool(w))

@@ -63,6 +63,8 @@ mod crypto;
 mod crypto_subtle;
 mod door;
 mod engine;
+#[cfg(all(test, exact_js_engine))]
+mod feed_seam_tests;
 mod launch;
 mod module_work;
 mod native;
@@ -107,7 +109,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use turn::{TurnClock, TurnTime};
 use watch::{Watch, Watched};
-use wire::outcome_to_json;
 
 type NativeFactory = fn(&str) -> Box<dyn NativeModule>;
 
@@ -279,9 +280,11 @@ struct HostState {
     /// The socket operations a turn of an answer sent as it made them (op
     /// 17; the amendment of 2026-10-18), by the same ticket.
     answer_ops: Vec<(u64, exact_runner::SocketOp)>,
-    /// Each open socket's buffered bytes at the start of this turn, by the
-    /// prelude's ticket for its stream (op 15).
-    socket_buffered: Vec<(u64, u64)>,
+    /// Each open socket's buffered bytes and outbound data-frame count at the
+    /// start of this turn, by the prelude's ticket for its stream (op 15).
+    socket_buffered: Vec<(u64, u64, u32)>,
+    /// Prelude stream tickets whose socket was synchronously latched closed (#3003).
+    socket_closed: Vec<u64>,
     /// The binary message being mapped (a socket's frame, a byte stream's
     /// bytes), which the prelude copies into an ArrayBuffer of its own
     /// through bytes door op 9 rather than decoding base64.
@@ -312,6 +315,8 @@ struct HostState {
     module_tainted_entropy: bool,
     /// Its seed, until the journal has said the first draw is seeded.
     agent_unsaid: Option<u64>,
+    /// Launch seed under the agent (`exactProcess().id`), kept across draws.
+    agent_seed: Option<u64>,
     /// `CryptoKey`s by handle, never on the heap (LLP 1069.005 D1b, LLP 1195.000 D5 P0b).
     keys: HashMap<u64, crypto_subtle::NativeKey>,
     next_key: u64,
@@ -340,6 +345,11 @@ struct HostState {
     baking: bool,
     /// The settings a launch may give this module: its grants' `env.launch` names (LLP 1153.002).
     launch: Vec<String>,
+    /// This module renders the web's pages (`render_web`): a formatter given no locale formats in `language`,
+    /// or `en-US` with none, where another module's formats in the platform's.
+    render: bool,
+    /// The plan's base strings table (`bind`), which a render shows (LLP 1060 D4); empty with no table.
+    language: String,
     /// A replacement candidate must answer successfully before it can be installed.
     validating: bool,
     readonly_secrets: bool,
@@ -348,6 +358,8 @@ struct HostState {
     /// Delivering between answers (a background round, a let-go call's
     /// steps): there is no store, and storage is not refused as at bake.
     between_answers: bool,
+    /// Delivering a background storage round, where draws are allowed without a store.
+    in_background: bool,
     storage_changed: bool,
     /// How much of module work may yet settle a waiting answer: kept
     /// requests in flight and live answers' steps they left (op 21,
@@ -429,6 +441,7 @@ pub struct Module {
     document_owner: u64,
     logs: Logs,
     overruns: u32,
+    reporting_overrun: bool,
     /// The Canvas 2D roster the bake read (LLP 1056 D1), known before the
     /// engine loads.
     canvas_surfaces: Vec<(String, usize)>,
@@ -521,6 +534,7 @@ impl Module {
             document_owner: 0,
             logs: Vec::new(),
             overruns: 0,
+            reporting_overrun: false,
             canvas_surfaces: Vec::new(),
             agent_seed: None,
             main_thread: true,
@@ -560,6 +574,7 @@ impl Module {
                 .map_or(0.0, |d| d.as_millis() as f64)
         };
         self.host.agent_unsaid = seed;
+        self.host.agent_seed = seed;
         self
     }
 
@@ -630,12 +645,15 @@ impl Module {
         let native_slot = template.native_slot.clone();
         let secrets = template.host.secrets.clone();
         let launch = template.host.launch.clone();
+        let render = template.host.render;
         Box::new(move || {
             let mut module = Module::new(bytecode, app_id, grants)
                 .with_agent_seed(agent_seed)
                 .with_preloads(preloads);
-            // A render's template reads no launch's value (`render_web`), nor does its instance.
+            // A render's template reads no launch's value and no locale of this machine (`render_web`), nor does
+            // its instance.
             module.host.launch = launch;
+            module.host.render = render;
             // Before `activate`, which loads: a worker's answers wait for
             // their storage (LLP 1097 D6).
             module.main_thread = false;
@@ -909,6 +927,7 @@ impl Module {
         self.host.socket_ops.clear();
         self.host.answer_ops.clear();
         self.host.socket_buffered.clear();
+        self.host.socket_closed.clear();
         self.host.store = None;
         self.host.canvas = None;
         self.host.between_answers = false;
@@ -1065,20 +1084,23 @@ impl Module {
                 args.len()
             )));
         }
-        let mut json_args = Vec::with_capacity(args.len());
+        let mut args_text = String::with_capacity(2 + args.len() * 16);
+        args_text.push('[');
         for (i, (arg, shape)) in args.iter().zip(&sig.params).enumerate() {
-            json_args.push(
-                to_json(arg, shape)
-                    .map_err(|_| DataError::BadArguments(format!("argument {i}")))?,
-            );
+            if i > 0 {
+                args_text.push(',');
+            }
+            exact_js_value::json::write_value(arg, shape, &mut args_text)
+                .map_err(|_| DataError::BadArguments(format!("argument {i}")))?;
         }
-        let args_text = Json::Array(json_args).to_string();
+        args_text.push(']');
         let mut store = store;
         self.host.store = store.as_mut().map(|s| &mut **s as *mut Store);
         self.host.socket_ops.clear();
         self.host.answer_ops.clear();
         if let Some(store) = store.as_deref() {
             self.host.socket_buffered = socket::snapshot(&self.streams, store);
+            self.host.socket_closed = socket::closed_snapshot(&self.streams, store);
         }
         // A mutation's synchronous source may send on a socket (D7), and so
         // may a resource's answer and a mutation's after its source (the
@@ -1093,7 +1115,7 @@ impl Module {
         let started = Instant::now();
         let budget_ms = self.turn_budget_ms(source, started);
         // (its own time on this thread's CPU clock, a wall backstop beside it: turn.rs)
-        let clock = TurnClock::start(&self.turn_time);
+        let mut clock = TurnClock::start(&self.turn_time, &self.native_slot);
         let mut begun = None;
         let result: Result<Step, DataError> = (|| {
             let engine = self.engine.as_mut().expect("checked above");
@@ -1110,6 +1132,7 @@ impl Module {
                         DataError::Unavailable(format!("`{source}`: a call with no id"))
                     })?;
                 begun = Some(call);
+                clock.mark_drain();
                 engine
                     .drain()
                     .map_err(|e| DataError::Unavailable(format!("`{source}` threw: {e}")))?;
@@ -1173,6 +1196,19 @@ impl Module {
                     )))),
                 }
             }
+            (result, Some(store)) if !socket_ops.is_empty() => {
+                // Stage discarded post-send ops so Runner::ask_send sees any
+                // accepted data frames and synchronously latches the socket closed (#3003).
+                for (ticket, op) in socket_ops {
+                    if let Some(owner) = self.streams.iter().find_map(|(key, parked)| match key.0 {
+                        Some(Target::Resource(i)) if parked.ticket == ticket => Some(i),
+                        _ => None,
+                    }) {
+                        store.stage_socket(owner, op);
+                    }
+                }
+                result
+            }
             (result, _) => result,
         };
         if result.is_err() && self.watch.take() {
@@ -1183,10 +1219,17 @@ impl Module {
                 "`{source}` was interrupted"
             )));
         }
-        if let Some(why) = over {
+        if let Some(overrun) = over {
+            let overrun = overrun.with_drain(self.foreign_steps());
             self.overruns += 1;
             self.finish_let_go();
-            return Err(over_budget(source, &why));
+            let err = over_budget(source, &overrun.why);
+            if session {
+                if let DataError::Overrun(ref message) = err {
+                    self.report_overrun(target, source, &overrun, message);
+                }
+            }
+            return Err(err);
         }
         let answer = match result {
             Err(e) => Err(e),
@@ -1258,74 +1301,86 @@ impl Module {
             return Ok(None);
         }
         self.overlays_encoded += 1;
-        let json = |value: &Value, shape: &Shape| {
-            to_json(value, shape)
-                .map_err(|_| DataError::BadArguments(format!("`{source}`'s overlay input")))
-        };
-        let args_json = Json::Array(
-            args.iter()
-                .zip(&sig.params)
-                .map(|(a, shape)| json(a, shape))
-                .collect::<Result<_, _>>()?,
-        );
-        let mut list = Vec::with_capacity(writes.len());
-        for write in writes {
+        let overlay_bad = || DataError::BadArguments(format!("`{source}`'s overlay input"));
+        let mut args_text = String::with_capacity(2 + args.len() * 16);
+        args_text.push('[');
+        for (i, (arg, shape)) in args.iter().zip(&sig.params).enumerate() {
+            if i > 0 {
+                args_text.push(',');
+            }
+            exact_js_value::json::write_value(arg, shape, &mut args_text)
+                .map_err(|_| overlay_bad())?;
+        }
+        args_text.push(']');
+        let mut payload = String::with_capacity(64 + writes.len() * 128);
+        payload.push_str("{\"writes\":[");
+        for (i, write) in writes.iter().enumerate() {
             let Some(wsig) = self.sigs.get(write.source) else {
                 return Err(DataError::UnknownSource(write.source.to_string()));
             };
-            let mut entry = serde_json::Map::new();
-            entry.insert("id".into(), Json::from(write.id));
-            entry.insert("mutation".into(), Json::from(write.mutation));
-            entry.insert("source".into(), Json::from(write.source));
-            entry.insert("answered".into(), Json::from(write.answered));
-            entry.insert(
-                "args".into(),
-                Json::Array(
-                    write
-                        .args
-                        .iter()
-                        .zip(&wsig.params)
-                        .map(|(a, shape)| json(a, shape))
-                        .collect::<Result<_, _>>()?,
-                ),
-            );
-            if let Some(reply) = write.reply {
-                entry.insert("reply".into(), json(reply, &wsig.result)?);
+            if i > 0 {
+                payload.push(',');
             }
-            list.push(Json::Object(entry));
+            payload.push_str("{\"id\":");
+            use std::fmt::Write;
+            let _ = write!(payload, "{}", write.id);
+            payload.push_str(",\"mutation\":");
+            exact_js_value::json::write_str(write.mutation, &mut payload);
+            payload.push_str(",\"source\":");
+            exact_js_value::json::write_str(write.source, &mut payload);
+            payload.push_str(",\"answered\":");
+            payload.push_str(if write.answered { "true" } else { "false" });
+            payload.push_str(",\"args\":[");
+            for (j, (arg, shape)) in write.args.iter().zip(&wsig.params).enumerate() {
+                if j > 0 {
+                    payload.push(',');
+                }
+                exact_js_value::json::write_value(arg, shape, &mut payload)
+                    .map_err(|_| overlay_bad())?;
+            }
+            payload.push(']');
+            if let Some(reply) = write.reply {
+                payload.push_str(",\"reply\":");
+                exact_js_value::json::write_value(reply, &wsig.result, &mut payload)
+                    .map_err(|_| overlay_bad())?;
+            }
+            payload.push('}');
         }
-        let payload = serde_json::json!({ "answer": json(answer, &sig.result)?, "writes": list });
+        payload.push_str("],\"answer\":");
+        exact_js_value::json::write_value(answer, &sig.result, &mut payload)
+            .map_err(|_| overlay_bad())?;
+        payload.push('}');
         let started = Instant::now();
         let budget_ms = self.turn_budget_ms(source, started);
         // (its own time on this thread's CPU clock, a wall backstop beside it: turn.rs)
-        let clock = TurnClock::start(&self.turn_time);
+        let clock = TurnClock::start(&self.turn_time, &self.native_slot);
         let engine = self.engine.as_mut().expect("checked above");
         let text = engine
-            .call(
-                "__exact_overlay",
-                [source, &args_json.to_string(), &payload.to_string()],
-            )
+            .call("__exact_overlay", [source, &args_text, &payload])
             .map_err(|e| DataError::Unavailable(format!("`{source}`'s overlay threw: {e}")))?;
         let deadline = self.snapshot_deadline.is_some();
-        if let Some(why) = clock.judge(
+        if let Some(overrun) = clock.judge(
             budget_ms,
             deadline,
             self.main_thread,
             source,
             &mut self.logs,
         ) {
-            return Err(DataError::Overrun(format!("`{source}`'s overlay {why}")));
+            return Err(DataError::Overrun(format!(
+                "`{source}`'s overlay {}",
+                overrun.why
+            )));
         }
-        let reply = exact_js_value::json::parse(text.as_bytes())
-            .map(Json::from)
-            .map_err(|e| DataError::Unavailable(format!("`{source}`'s overlay: {e}")))?;
-        let keep = reply
+        let exact_js_value::Reply { fields, value } =
+            exact_js_value::reply_from_json_text(&text, &sig.result)
+                .map_err(|e| DataError::Unavailable(format!("`{source}`'s overlay: {e}")))?;
+        let keep = fields
             .get("keep")
             .and_then(Json::as_array)
             .map(|ids| ids.iter().filter_map(Json::as_u64).collect())
             .unwrap_or_default();
-        match reply.get("tag").and_then(Json::as_u64) {
-            Some(0) => from_json(reply.get("value").unwrap_or(&Json::Null), &sig.result)
+        match fields.get("tag").and_then(Json::as_u64) {
+            Some(0) => value
                 .map(|value| Some(exact_runner::Overlaid { value, keep }))
                 .map_err(|e| {
                     DataError::Failed(
@@ -1337,9 +1392,48 @@ impl Module {
             Some(4) => Ok(None),
             _ => Err(DataError::Unavailable(format!(
                 "`{source}`'s overlay failed: {}",
-                reply.get("message").and_then(Json::as_str).unwrap_or("")
+                fields.get("message").and_then(Json::as_str).unwrap_or("")
             ))),
         }
+    }
+
+    pub(crate) fn foreign_steps(&mut self) -> u64 {
+        self.engine
+            .as_mut()
+            .and_then(|e| e.call("__exact_foreign_steps", ["", "", ""]).ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    /// Dispatch a native turn overrun as an `error` event on the data module's
+    /// global after the refused turn ends (LLP 1175 D2, #2390). Non-recursive,
+    /// carrying source name and timings only (never arguments or values).
+    pub(crate) fn report_overrun(
+        &mut self,
+        target: Option<Target>,
+        source: &str,
+        overrun: &turn::Overrun,
+        message: &str,
+    ) {
+        if self.host.baking || self.reporting_overrun {
+            return;
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "ownMs": overrun.own_ms,
+            "wallMs": overrun.wall_ms,
+            "budgetMs": overrun.budget_ms,
+            "message": message,
+        })
+        .to_string();
+        self.reporting_overrun = true;
+        self.host.turn = Some(Module::reporter(target, source));
+        let _ = engine.call("__exact_overrun", [source, &payload, ""]);
+        let _ = engine.drain();
+        self.host.turn = None;
+        self.reporting_overrun = false;
     }
 }
 

@@ -212,12 +212,13 @@ impl<D: DataSource> Runner<D> {
             return refuse("prefer extension: an object of `extension.source`".into());
         };
         let literal = v["literal"] == true;
-        if let Err(why) = self.check_substitutes(group, literal, false) {
-            return refuse(why);
-        }
+        let group = match self.check_substitutes(group, literal, false) {
+            Ok(resolved) => resolved,
+            Err(why) => return refuse(why),
+        };
         let mut told = std::collections::BTreeSet::new();
         let mut moved = Vec::new();
-        for (key, value) in group {
+        for (key, value) in &group {
             moved.push((key, self.extensions.preferred.get(key).cloned()));
             // A list whose changes are the device's events (`spans.rs`).
             let listed = (self.plan.modules.iter())
@@ -289,12 +290,15 @@ impl<D: DataSource> Runner<D> {
         Some((receipts, Ok(reply.to_string())))
     }
 
+    /// Checks each of `group`'s values and answers them as they are set: a
+    /// drive's numeric shorthand as the record it spells, as a ticket's.
     pub(super) fn check_substitutes(
         &self,
         group: &Map<String, Json>,
         literal: bool,
         restoring: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Map<String, Json>, String> {
+        let mut resolved = group.clone();
         for (key, value) in group {
             let clear = !literal && value == "clear";
             if let Some(ty) = self.agent_word(key) {
@@ -339,8 +343,10 @@ impl<D: DataSource> Runner<D> {
                 && sub["track"] != true
                 && sub["network"] != "browse"
             {
-                self.typed(&row, &value.to_string())
+                let record = self
+                    .typed(&row, &value.to_string())
                     .map_err(|e| format!("prefer extension: {e}"))?;
+                resolved.insert(key.clone(), record);
             } else {
                 check_source_substitute(
                     &self.plan,
@@ -354,7 +360,7 @@ impl<D: DataSource> Runner<D> {
                 .map_err(|e| format!("prefer extension: {e}"))?;
             }
         }
-        Ok(())
+        Ok(resolved)
     }
 
     /// The type of `key` (`speech-recognition.heard`) where it is one of the
@@ -538,7 +544,22 @@ pub fn check_source_substitute(
     if sub["network"] == "browse" {
         return super::network::network_checked(value);
     }
-    let check = |v: &Json| check_shape(plan, ty, key, v, false);
+    let check = |v: &Json, partial| {
+        let mut readers = source_answer_readers(plan, row, sub)
+            .into_iter()
+            .flatten()
+            .peekable();
+        if readers.peek().is_none() {
+            return check_shape(plan, ty, key, v, partial);
+        }
+        for (name, answer_ty) in readers {
+            check_shape(plan, answer_ty, key, v, partial).map_err(|why| {
+                let name = name.split('#').next().unwrap();
+                format!("{why}, as `{name}` reads it")
+            })?;
+        }
+        Ok(())
+    };
     if sub["track"] == true {
         return super::samples::track_checked(
             sub,
@@ -546,14 +567,39 @@ pub fn check_source_substitute(
             |reading| {
                 let mut full = reading.clone();
                 fill_declared(sub, target, &json!(0), &mut full);
-                check(&full)
+                check(&full, false)
             },
             &checked,
         );
     }
     if sub["implementation"] == true || sub["partial"] == true {
-        return check_shape(plan, ty, key, &checked, true);
+        return check(&checked, true);
     }
     fill_declared(sub, target, &json!(0), &mut checked);
-    check(&checked)
+    check(&checked, false)
+}
+
+/// Each reader of an `answersWidget` source and its type for a single request
+/// (LLP 1126.005 D4). A resource over a list asks once per element.
+/// Returns `None` for other sources.
+pub fn source_answer_readers<'a>(
+    plan: &'a exact_plan::Plan,
+    row: &ModulesRow,
+    sub: &Json,
+) -> Option<impl Iterator<Item = (&'a str, exact_plan::TypesId)>> {
+    sub["answersWidget"].as_str()?;
+    let source = plan.sources[row.source.0 as usize].name;
+    Some(
+        plan.resources
+            .iter()
+            .filter(move |r| r.source == source)
+            .map(|r| {
+                let answer_ty = if plan.resource_each(r).is_some() {
+                    plan.type_(r.ty).elem.expect("a list type")
+                } else {
+                    r.ty
+                };
+                (plan.str(r.name), answer_ty)
+            }),
+    )
 }

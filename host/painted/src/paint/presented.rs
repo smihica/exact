@@ -4,7 +4,7 @@
 //! and a layout transition's box (LLP 1063).
 
 use super::shadow::ShadowPaint;
-use super::{bbox, BoxPaint, HitGeometry, PaintedBox, Rect4};
+use super::{bbox, BoxPaint, PaintedBox, ProjectiveHit, Rect4};
 use exact_kernel::StyleProps;
 use exact_motion::{Property, Value};
 use tiny_skia::Transform;
@@ -85,10 +85,24 @@ impl Presented {
 
     /// The committed style's values (what the engine starts from).
     pub fn from_style(s: &StyleProps) -> Presented {
-        let rotation = exact_motion::rotation::presented(exact_motion::rotation::value(
-            s.rotate as f64,
-            s.rotate_axis.0.map(f64::from),
-        ));
+        let (rotate, rotate_axis) = if s.rotate.to_bits() == 0
+            && s.rotate_axis.0[0].to_bits() == 0
+            && s.rotate_axis.0[1].to_bits() == 0
+            && s.rotate_axis.0[2] == 1.0
+        {
+            (0.0, s.rotate_axis)
+        } else {
+            let rotation = exact_motion::rotation::presented(exact_motion::rotation::value(
+                s.rotate as f64,
+                s.rotate_axis.0.map(f64::from),
+            ));
+            (
+                rotation.x as f32,
+                exact_kernel::style::space::RotateAxis(
+                    exact_motion::rotation::axis(rotation).map(|v| v as f32),
+                ),
+            )
+        };
         Presented {
             dark: None,
             translate: (s.translate.x, s.translate.y),
@@ -98,10 +112,8 @@ impl Presented {
             press_translate: [0.; 4],
             press_background: 0.0,
             press_color: 0.0,
-            rotate: rotation.x as f32,
-            rotate_axis: exact_kernel::style::space::RotateAxis(
-                exact_motion::rotation::axis(rotation).map(|v| v as f32),
-            ),
+            rotate,
+            rotate_axis,
             opacity: s.opacity,
             svg: [None; 8],
             colors: PaintValues::NONE,
@@ -198,6 +210,16 @@ pub(super) fn outset((x, y, w, h): Rect4, [top, right, bottom, left]: [f32; 4]) 
     (x - left, y - top, w + left + right, h + top + bottom)
 }
 
+/// Hit geometry follows the same walk with press translation excluded.
+#[derive(Debug, Clone)]
+pub(super) struct HitGeometry {
+    pub(super) shape_clips: Vec<super::shape::HitClip>,
+    pub(super) rect: Rect4,
+    pub(super) clip: Option<Rect4>,
+    pub(super) affine: Option<(Transform, Rect4)>,
+    pub(super) projective: Option<Box<ProjectiveHit>>,
+}
+
 impl PaintedBox {
     pub(crate) fn for_hit(&self) -> Self {
         let mut result = self.clone();
@@ -207,6 +229,7 @@ impl PaintedBox {
 
     fn use_hit(&mut self) {
         if let Some(hit) = self.hit.take() {
+            let hit = *hit;
             self.rect = hit.rect;
             self.clip = hit.clip;
             self.affine = hit.affine;
@@ -221,7 +244,7 @@ impl PaintedBox {
             rect: self.rect,
             clip: self.clip,
             affine: self.affine,
-            projective: self.projective,
+            projective: self.projective.clone(),
         }
     }
 
@@ -241,7 +264,7 @@ impl PaintedBox {
 
     /// Project the local center, which need not be the projected AABB center.
     pub fn center(&self) -> (f32, f32) {
-        if let Some((inv, rect, _, _)) = self.projective {
+        if let Some((inv, rect, _, _)) = self.projective.as_deref().copied() {
             if let Some(h) = crate::placement::inverse(inv) {
                 return crate::placement::map(&h, rect.0 + rect.2 / 2., rect.1 + rect.3 / 2.);
             }
@@ -257,14 +280,17 @@ impl super::PaintedBox {
     /// Undo only this node's feedback in its own reference box. The painted
     /// matrix keeps the authored scale, rotation, origin and all ancestors.
     pub(crate) fn unpressed(mut self, clips_self: bool) -> Self {
-        if self.unpress == Transform::identity() {
+        let Some(&unpress) = self.unpress.as_deref() else {
+            return self;
+        };
+        if unpress == Transform::identity() {
             return self;
         }
         if let Some((ts, rect)) = self.affine {
-            let ts = ts.pre_concat(self.unpress);
+            let ts = ts.pre_concat(unpress);
             self.affine = Some((ts, rect));
             self.rect = super::bbox(ts, rect);
-            if let Some((inv, bounds, _, planes)) = self.projective.as_mut() {
+            if let Some((inv, bounds, _, planes)) = self.projective.as_deref_mut() {
                 *bounds = self.rect;
                 if let Some(map) = crate::placement::inverse(*inv) {
                     self.rect = crate::placement::clipped_bounds(&map, *planes, *bounds);
@@ -277,12 +303,13 @@ impl super::PaintedBox {
                     clip.inverse = super::space::inverse_affine(ts.pre_translate(rect.0, rect.1))
                         .map(|t| {
                             let inverse = [t.sx, t.kx, t.tx, t.ky, t.sy, t.ty, 0., 0., 1.];
-                            self.projective
-                                .map_or(inverse, |(outer, ..)| super::space::mul3(&inverse, &outer))
+                            self.projective.as_deref().map_or(inverse, |&(outer, ..)| {
+                                super::space::mul3(&inverse, &outer)
+                            })
                         });
                 }
             }
-            self.unpress = Transform::identity();
+            self.unpress = None;
         }
         self
     }
@@ -351,22 +378,28 @@ impl BoxPaint {
         shown: &Presented,
         dark: bool,
     ) -> Self {
+        let computed = section.computed_row(exact_kernel::StyleId::TextColor, |s| s.text_color);
+        let mut current = (shown.colors.color(Property::Color))
+            .unwrap_or_else(|| super::rgba(computed.resolve(dark)));
         for (state, on) in [
             (exact_kernel::LOOK_HOVER, shown.looks[0]),
             (exact_kernel::LOOK_FOCUS_VISIBLE, shown.looks[1]),
         ] {
             if let Some((_, look)) = section.looks().iter().find(|(s, _)| *s == state && on) {
-                self.look_shadow(look, dark);
+                if look.mask.has(exact_kernel::StyleId::TextColor) {
+                    current = super::rgba(look.text_color.resolve(dark));
+                }
+                self.look_shadow(look, current, dark);
             }
         }
         self
     }
 
-    fn look_shadow(&mut self, look: &StyleProps, dark: bool) {
+    fn look_shadow(&mut self, look: &StyleProps, current: [u8; 4], dark: bool) {
         use exact_kernel::StyleId::BoxShadow;
         if look.mask.union(look.written).has(BoxShadow) {
             self.shadows = if look.mask.has(BoxShadow) {
-                ShadowPaint::capture(look, dark)
+                ShadowPaint::capture(look, current, dark)
             } else {
                 Vec::new()
             };
@@ -377,6 +410,11 @@ impl BoxPaint {
     pub(super) fn presented(mut self, paint: &PaintValues) -> BoxPaint {
         if paint.is_empty() {
             return self;
+        }
+        if let Some(c) = paint.color(Property::Color) {
+            for s in &mut self.shadows {
+                s.recolor_current(c);
+            }
         }
         if let Some(c) = paint.color(Property::BackgroundColor) {
             self.background = c;
@@ -402,10 +440,23 @@ impl BoxPaint {
 
     /// The box with its pressed background (LLP 1061 D7) `progress` of the
     /// way over its own.
-    pub(super) fn pressed(mut self, style: &StyleProps, progress: f32, dark: bool) -> BoxPaint {
+    pub(super) fn pressed(
+        mut self,
+        style: &StyleProps,
+        current: [u8; 4],
+        progress: f32,
+        dark: bool,
+    ) -> BoxPaint {
         if progress != 0.0 && style.mask.has(exact_kernel::StyleId::PressBackgroundColor) {
             let pressed = super::rgba(style.press_background_color.resolve(dark));
             self.background = press_mix(self.background, pressed, progress);
+        }
+        if progress != 0.0 && style.mask.has(exact_kernel::StyleId::PressColor) {
+            let pressed = super::rgba(style.press_color.resolve(dark));
+            let mixed = press_mix(current, pressed, progress);
+            for s in &mut self.shadows {
+                s.recolor_current(mixed);
+            }
         }
         self
     }
@@ -422,6 +473,10 @@ impl BoxPaint {
         shown: &Presented,
         dark: bool,
     ) -> BoxPaint {
+        // No look holds and no press is under way: nothing changes.
+        if shown.looks == [false; 2] && shown.press_background == 0.0 {
+            return self;
+        }
         let look = |state| {
             node.looks()
                 .iter()
@@ -431,7 +486,7 @@ impl BoxPaint {
         // `currentcolor` in a look is the node's colour as shown (a colour
         // transition's), as in its rows.
         let computed = node.computed_row(exact_kernel::StyleId::TextColor, |s| s.text_color);
-        let current = (shown.colors.color(Property::Color))
+        let mut current = (shown.colors.color(Property::Color))
             .unwrap_or_else(|| super::rgba(computed.resolve(dark)));
         let mut paint = self;
         for (state, on) in [
@@ -439,6 +494,12 @@ impl BoxPaint {
             (exact_kernel::LOOK_FOCUS_VISIBLE, shown.looks[1]),
         ] {
             if let Some(l) = look(state).filter(|_| on) {
+                if l.mask.has(exact_kernel::StyleId::TextColor) {
+                    current = super::rgba(l.text_color.resolve(dark));
+                    for s in &mut paint.shadows {
+                        s.recolor_current(current);
+                    }
+                }
                 paint = paint.looked(l, current, dark);
             }
         }
@@ -447,7 +508,7 @@ impl BoxPaint {
         {
             paint
         } else {
-            paint.pressed(node.style, shown.press_background, dark)
+            paint.pressed(node.style, current, shown.press_background, dark)
         }
     }
 
@@ -478,7 +539,7 @@ impl BoxPaint {
                 *color = rgba(side.filter(|_| look.mask.has(id)));
             }
         }
-        self.look_shadow(look, dark);
+        self.look_shadow(look, current, dark);
         self
     }
 }

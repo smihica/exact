@@ -64,7 +64,7 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
   setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = id => clearTimeout(id) }) {
   const states = new Map(), dirty = new Set(), waiting = new Set(), rowOwners = new WeakMap(), doc = root.ownerDocument;
   let scrollsFired = 0; // scroll events the lists' ports have delivered (fireOwedScrolls)
-  let early = { frame: undefined, left: 0, lists: new Map() }, settling = false, frame = null, delivering = false, interaction = null, reportsLeft = 4, notification=false, reported = 0;
+  let early = { frame: undefined, left: 0, measures: 0, lists: new Map() }, settling = false, frame = null, delivering = false, interaction = null, reportsLeft = 4, notification=false, reported = 0;
   // LLP 1050.000 stage 1. The browser scrolls on its own thread and never
   // waits for rows (the declared deviation), so each frame's reports share a
   // slice of time: every row a report owes (what shows, the pins), then as
@@ -229,7 +229,8 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
       for (let p = el.offsetParent; p; p = p.offsetParent) at += p.offsetTop + p.clientTop;
       return at;
     };
-    const origin = top(s.el) + s.el.clientTop + g.padding[0];
+    const slack = s.el.firstElementChild?.hasAttribute('data-exact-list-slack') ? s.el.firstElementChild : null;
+    const origin = top(s.el) + s.el.clientTop + g.padding[0] + (slack ? slack.offsetHeight : 0);
     const roots = fixed.map(item => item.roots.map(id => {
       const el = views.get(id), shell = el?.parentElement;
       return shell?.hasAttribute('data-exact-list-item') ? shell : el;
@@ -245,7 +246,7 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
       const at = top(el);
       return [at - number(css.marginTop), at + el.offsetHeight + number(css.marginBottom)];
     };
-    const middle = [...s.el.children].filter(el => !roots.some(group => group.includes(el))).map(bounds).filter(Boolean);
+    const middle = [...s.el.children].filter(el => el !== slack && !roots.some(group => group.includes(el))).map(bounds).filter(Boolean);
     const bottom = Math.max(origin, ...roots.flat().map(bounds).filter(Boolean).map(b => b[1]));
     const start = middle[0]?.[0] ?? roots[1].map(bounds).find(Boolean)?.[0] ?? bottom;
     const end = middle.at(-1)?.[1] ?? start;
@@ -360,7 +361,7 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
     return old && ((old.focus_view != null && old.focus_view !== next[0])
       || (old.interaction_view != null && old.interaction_view !== next[1]));
   }
-  function flush(beforePaint = false, only = null, beforeFrame = false) {
+  function flush(beforePaint = false, only = null, beforeFrame = false, measureOnly = false) {
     if (!beforePaint) {
       frame = null; reportsLeft = 4; early.frame = undefined;
       const time = now();
@@ -451,7 +452,7 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
       const outer = s.snapshot.parent == null ? null : states.get(s.snapshot.parent);
       // The agent's settle ends motion and builds all a report owes at once,
       // as the native pumps do.
-      const fill = { viewOffset, velocity: v, scrolling: reader, gesture, animating: s.animating != null, ancestorMoving: !settling && !agent && !!outer && velocity(outer) !== 0, limit: settling || agent ? null : jump != null ? 2
+      const fill = { viewOffset, velocity: v, scrolling: reader, gesture, animating: s.animating != null, ancestorMoving: !settling && !agent && !!outer && velocity(outer) !== 0, limit: settling || agent ? null : measureOnly ? 0 : jump != null ? 2
         : Math.max(1, fits(s, deadline - now()), rowsToCover(s, rects, g, v * interval * 2 / 1000)) };
       let bytes;
       try { bytes = collectionBytes(facts, fill); } catch { continue; }
@@ -588,13 +589,26 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
     reorderMapping(view,y) {
       const s=states.get(view); if(!s?.valid||s.axis!=='y'||portOf(s.el,s.axis)!==s.port)return null;
       if(readScroll(s))enqueue(s,true);
-      enqueue(s);if(!delivering)flush(true);
+      enqueue(s);
+      if (!delivering) {
+        flush(true);
+        // The keys lift in the task that made their contact, so the contact's pin is reported here: each release
+        // it waits for, then the pin, none counted among the frame's shared reports. A pass that sends nothing
+        // ends it, as the pass after a refused release does.
+        for (let n = 0; n < 3; n++) {
+          const pin = desired(s)[1], sent = reported;
+          if (pin == null || s.lastFacts?.interaction_view === pin) break;
+          flush(true, [...states.values()].find(retiring) ?? s, true);
+          if (reported === sent) break;
+        }
+      }
       const g=geometry(s),f=s.lastFacts,p=viewport(s.port,AXES.y);
       if(!g||!f||f.offset!==Math.max(-g.padding[0],g.raw)||f.port_cross!==g.portCross||f.port_main!==g.portMain
         ||f.cross!==g.cross||BigInt(f.scroll_sequence)!==s.sequence)return undefined;
+      const slack = s.el.firstElementChild?.hasAttribute('data-exact-list-slack') ? s.el.firstElementChild.offsetHeight : 0;
       return {revision:s.snapshot.revision,scrollSequence:String(s.sequence),scrollTop:f.offset,
         portWidth:g.portCross,portHeight:g.portMain,rowWidth:g.cross,totalExtent:s.snapshot.totalExtent,
-        contentY:y-p.start+g.raw,raw:g.raw,port:s.port,portTop:p.start};
+        contentY:y-p.start+g.raw-slack,raw:g.raw,port:s.port,portTop:p.start};
     },
     retainInteraction(element, pointer) {
       if (interaction?.lease || interaction?.pointer !== pointer) return null;
@@ -787,23 +801,33 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
         if (freshRows) fresh.add(s);
       }
       // Measure new rows before paint, including during scrolling, so scroll
-      // events read measured geometry. Allow two early reports per list
-      // per frame to measure size changes and check their corrections.
-      // Use a separate allowance of four reports plus two per list with new
-      // rows in an app commit. Apply these limits to feedback replies so
-      // repeated corrections cannot postpone painting indefinitely.
+      // events read measured geometry and rows mounted above the anchor never
+      // paint unmeasured. Allow one fill-capable early report per list when
+      // the frame's time slice permits, then finish with measure-only
+      // (`limit: 0`) reports so the final pass measures what was mounted
+      // without mounting another unmeasured optional row. Bound total
+      // measure-only follow-ups so feedback cannot postpone paint forever.
       if (fresh.size) {
         // The last frame's time names the frame these reports come before;
         // a frame's flush renews them too, where there is no timeline.
         const at = doc.timeline?.currentTime ?? null;
-        if (early.frame !== at) early = { frame: at, left: 4, lists: new Map() };
-        if (!delivering) early.left += 2 * fresh.size;
+        if (early.frame !== at) early = { frame: at, left: 4, measures: 24, lists: new Map() };
+        if (!delivering) { early.left += 2 * fresh.size; early.measures += 4 * fresh.size; }
         queueMicrotask(() => {
           for (const s of fresh) {
             const n = early.lists.get(s) ?? 0;
-            if (delivering || states.get(s.snapshot.view) !== s || n >= 2 || early.left <= 0) continue;
-            early.lists.set(s, n + 1); early.left--;
-            flush(true, s, true);
+            if (delivering || states.get(s.snapshot.view) !== s) continue;
+            const measureOnly = n >= 1 || early.left <= 1 || (lastFrame !== null && deadline - now() <= 0);
+            if (measureOnly) {
+              if (n >= 6 || early.measures <= 0) continue;
+              early.lists.set(s, n + 1);
+              early.measures--;
+              if (early.left > 0) early.left--;
+              flush(true, s, true, true);
+            } else {
+              early.lists.set(s, n + 1); early.left--;
+              flush(true, s, true, false);
+            }
           }
         });
       }

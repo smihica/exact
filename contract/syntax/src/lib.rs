@@ -20,12 +20,14 @@
 
 pub mod anatomy;
 pub mod ast;
+pub mod class;
 mod clock;
 mod colours;
 pub mod fmt;
 pub mod idioms;
 pub mod inline;
 pub mod lexer;
+pub mod media;
 pub mod members;
 mod midi;
 pub mod migrate;
@@ -57,15 +59,16 @@ pub use inline::{
 pub use lexer::{Lexer, Token, TokenKind};
 pub use midi::MidiStep;
 pub use module_decl::{ModuleDecl, ModuleKind, PlatformWords};
-pub use notfound::implicit_notfound;
+pub use notfound::{implicit_notfound, implicit_notfound_view};
 pub use parser::{
     is_launch, is_reserved, parse, parse_source, parse_source_all, parse_source_partial,
-    parse_source_with_view_ranges, same_launch, Partial, SyntaxError,
+    parse_source_with_view_ranges, same_launch, value_match_cases, value_match_site, Partial,
+    SyntaxError,
 };
 pub use sequence::Sequence;
 pub use share::share_calls;
 pub use spans::VisitSpans;
-pub use walk::{Binds, Walk, WalkWith};
+pub use walk::{Binds, Rewrite, Walk, WalkWith};
 
 /// A token range in one source file. Lines and byte columns are 1-based.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, PartialOrd, Ord)]
@@ -121,13 +124,11 @@ pub const HOST_COMMANDS: &[&str] = &[
     "haptic",
     "openURL",
     "load",
-    // `requestFullscreen("id")`: the `video` with that HTML id takes the
-    // screen, as HTML's Element.requestFullscreen(); `fullscreenchange` says
-    // when it did and when it left.
+    // @ref LLP 1069.010, LLP 1042 §3 — `requestFullscreen()` takes the window
+    // full screen. With a video id it asks the element to take the screen.
     "requestFullscreen",
-    // @ref LLP 1069.010 — `exitFullscreen()`: the document leaves full
-    // screen, as the web's `document.exitFullscreen()`; on the Mac the
-    // session's window leaves its full-screen space.
+    // @ref LLP 1069.010 — `exitFullscreen()` leaves the window's full screen
+    // on macOS and Windows, or the document's full screen on the web.
     "exitFullscreen",
     // `requestPictureInPicture("id")`: the `image` with that HTML id floats
     // in the platform's picture-in-picture window, which shows each picture
@@ -197,6 +198,8 @@ pub const HOST_COMMANDS: &[&str] = &[
     "hidePopover",
     "togglePopover",
     "share",
+    // @ref LLP 1069.012 — preview an `app:/` file in the platform's viewer.
+    "showFile",
     // @ref LLP 1069.010 D3 — export: the host copies an `app:/` file out.
     "saveFile",
     // @ref LLP 1069.010 D2 — the File System Access API's pickers.

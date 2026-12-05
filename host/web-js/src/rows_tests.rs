@@ -431,3 +431,261 @@ fn a_computed_corner_list_is_refused_as_the_kernel_refuses_it() {
         serde_json::json!({"out": ["unset", "unset", "calc(10px + 2px)", "12px", 8, null], "journal": 2})
     );
 }
+
+/// A native button's bound cap is marked, as its bound size is, so the
+/// neutral look's touch-screen tab keeps its padding even (neutral.css).
+#[test]
+fn a_native_button_marks_a_bound_cap() {
+    let plan = contract::compile(
+        "component App\n  state n = 0\n  view\n    button max-height=(n + 40)\n      text \"Go\"\n",
+    )
+    .unwrap();
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    assert!(js.contains("\"data-exact-max-height\""), "{js}");
+}
+
+/// A native button's face reads its gap and direction from custom properties on the button itself, which the
+/// sheet resets on each button (index.html), so a bound row writes them there and on no other element: not on a
+/// button that holds its own content or whose appearance is `none`, which has no face.
+#[test]
+fn only_a_native_button_writes_its_face_rows() {
+    let js = |node: &str, child: &str| {
+        let source = format!(
+            "component App\n  state g = 8\n  state d = \"row\"\n  view\n    {node}\n{child}"
+        );
+        crate::emit::emit(&contract::compile(&source).unwrap(), false, false)
+            .unwrap()
+            .js
+    };
+    let button = js("button \"Go\" buttonStyle=\"bordered\" gap=g", "");
+    for face in ["--exact-button-row-gap", "--exact-button-column-space"] {
+        assert!(button.contains(face), "{face}: {button}");
+    }
+    for other in ["column", "button", "button appearance=\"none\""] {
+        let js = js(
+            &format!("{other} gap=g flex-direction=d"),
+            "      text \"Go\"\n",
+        );
+        assert!(js.contains("\"row-gap\"") && js.contains("\"flex-direction\""));
+        assert!(!js.contains("--exact-button-"), "{other}: {js}");
+    }
+}
+
+/// An image's sizing mark is there while any of its sizing rows holds a value, so its bound sizing rows share
+/// one binding that asks them all, and a literal sizing row, which holds one always, leaves none to write.
+#[test]
+fn an_image_sets_its_sizing_mark_once_from_all_its_bound_rows() {
+    let js = |image: &str| {
+        let source = format!(
+            "component App\n  state ar = 2\n  state on = false\n  view\n    image {image} flex-grow=(on ? 1 : none)\n"
+        );
+        crate::emit::emit(&contract::compile(&source).unwrap(), false, false)
+            .unwrap()
+            .js
+    };
+    let both = js("\"assets/x.png\" aspect-ratio=ar");
+    let bound = "\"data-symbol-sized\",";
+    assert_eq!(both.matches(bound).count(), 1, "{both}");
+    let mark = both.split(bound).nth(1).unwrap();
+    assert_eq!(
+        mark.split(';').next().unwrap().matches("==null").count(),
+        2,
+        "{both}"
+    );
+    let literal = js("\"symbol:star\" aspect-ratio=1");
+    assert!(
+        literal.contains("\"data-symbol-sized\":") && !literal.contains(bound),
+        "{literal}"
+    );
+}
+
+/// A bound row's paint fact is kept on the element (tree.js `Pf`), under its binding's kind and row, and in no
+/// attribute: a page is served none, so adopting one would write it.
+#[test]
+fn a_bound_paint_fact_is_no_attribute() {
+    let plan = contract::compile(
+        "component App\n  state off = false\n  state z = 2\n  view\n    column position=\"relative\"\n      button \"b\" disabled=off z-index=z\n",
+    )
+    .unwrap();
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    let fact = format!(
+        "\"{}-{}\",",
+        exact_plan::BindingKind::Prop as u8,
+        exact_kernel::PropId::Disabled as u16
+    );
+    let bound = js.split("Pf(").nth(1).unwrap_or_default();
+    assert!(bound.contains(&fact), "{fact}: {js}");
+    assert!(!js.contains("data-exact-f-"), "{js}");
+    assert!(js.contains("\"data-exact-zi\""), "{js}");
+}
+
+/// LLP 1145 D6: `decoding` is emitted before `src` on static and dynamic
+/// images; `decoding="sync"` suppresses `loading="lazy"` on repeated images.
+#[test]
+fn image_decoding_hint_precedes_src_and_sync_suppresses_lazy() {
+    let plan = contract::compile(
+        r#"component App
+  state mode = "sync"
+  view
+    column
+      for name in ["a", "b"] key=name
+        image `assets/${name}.png` decoding="sync"
+      for name in ["c", "d"] key=name
+        image `assets/${name}.png` decoding="auto"
+      for name in ["e", "f"] key=name
+        image "assets/static.png" decoding=mode
+"#,
+    )
+    .unwrap();
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    // Sync repeated image: decoding="sync", no loading="lazy".
+    assert!(js.contains("\"decoding\":\"sync\""), "{js}");
+    // Auto repeated image: decoding="auto" and loading="lazy" before src.
+    assert!(
+        js.contains("\"decoding\":\"auto\",\"loading\":\"lazy\""),
+        "{js}"
+    );
+    // Dynamic decoding on repeated image with static src: decoding P runs before src P, with "lazy" fallback.
+    let dec_pos = js.find("\"decoding\",").expect("dynamic decoding P");
+    let src_pos = js[dec_pos..]
+        .find("\"src\",")
+        .expect("deferred static src P after dynamic decoding");
+    assert!(js[dec_pos..dec_pos + src_pos].contains("\"lazy\""), "{js}");
+    assert!(!js.contains("\"src\":\"assets/static.png\""), "{js}");
+}
+
+/// Emit CSS for the same retained viewport-relative `translate` kernel nodes
+/// through both web targets (`exact_web::css::css_text` for wasm and
+/// `exact_web::host::template::parts_with` + `presence_decls` for web-JS).
+/// `host/web/tests/translate-sample.test.mjs` loads the printed JSON in Chromium.
+#[test]
+fn retained_viewport_translate_emits_web_wasm_and_js_targets() {
+    use exact_kernel::style::relative::TranslateLength::{Points, Viewport};
+    use exact_kernel::style::ViewportUnit::{self, Dvh, Vh, Vw};
+    use exact_kernel::{NodeType, Op, StyleId, StyleProps, StyleValue, Vec2};
+
+    exact_kernel::style::link_all();
+
+    let box_with = |extra: &[(StyleId, StyleValue<'_>)]| {
+        let mut style = StyleProps::default();
+        for (id, value) in [
+            (StyleId::PositionType, StyleValue::Text("absolute".into())),
+            (StyleId::Left, StyleValue::Number(0.0)),
+            (StyleId::Top, StyleValue::Number(0.0)),
+            (StyleId::Width, StyleValue::Number(200.0)),
+            (StyleId::Height, StyleValue::Number(100.0)),
+        ]
+        .iter()
+        .chain(extra)
+        {
+            style.set_dynamic(*id, value).unwrap();
+        }
+        style
+    };
+
+    let mut transition_style = box_with(&[(
+        StyleId::Transition,
+        StyleValue::Text("translate 1s linear".into()),
+    )]);
+    transition_style
+        .set_viewport_translate(StyleId::Translate, [Points(0.0), Viewport(Vh, 50.0)])
+        .unwrap();
+
+    let mut press_style = box_with(&[
+        (StyleId::TranslatePercent, StyleValue::Text("10% 0".into())),
+        (StyleId::TranslateZ, StyleValue::Text("0 0 20px".into())),
+        (
+            StyleId::PressTranslatePercent,
+            StyleValue::Text("0 25%".into()),
+        ),
+    ]);
+    press_style
+        .set_viewport_translate(StyleId::Translate, [Points(0.0), Viewport(Vh, 50.0)])
+        .unwrap();
+    press_style
+        .set_viewport_translate(
+            StyleId::PressTranslate,
+            [Viewport(Vw, 5.0), Viewport(Dvh, 10.0)],
+        )
+        .unwrap();
+
+    // Default web kernel has a 0x0 viewport, so resolved fallback pixels are 0px.
+    let mut kernel = exact_web::host::template::kernel();
+    let view = |id| Op::CreateView {
+        id,
+        node_type: NodeType::View,
+    };
+    kernel
+        .apply(
+            0,
+            1,
+            &[
+                view(1),
+                view(2),
+                view(3),
+                Op::SetChildren {
+                    id: 1,
+                    children: vec![2, 3],
+                },
+                Op::AttachRoot { id: 1 },
+                Op::SetStyle {
+                    id: 2,
+                    patch: Box::new(transition_style),
+                },
+                Op::SetStyle {
+                    id: 3,
+                    patch: Box::new(press_style),
+                },
+            ],
+        )
+        .unwrap();
+    let zero = Vec2 { x: 0.0, y: 0.0 };
+    assert_eq!(kernel.node(2).unwrap().style.translate, zero);
+    assert_eq!(kernel.node(3).unwrap().style.translate, zero);
+    assert_eq!(kernel.node(3).unwrap().style.press_translate, zero);
+
+    let plan =
+        contract::compile("component App\n  view\n    column\n      box\n      box\n").unwrap();
+    let emit_js = |id| {
+        let mut class_css = exact_web::host::template::parts_with(
+            &kernel,
+            &plan,
+            id,
+            false,
+            false,
+            Default::default(),
+        )
+        .unwrap()
+        .css;
+        let inline_style = super::presence_decls(&mut class_css);
+        serde_json::json!({ "classCss": class_css, "inlineStyle": inline_style })
+    };
+    let units: Vec<_> = ViewportUnit::ALL
+        .into_iter()
+        .filter(|u| !u.is_container())
+        .map(|unit| {
+            let mut style = StyleProps::default();
+            style
+                .set_viewport_translate(
+                    StyleId::Translate,
+                    [Viewport(unit, 12.5), Viewport(unit, -50.0)],
+                )
+                .unwrap();
+            serde_json::json!({
+                "unit": unit.name(),
+                "wasm": exact_web::css::css_text(&style, &[]).0,
+                "js": exact_web::css::css_text_relative(&style, &[]).0,
+            })
+        })
+        .collect();
+
+    let payload = serde_json::json!({
+        "wasm": {
+            "transition": exact_web::css::css_text(kernel.node(2).unwrap().style, &[]).0,
+            "press": exact_web::css::css_text(kernel.node(3).unwrap().style, &[]).0,
+        },
+        "js": { "transition": emit_js(2), "press": emit_js(3) },
+        "units": units,
+    });
+    println!("VIEWPORT_TRANSLATE_EMISSION {payload}");
+}

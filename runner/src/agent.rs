@@ -21,11 +21,15 @@ use exact_kernel::{Frame, Kernel, NodeRef, PropValue, RowValue, StyleId};
 use exact_plan::BindingKind;
 use std::fmt::Write as _;
 
+mod faults;
+pub use faults::{drop_stream, release_fetch};
 mod lineage;
 mod looks;
 mod owned;
 pub(crate) use owned::declared_name;
+mod password;
 mod pending;
+pub use password::{password_fields, shown_value, MASKED};
 mod place;
 mod row;
 /// A row's value as `node` prints it: the JS target's inspect table (LLP 1122 T2b) writes the same words.
@@ -67,7 +71,7 @@ pub fn handle<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
         Some("holds") => holds(runner),
         // @ref LLP 1103 D3 — the driver's fetch faults, a form of `prefer`:
         // the network is the environment, as `online` is (LLP 1012 §1).
-        Some("prefer") if after_key(request, "faults").is_some() => faults(runner, request),
+        Some("prefer") if after_key(request, "faults").is_some() => faults::faults(runner, request),
         // Whether the app must finish work an answer started (`must_finish`):
         // what a host's quit waits for, cheaper than `state`.
         Some("background") => format!("{{\"mustFinish\":{}}}", runner.must_finish()),
@@ -418,14 +422,14 @@ fn answer_hold<D: DataSource>(
     }
     match runner.answer_hold(ticket, &reply) {
         Ok(hold) => {
-            // A share has nothing to deliver but its journal line (LLP
-            // 1069.003 D2), so every host's answer is this one.
-            if let ("share", crate::HoldAnswer::Choice(c), Some((_, answered))) = (
-                hold.capability.as_str(),
-                &reply,
-                runner.device_links().share,
-            ) {
-                answered(runner, c, refused.as_deref());
+            // A share or showFile has nothing to deliver but its journal line
+            // (LLP 1069.003 D2, LLP 1069.012 D2), so every host's answer is this one.
+            if let (crate::HoldAnswer::Choice(c), Some(s)) = (&reply, runner.device_links().share) {
+                match hold.capability.as_str() {
+                    "share" => (s.share_answered)(runner, c, refused.as_deref()),
+                    "showFile" => (s.show_file_answered)(runner, c, refused.as_deref()),
+                    _ => {}
+                }
             }
             let mut s = format!("{{\"ticket\":{ticket},\"capability\":");
             quote(&hold.capability, &mut s);
@@ -517,51 +521,6 @@ pub(crate) fn target<D: DataSource>(
 /// unless the agent moved it).
 pub fn tree<D: DataSource>(runner: &Runner<D>) -> String {
     tree::all(runner, false)
-}
-
-/// What agent output shows for a non-empty password field's value:
-/// a fixed mark, whatever its length, as no reply, log or transcript should
-/// carry a secret. The app's own state still holds the value.
-pub const MASKED: &str = "•••";
-
-/// A field's value as agent output shows it: an `input type="password"`'s,
-/// when not empty, is [`MASKED`]; any other is itself (a `textarea` has no
-/// password type in HTML, and shows its text). Every host's tree and `type`
-/// reply passes its value through this.
-pub fn shown_value<'a>(props: &exact_kernel::PropList, value: &'a str) -> &'a str {
-    use exact_kernel::PropId;
-    if !value.is_empty()
-        && props.str(PropId::Type) == Some("password")
-        && props.str(PropId::SemanticTag) != Some("textarea")
-    {
-        MASKED
-    } else {
-        value
-    }
-}
-
-/// `state`'s reply with every string a live password field holds shown as
-/// [`MASKED`], as the tree shows the field: the slot it writes, and a derive
-/// or answer that copies it, are the same secret (LLP 1156.001 D6). A value
-/// is matched whole, as a JSON string, so a longer string that contains it
-/// is left as it is. `expect state` asks `"reveal":true` to compare, and prints
-/// nothing it read.
-fn masked<D: DataSource>(runner: &Runner<D>, mut s: String) -> String {
-    let kernel = runner.kernel();
-    for row in kernel.rows(None).unwrap_or_default() {
-        let Some(node) = kernel.node(row.id) else {
-            continue;
-        };
-        let Some(value) = node.props.str(exact_kernel::PropId::Value) else {
-            continue;
-        };
-        if shown_value(node.props, value) == MASKED {
-            let mut secret = String::new();
-            quote(value, &mut secret);
-            s = s.replace(&secret, "\"•••\"");
-        }
-    }
-    s
 }
 
 /// A row's token, when it read one (LLP 1121 D7's index): `"token":{"names":
@@ -789,16 +748,8 @@ pub fn node<D: DataSource>(runner: &Runner<D>, id: u32) -> String {
     }
     // A scroller's terms for its host's writer (LLP 1123 D13, D14), each top right bottom left
     if let Some(t) = kernel.scroll_terms(node.key) {
-        let edges = |v: [f32; 4]| v.map(|x| num(x as f64).to_string()).join(",");
-        let _ = write!(
-            s,
-            ",\"scrollTerms\":{{\"reach\":[{}],\"reserved\":[{}],\"keyboard\":[{}],\"bandReaches\":[{}],\"container\":[{}]}}",
-            edges(t.reach),
-            t.reserved.map(|r| r.map_or("null".into(), |x| num(x as f64).to_string())).join(","),
-            edges(t.keyboard),
-            t.band_reaches.map(|b| b.to_string()).join(","),
-            t.container.map(|c| c.to_string()).join(",")
-        );
+        s.push_str(",\"scrollTerms\":");
+        crate::json::scroll_terms(&t, &mut s);
     }
     // A non-scrolling box's reach (LLP 1123 D13) where it reaches on some edge, each top right
     // bottom left
@@ -806,11 +757,8 @@ pub fn node<D: DataSource>(runner: &Runner<D>, id: u32) -> String {
         .box_reach(node.key)
         .filter(|r| r.iter().any(|&x| x != 0.0))
     {
-        let _ = write!(
-            s,
-            ",\"reach\":[{}]",
-            r.map(|x| num(x as f64).to_string()).join(",")
-        );
+        s.push_str(",\"reach\":");
+        crate::json::edges(r, &mut s);
     }
     // A box's extension (LLP 1123 D13): how far its picture is mirrored past its border box, each
     // top right bottom left
@@ -863,7 +811,23 @@ pub fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
 }
 
 /// Read committed state, evaluating the sound journal at the observation time.
+/// The request's `passwords` is the text its host's password editors hold.
 pub fn state_at<D: DataSource>(runner: &Runner<D>, request: &str, observed_ms: f64) -> String {
+    match password::editor_passwords(request) {
+        Some(passwords) => state_masking(runner, request, observed_ms, passwords),
+        None => error("state: passwords must be an array of strings"),
+    }
+}
+
+/// [`state_at`] for a host in this process, which hands over the text its
+/// password editors hold instead of writing it into the request: the
+/// request's own `passwords` is not read.
+pub fn state_masking<D: DataSource>(
+    runner: &Runner<D>,
+    request: &str,
+    observed_ms: f64,
+    passwords: Vec<String>,
+) -> String {
     let plan = runner.plan();
     let mut s = String::new();
     let _ = write!(
@@ -894,7 +858,7 @@ pub fn state_at<D: DataSource>(runner: &Runner<D>, request: &str, observed_ms: f
     s.push_str("},\"replacement\":");
     runner.replacement_state_json(&mut s);
     s.push_str(",\"language\":{\"lang\":");
-    quote(runner.resolved_locale(), &mut s);
+    quote(runner.page_lang(), &mut s);
     s.push_str(",\"dir\":");
     quote(runner.direction(), &mut s);
     // The host's date and place facts (LLP 1027.000.000 D3), so two agent
@@ -962,7 +926,7 @@ pub fn state_at<D: DataSource>(runner: &Runner<D>, request: &str, observed_ms: f
     // The driver's fetch faults (LLP 1103 D3), when any are armed or spent.
     if !runner.faults().is_empty() {
         s.push_str(",\"faults\":");
-        s.push_str(&runner.faults().json());
+        s.push_str(&runner.faults_json());
     }
     s.push_str(",\"derives\":{");
     for (i, row) in plan
@@ -1021,6 +985,35 @@ pub fn state_at<D: DataSource>(runner: &Runner<D>, request: &str, observed_ms: f
     // Why each failed resource failed (app farm round 1: a shape refusal
     // showed only in the journal while the view kept its placeholder).
     let _ = write!(s, ",\"mutationRequests\":{}", runner.mutation_requests());
+    let sent = runner.sent_sources();
+    if !sent.is_empty() {
+        s.push_str(",\"sent\":{");
+        for (i, (source, (times, args))) in sent.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            quote(source, &mut s);
+            let _ = write!(s, ":{{\"times\":{times},\"last\":[");
+            let params = plan
+                .sources
+                .iter()
+                .find(|r| plan.str(r.name) == source)
+                .map(|r| r.params);
+            for (j, arg) in args.iter().enumerate() {
+                if j > 0 {
+                    s.push(',');
+                }
+                match params.and_then(|p| p.iter().nth(j)) {
+                    Some(pid) => {
+                        typed_json(plan, plan.source_params[pid.0 as usize].ty, arg, &mut s)
+                    }
+                    None => crate::instance::value_json(arg, &mut s),
+                }
+            }
+            s.push_str("]}");
+        }
+        s.push('}');
+    }
     let failed = runner.failed_resources();
     if !failed.is_empty() {
         s.push_str(",\"failed\":{");
@@ -1031,6 +1024,22 @@ pub fn state_at<D: DataSource>(runner: &Runner<D>, request: &str, observed_ms: f
             quote(name, &mut s);
             s.push(':');
             quote(why, &mut s);
+        }
+        s.push('}');
+    }
+    let failed_muts = runner.failed_mutations();
+    if !failed_muts.is_empty() {
+        s.push_str(",\"mutationFailures\":{");
+        for (i, (name, code, message)) in failed_muts.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            quote(name, &mut s);
+            s.push_str(":{\"code\":");
+            quote(code, &mut s);
+            s.push_str(",\"message\":");
+            quote(message, &mut s);
+            s.push('}');
         }
         s.push('}');
     }
@@ -1151,7 +1160,7 @@ pub fn state_at<D: DataSource>(runner: &Runner<D>, request: &str, observed_ms: f
     if field_bool(request, "reveal") {
         s
     } else {
-        masked(runner, s)
+        password::mask(runner, passwords, s)
     }
 }
 
@@ -1217,6 +1226,9 @@ fn delivery<D: DataSource>(runner: &Runner<D>, s: &mut String) {
     s.push_str(",\"buildNumber\":");
     quote(&d.build_number, s);
     let _ = write!(s, ",\"production\":{}", d.production);
+    s.push_str(",\"refusedReason\":");
+    quote(&d.refused_reason, s);
+    let _ = write!(s, ",\"refusedSeq\":{}", d.refused_seq);
     s.push_str(",\"L\":");
     quote(&d.store.to_string(), s);
     s.push_str(",\"E\":[");
@@ -1313,87 +1325,6 @@ fn ids(ids: &[u32], out: &mut String) {
         let _ = write!(out, "{id}");
     }
     out.push(']');
-}
-
-/// `prefer` with `faults` (LLP 1103 D3): `{"fail": prefix, "times"?: n}`
-/// arms a prefix, `{"pass": prefix}` stops it failing; either way, and with
-/// neither, the reply is the session's table as `state.faults` shows it.
-fn faults<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
-    let table = runner.faults();
-    let full_request = request;
-    let request = after_key(request, "faults").unwrap_or("{}");
-    if after_key(request, "dropStream").is_some() {
-        return error("drop stream is unavailable on this host");
-    }
-    if let Some(prefix) = field_str(request, "answerStream") {
-        let value: serde_json::Value = match serde_json::from_str(full_request) {
-            Ok(v) => v,
-            Err(e) => return error(&e.to_string()),
-        };
-        let method = match value["faults"].get("method") {
-            Some(serde_json::Value::String(s)) => Some(s.as_str()),
-            Some(_) => return error("answer stream needs a method name"),
-            None => None,
-        };
-        if let Err(e) = table.answer_stream_method(&prefix, method, &value["faults"]["stream"]) {
-            return error(&e);
-        }
-    } else if let Some(prefix) = field_str(request, "passStream") {
-        if !table.pass_stream(&prefix) {
-            return error(&format!(
-                "pass stream \"{prefix}\": no stream fixture was armed for it"
-            ));
-        }
-    } else if let Some(prefix) = field_str(request, "answer") {
-        let value: serde_json::Value = match serde_json::from_str(full_request) {
-            Ok(v) => v,
-            Err(e) => return error(&e.to_string()),
-        };
-        let method = match value["faults"].get("method") {
-            Some(serde_json::Value::String(s)) => Some(s.as_str()),
-            Some(_) => return error("answer fetch needs a method name"),
-            None => None,
-        };
-        if let Err(e) = table.answer_method(&prefix, method, &value["faults"]["response"]) {
-            return error(&e);
-        }
-    } else if let Some(prefix) = field_str(request, "fail") {
-        let times = match after_key(request, "times") {
-            None => None,
-            Some(_) => match field_num(request, "times") {
-                Some(n) if n >= 1.0 && n == n.trunc() && n <= u32::MAX as f64 => Some(n as u32),
-                _ => return error("fail fetch: `times` is a positive integer"),
-            },
-        };
-        if let Err(e) = table.arm(&prefix, times) {
-            return error(&e);
-        }
-    } else if let Some(prefix) = field_str(request, "pass") {
-        if !table.pass(&prefix) {
-            return error(&format!(
-                "pass fetch \"{prefix}\": no fault was armed for it"
-            ));
-        }
-    }
-    format!("{{\"faults\":{}}}", table.json())
-}
-
-/// Handle an immediate stream fault before the host's read-only agent operations.
-/// The host publishes the returned commits and cancels the retired transports.
-pub fn drop_stream<D: DataSource>(
-    runner: &mut Runner<D>,
-    request: &str,
-) -> Option<Result<crate::Advanced, String>> {
-    if field_str(request, "op").as_deref() != Some("prefer") {
-        return None;
-    }
-    let faults = after_key(request, "faults")?;
-    after_key(faults, "dropStream")?;
-    let prefix = field_str(faults, "dropStream").filter(|s| !s.is_empty());
-    Some(match prefix {
-        Some(prefix) => runner.drop_streams(&prefix),
-        None => Err("drop stream needs a URL prefix".into()),
-    })
 }
 
 #[cfg(test)]

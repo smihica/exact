@@ -51,6 +51,10 @@ package enum TextAnswerKey {
         guard start != 0 || end != 0 else { return }
         out.append(4); put(start.bitPattern, &out); put(end.bitPattern, &out)
     }
+    private static func cloneEdges(_ start: Double, _ end: Double, _ joinStart: Double, _ joinEnd: Double, _ out: inout [UInt8]) {
+        guard start != 0 || end != 0 || joinStart != 0 || joinEnd != 0 else { return }
+        out.append(5); put(start.bitPattern, &out); put(end.bitPattern, &out); put(joinStart.bitPattern, &out); put(joinEnd.bitPattern, &out)
+    }
     private static func finish(_ out: [UInt8]) -> Int {
         var h = Hasher()
         out.withUnsafeBytes { h.combine(bytes: $0) }
@@ -74,6 +78,7 @@ package enum TextAnswerKey {
             if r.indent != 0 || r.hang { out.append(r.hang ? 2 : 1); put(single(r.indent).bitPattern, &out) }
             if let b = r.box { box(single(b.width), single(b.height), b.align, single(b.shift), &out) }
             edges(single(r.inlineStart), single(r.inlineEnd), &out)
+            cloneEdges(single(r.cloneEdges.start), single(r.cloneEdges.end), single(r.cloneEdges.joinStart), single(r.cloneEdges.joinEnd), &out)
         }
         out.append(spec.strut == nil ? 0 : 1)
         if let s = spec.strut {
@@ -109,6 +114,7 @@ package enum TextAnswerKey {
             run(r)
             if r.inline_box != 0 { box(Double(r.box_width), Double(r.box_height), Int(r.box_align), Double(r.box_shift), &out) }
             edges(Double(r.inline_start), Double(r.inline_end), &out)
+            cloneEdges(Double(r.clone_start), Double(r.clone_end), Double(r.join_start), Double(r.join_end), &out)
         }
         out.append(1)
         run(request.strut)
@@ -229,20 +235,46 @@ package final class TextAnswers: @unchecked Sendable {
         touch(e)
         return hit.metrics
     }
+    /// Whether a cached greedy layout offer `o` produces the identical line breaks at `width`:
+    /// either `maxContent` fits in `width`, or `metrics.width <= width <= offerWidth`.
+    private static func offerMatchesGreedy(_ o: Offer, width: CGFloat) -> Bool {
+        guard width.isFinite, width > 0, CGFloat(o.metrics.width) <= width else { return false }
+        if o.bits == TextAnswerKey.maxContent { return true }
+        if o.bits == TextAnswerKey.minContent { return false }
+        let offered = CGFloat(Double(bitPattern: o.bits))
+        return offered.isFinite && width <= offered
+    }
+
     /// Where that paragraph's lines break at a definite width.
-    package func lines(hash: Int, key: [UInt8], width: CGFloat) -> LineGeometry? {
+    package func lines(hash: Int, key: [UInt8], width: CGFloat, greedy: Bool = false) -> LineGeometry? {
         let offer = TextAnswerKey.offer(width: width)
         lock.lock(); defer { lock.unlock() }
-        guard let e = find(hash, key), let hit = e.offers.first(where: { $0.bits == offer }) else { return nil }
-        touch(e)
-        return hit.lines
+        guard let e = find(hash, key) else { return nil }
+        if let hit = e.offers.first(where: { $0.bits == offer }) {
+            touch(e)
+            return hit.lines
+        }
+        guard greedy else { return nil }
+        if let hit = e.offers.first(where: { $0.lines != nil && Self.offerMatchesGreedy($0, width: width) }) {
+            touch(e)
+            return hit.lines
+        }
+        return nil
     }
     /// Transfer the optional glyph copy to one raster job, retaining scalar answers.
-    package func takeGlyphs(hash: Int, key: [UInt8], width: CGFloat) -> MeasuredGlyphs? {
+    package func takeGlyphs(hash: Int, key: [UInt8], width: CGFloat, fixedOrigin: Bool = false) -> MeasuredGlyphs? {
         let offer = TextAnswerKey.offer(width: width)
         lock.lock(); defer { lock.unlock() }
-        guard let e = find(hash, key), let i = e.offers.firstIndex(where: { $0.bits == offer }),
-              let glyphs = e.offers[i].glyphs else { return nil }
+        guard let e = find(hash, key) else { return nil }
+        let idx: Int?
+        if let exact = e.offers.firstIndex(where: { $0.bits == offer }), e.offers[exact].glyphs != nil {
+            idx = exact
+        } else if fixedOrigin {
+            idx = e.offers.firstIndex(where: { $0.glyphs != nil && Self.offerMatchesGreedy($0, width: width) })
+        } else {
+            idx = nil
+        }
+        guard let i = idx, let glyphs = e.offers[i].glyphs else { return nil }
         if e.glyphBytes == glyphs.bytes { unlinkGlyphs(e) }
         e.offers[i].glyphs = nil
         e.glyphBytes -= glyphs.bytes; glyphBytes -= glyphs.bytes

@@ -1900,7 +1900,6 @@ dependencies = [
  "contract",
  "contract-syntax",
  "exact-color",
- "exact-filesystem",
  "exact-gpu-reflect",
  "exact-kernel",
  "exact-logic-abi",
@@ -2178,6 +2177,8 @@ version = "0.1.0"
 dependencies = [
  "accesskit",
  "accesskit_winit",
+ "async-channel",
+ "async-io",
  "contract",
  "des",
  "drm",
@@ -2187,6 +2188,7 @@ dependencies = [
  "exact-painted",
  "exact-plan",
  "exact-runner",
+ "futures-lite",
  "getrandom 0.3.4",
  "libc",
  "rustix 1.1.4",
@@ -2197,6 +2199,7 @@ dependencies = [
  "tempfile",
  "tiny-skia 0.12.0",
  "winit",
+ "zbus",
 ]
 
 [[package]]
@@ -2427,6 +2430,7 @@ name = "exact-plan"
 version = "0.1.0"
 dependencies = [
  "arcstr",
+ "exact-color",
  "exact-num",
  "serde",
  "serde_json",
@@ -2559,6 +2563,7 @@ dependencies = [
  "libc",
  "serde_json",
  "sha2 0.10.9",
+ "url",
 ]
 
 [[package]]
@@ -4251,7 +4256,6 @@ version = "0.1.0"
 dependencies = [
  "contract",
  "exact-kernel",
- "exact-linux",
  "exact-painted",
  "serde_json",
  "tiny-skia 0.12.0",

@@ -190,14 +190,56 @@ fn a_split_says_how_each_block_shows_against_its_stacks_top() {
     for (float, expected) in [
         (1.0_f32, BlockShown::Beside),
         (2.0, BlockShown::Under),
+        (3.0, BlockShown::Hidden),
         (0.0, BlockShown::InStack),
     ] {
         send(&mut bridge, vec![route, 23, size(float), 0, 0, 0]);
         assert_eq!(shown(&bridge, route), expected, "{float}");
     }
-    // A box with no block shows in its page, whatever is said of it
+    // A box with no block takes what is said of it too: a native search's results cover an in-flow subtree that
+    // has no block of its own, which goes inactive meanwhile
     send(&mut bridge, vec![loose, 23, size(1.0), 0, 0, 0]);
+    assert_eq!(shown(&bridge, loose), BlockShown::Beside);
+    send(&mut bridge, vec![loose, 23, size(0.0), 0, 0, 0]);
     assert_eq!(shown(&bridge, loose), BlockShown::InStack);
+}
+
+/// Record kind 30 is the room a native bar keeps in place of a box
+/// (`HostCover::Room`), not a grouped list's margins, which are kind 31: a
+/// room sent beside a list's margins is the bar's cover and gives the list none.
+#[test]
+fn a_bars_room_is_not_a_grouped_lists_margins() {
+    use exact_kernel::HostCover;
+    let plan = contract::compile(
+        "component Page\n  view\n    column\n      box testId=\"bar\" width=480 height=40\n      box testId=\"list\" width=480 height=300\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 800.0, 600.0);
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    let id = |test_id: &str| k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id;
+    let (bar, list) = (id("bar"), id("list"));
+    let f = |v: f32| v.to_bits();
+    let room = [bar, 30, f(49.0), 0, 0, 0];
+    let margins = [list, 31, f(16.0), f(20.0), f(20.0), f(448.0)];
+    let bytes: Vec<_> = room
+        .into_iter()
+        .chain(margins)
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    bridge.input_write(&bytes);
+    let len = bridge.covers(bytes.len());
+    let batch = std::str::from_utf8(bridge.output_bytes(len as usize)).unwrap();
+    assert!(batch.contains("\"error\":null"), "{batch}");
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    let cover = |view| {
+        k.arena()
+            .slot_of(view)
+            .and_then(|slot| k.arena().cover(slot))
+    };
+    assert_eq!(cover(bar), Some(HostCover::Room(49.0)));
+    assert_eq!(cover(list), None, "a list's margins are no cover");
 }
 
 /// LLP 1141.004 D3: a block the host says is a navigation bar's item
@@ -256,5 +298,96 @@ fn a_bar_item_is_sent_again_in_the_bars_type() {
     assert!(
         sent(&page, "30"),
         "and in the page's once it is no item: {page}"
+    );
+}
+
+#[test]
+fn under_the_owner_layout_a_batch_carries_owner_cleared_and_withdraws_it_with_its_block() {
+    use exact_kernel::OwnerUpdate;
+    let plan = contract::compile(
+        "component Page\n  state mode = 0\n  action step\n    mode = mode + 1\n  view\n    main width=\"100%\" height=\"100%\"\n      column navigationKey=\"home\" testId=\"route\" navigationBar=(mode == 1 ? \"transparent\" : \"auto\") -exact-safe-area-ignore=(mode == 2 ? \"container top\" : \"none\") margin-left=80 width=310 height=\"100%\"\n        button testId=\"step\" aria-label=\"Step\" press=step height=40\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    let id = |test_id: &str| k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id;
+    let (route, step) = (id("route"), id("step"));
+    let cleared_ops = |batch: &str| -> Vec<serde_json::Value> {
+        let batch: serde_json::Value = serde_json::from_str(batch).unwrap();
+        assert!(batch["error"].is_null(), "{batch}");
+        let ops = batch["ops"].as_array().cloned().unwrap_or_default();
+        ops.into_iter()
+            .filter(|op| op["op"] == "ownerCleared")
+            .collect()
+    };
+    let send = |bridge: &mut Bridge<StorageModule>, bytes: &[u8]| -> String {
+        bridge.input_write(bytes);
+        let len = bridge.covers(bytes.len());
+        String::from_utf8_lossy(bridge.output_bytes(len as usize)).into_owned()
+    };
+    let block: Vec<u8> = [
+        route,
+        4,
+        390.0_f32.to_bits(),
+        844.0_f32.to_bits(),
+        0,
+        0,
+        228,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let update = OwnerUpdate {
+        band: Some([98.0, 20.0, 34.0, 16.0]),
+        ..OwnerUpdate::default()
+    }
+    .encode();
+    let mut record: Vec<u8> = [route, 21, update.len() as u32]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    record.extend(&update);
+
+    // Block + band emits `ownerCleared` from allocation edges (independent of route's 80pt left margin).
+    let first = send(&mut bridge, &[block, record.clone()].concat());
+    assert_eq!(
+        cleared_ops(&first),
+        vec![serde_json::json!({"op": "ownerCleared", "id": route, "cleared": [98, 20, 34, 16]})]
+    );
+    // Identical update again skips duplicate emission.
+    assert!(cleared_ops(&send(&mut bridge, &record)).is_empty());
+
+    // Mode 1: `navigationBar="transparent"` updates `ownerCleared` top to 0.
+    let len = bridge.dispatch(step, 0, 0, 0.0);
+    let mode1 = String::from_utf8_lossy(bridge.output_bytes(len as usize)).into_owned();
+    assert_eq!(
+        cleared_ops(&mode1),
+        vec![serde_json::json!({"op": "ownerCleared", "id": route, "cleared": [0, 20, 34, 16]})]
+    );
+
+    // Mode 2: back to `"auto"` bar with `-exact-safe-area-ignore="container top"` keeps top at 0 (no redundant op).
+    let len = bridge.dispatch(step, 0, 0, 0.0);
+    let mode2 = String::from_utf8_lossy(bridge.output_bytes(len as usize)).into_owned();
+    assert!(cleared_ops(&mode2).is_empty(), "{mode2}");
+
+    // Mode 3: neither transparent nor ignored restores full top clearance `[98, 20, 34, 16]`.
+    let len = bridge.dispatch(step, 0, 0, 0.0);
+    let mode3 = String::from_utf8_lossy(bridge.output_bytes(len as usize)).into_owned();
+    assert_eq!(
+        cleared_ops(&mode3),
+        vec![serde_json::json!({"op": "ownerCleared", "id": route, "cleared": [98, 20, 34, 16]})]
+    );
+
+    // Taking the block back withdraws `ownerCleared`.
+    let none: Vec<u8> = [route, 5, 0, 0, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert_eq!(
+        cleared_ops(&send(&mut bridge, &none)),
+        vec![serde_json::json!({"op": "ownerCleared", "id": route})]
     );
 }

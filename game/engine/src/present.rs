@@ -312,4 +312,137 @@ mod tests {
             assert!(again.is_err(), "{named}: a retry still panics");
         }
     }
+
+    #[test]
+    fn publish_record_honors_presenting_guard_and_presented_precedence() {
+        #[derive(Default, Data)]
+        struct Hud {
+            zeta: u32,
+            alpha: u32,
+        }
+        #[derive(Default, Data)]
+        struct Empty {}
+        #[derive(Default, Data)]
+        struct WithPresentedAfterAlpha {
+            alpha: u32,
+            presented: bool,
+        }
+        #[derive(Default, Data)]
+        struct WithPresentedBeforeZeta {
+            zeta: u32,
+            presented: bool,
+        }
+
+        let w = World::new(60, 1);
+        let hud = Hud { zeta: 1, alpha: 2 };
+        w.publish_record(&hud);
+        w.presenting.set(true);
+
+        // Even an unchanged record panics with the lexicographically smallest key.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            w.publish_record(&hud);
+        }))
+        .unwrap_err();
+        let message = caught.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("Game::present changed simulation state")
+                && message.contains("published `alpha`"),
+            "{message}"
+        );
+        assert!(w.presenting.get());
+
+        // Empty records publish no keys and do not trip the guard.
+        w.publish_record(&Empty {});
+
+        // Lexicographical key order decides whether `presented` or `sim_writes` fires first.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            w.publish_record(&WithPresentedAfterAlpha::default());
+        }))
+        .unwrap_err();
+        let message = caught.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("Game::present changed simulation state")
+                && message.contains("published `alpha`"),
+            "{message}"
+        );
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            w.publish_record(&WithPresentedBeforeZeta::default());
+        }))
+        .unwrap_err();
+        let message = caught.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("`presented` is the host's field"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unchanged_presentation_rows_keep_revisions_and_membership_idle() {
+        #[derive(Default, Component)]
+        struct Weight(f32);
+        #[derive(Default, Presentation)]
+        struct Shade(f32);
+
+        struct Bench;
+        impl Game for Bench {
+            const ID: &'static str = "bench";
+            type Args = ();
+            const HZ: u32 = 60;
+            fn setup(w: &mut World, _: &()) {
+                w.spawn_named("a", Weight(0.5));
+                w.spawn_named("b", Weight(1.0));
+            }
+            fn tick(_: &mut World, _: &Input, _: &()) {}
+            fn present(p: &mut Present<'_>, _: &()) {
+                // Previous present rows are never visible while presenting.
+                assert!(!p.has::<Shade>(p.named("a").unwrap()));
+                p.insert_each::<Weight, Shade>(|_, _, w| (w.0 > 0.0).then_some(Shade(w.0)));
+            }
+        }
+
+        let mut sim = Sim::<Bench>::new(()).unwrap();
+        let a = sim.world().named("a").unwrap();
+        let b = sim.world().named("b").unwrap();
+        assert_eq!(sim.world().get::<Shade>(a).unwrap().0, 0.5);
+        assert_eq!(sim.world().get::<Shade>(b).unwrap().0, 1.0);
+        let rev0 = sim.world().revision::<Shade>();
+        let mem0 = sim.world().membership::<Shade>();
+        let gen0 = sim
+            .world()
+            .pages::<Shade>()
+            .iter()
+            .next()
+            .unwrap()
+            .generation;
+
+        // Resting ticks re-derive identical Shade values: revisions stay idle.
+        sim.run(100.0);
+        assert_eq!(sim.world().revision::<Shade>(), rev0);
+        assert_eq!(sim.world().membership::<Shade>(), mem0);
+        assert_eq!(
+            sim.world()
+                .pages::<Shade>()
+                .iter()
+                .next()
+                .unwrap()
+                .generation,
+            gen0
+        );
+
+        // Changing a derived value advances revision and page generation, not membership.
+        sim.world_mut().require_mut::<Weight>(a).0 = 0.75;
+        sim.run(20.0);
+        let rev1 = sim.world().revision::<Shade>();
+        assert!(rev1 > rev0);
+        assert_eq!(sim.world().membership::<Shade>(), mem0);
+        assert_eq!(sim.world().get::<Shade>(a).unwrap().0, 0.75);
+
+        // Omitting a previously present row drops it and advances revision and membership.
+        sim.world_mut().require_mut::<Weight>(b).0 = 0.0;
+        sim.run(20.0);
+        assert!(sim.world().revision::<Shade>() > rev1);
+        assert!(sim.world().membership::<Shade>() > mem0);
+        assert!(sim.world().get::<Shade>(b).is_none());
+    }
 }

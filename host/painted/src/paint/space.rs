@@ -6,6 +6,37 @@
 //! initial `transform-style: flat`.
 use super::*;
 
+/// The bounding box of a rectangle under a transform.
+pub(crate) fn bbox(ts: Transform, r: Rect4) -> Rect4 {
+    if ts.is_identity() {
+        return r;
+    }
+    let corners = [
+        (r.0, r.1),
+        (r.0 + r.2, r.1),
+        (r.0, r.1 + r.3),
+        (r.0 + r.2, r.1 + r.3),
+    ];
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (cx, cy) in corners {
+        let mut p = Point::from_xy(cx, cy);
+        ts.map_point(&mut p);
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+pub(crate) fn intersect(a: Rect4, b: Rect4) -> Rect4 {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = (a.0 + a.2).min(b.0 + b.2);
+    let y1 = (a.1 + a.3).min(b.1 + b.3);
+    (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
 /// tiny-skia's axis-aligned inverse accepts a zero scale. Hit geometry
 /// needs an actual inverse, including when a collapsed box is rotated.
 pub(crate) fn inverse_affine(ts: Transform) -> Option<Transform> {
@@ -178,7 +209,7 @@ pub(crate) fn mapped_bounds(h: &[f32; 9], r: Rect4) -> Option<Rect4> {
     Some((b.0, b.1, b.2 - b.0, b.3 - b.1))
 }
 
-fn spatial_matrix(
+pub(super) fn spatial_matrix(
     parent: Option<(NodeRef<'_>, exact_kernel::Frame)>,
     node: &exact_kernel::NodeRef<'_>,
     p: &Presented,
@@ -250,7 +281,7 @@ pub(super) fn mapping_at(
     }
 }
 
-fn plane(m: &M4) -> [f32; 9] {
+pub(super) fn plane(m: &M4) -> [f32; 9] {
     [
         m[0][0], m[0][1], m[0][3], m[1][0], m[1][1], m[1][3], m[3][0], m[3][1], m[3][3],
     ]
@@ -363,22 +394,7 @@ impl Painter {
                 self.backend
                     .push_clip(&Shape::rect(island), Transform::identity());
                 let flatten = self.flatten.replace(node.id);
-                let mut child_walk = Walk {
-                    scene: walk.scene,
-                    scrollbar_cover: walk.scrollbar_cover,
-                    scroll_grids: walk.scroll_grids.clone(),
-                    hit_space: None,
-                    boxes: Vec::new(),
-                    text: BTreeMap::new(),
-                    fields: HashMap::new(),
-                    inline: HashMap::new(),
-                    skip: None,
-                    replay: None,
-                    ranks: Rc::clone(&walk.ranks),
-                    reveal: walk.reveal,
-                    alert: walk.alert,
-                    dialog: walk.dialog,
-                };
+                let mut child_walk = walk.apart();
                 self.without_grid(true, |painter| {
                     painter.node_at(
                         &mut child_walk,
@@ -414,7 +430,9 @@ impl Painter {
         painter.pixel_grid = self.pixel_grid;
         painter.grid_suspended = true;
         painter.flatten = Some(node.id);
-        painter.capture_boxless_audio(walk.scene.kernel);
+        painter.boxless_native = self.boxless_capture(walk.scene.kernel);
+        painter.lift.ghost = self.lift.ghost;
+        painter.apart_pass_roots.clone_from(&self.apart_pass_roots);
         // An offscreen subtree includes the same outgoing drawings as the
         // live walk, under this plane's current placement and compositing.
         painter.stage = std::mem::take(&mut self.stage);
@@ -429,22 +447,7 @@ impl Painter {
         painter
             .backend
             .begin(painter.viewport.0, painter.viewport.1, self.scale);
-        let mut child_walk = Walk {
-            scene: walk.scene,
-            scrollbar_cover: walk.scrollbar_cover,
-            scroll_grids: walk.scroll_grids.clone(),
-            hit_space: None,
-            boxes: Vec::new(),
-            text: BTreeMap::new(),
-            fields: HashMap::new(),
-            inline: HashMap::new(),
-            skip: None,
-            replay: None,
-            ranks: Rc::clone(&walk.ranks),
-            reveal: walk.reveal,
-            alert: walk.alert,
-            dialog: walk.dialog,
-        };
+        let mut child_walk = walk.apart();
         painter.node_at(
             &mut child_walk,
             node.id,
@@ -454,7 +457,7 @@ impl Painter {
         );
         self.stage = std::mem::take(&mut painter.stage);
         self.kept = std::mem::take(&mut painter.kept);
-        self.emit_boxless_audio(walk.scene.kernel, painter.boxless_audio.take());
+        self.emit_boxless_native(walk.scene.kernel, painter.boxless_native.take());
         let planes = [[0., 0., 1.]; 2];
         if let Ok(source) = painter.backend.finish() {
             if let Some((pixels, rect)) =
@@ -480,13 +483,10 @@ fn project(
     hit_inv: [f32; 9],
     hit_clip: Option<Rect4>,
 ) {
-    walk.text.extend(child_walk.text);
-    walk.fields.extend(child_walk.fields);
-    walk.inline.extend(child_walk.inline);
-    for b in child_walk.boxes {
+    for b in walk.gather(child_walk) {
         let hit = project_box(b.for_hit(), hit_inv, hit_clip);
         let mut b = project_box(b, inv, clip);
-        b.hit = Some(hit.geometry());
+        b.hit = Some(Box::new(hit.geometry()));
         walk.boxes.push(b);
     }
 }
@@ -495,7 +495,7 @@ fn project_box(mut b: PaintedBox, inv: [f32; 9], clip: Option<Rect4>) -> Painted
     b.map_clips(inv);
     let planes = [[0., 0., 1.]; 2];
     // Compose nested planes and keep clips in the plane that owns them.
-    let (local, local_clip, inv, planes) = match b.projective {
+    let (local, local_clip, inv, planes) = match b.projective.as_deref().copied() {
         Some((inner, r, c, p)) => {
             let mid = b.clip.and_then(|m| mapped_bounds(&inner, m));
             let c = match (c, mid) {
@@ -509,7 +509,7 @@ fn project_box(mut b: PaintedBox, inv: [f32; 9], clip: Option<Rect4>) -> Painted
     if let Some(map) = crate::placement::inverse(inv) {
         b.rect = crate::placement::clipped_bounds(&map, planes, local);
     }
-    b.projective = Some((inv, local, local_clip, planes));
+    b.projective = Some(Box::new((inv, local, local_clip, planes)));
     b.clip = clip;
     b
 }
@@ -520,7 +520,7 @@ impl PaintedBox {
     pub(crate) fn scroll_mapping(&self) -> Option<[f32; 9]> {
         let ts = self.affine.map_or(Transform::identity(), |(ts, _)| ts);
         let affine = [ts.sx, ts.kx, ts.tx, ts.ky, ts.sy, ts.ty, 0., 0., 1.];
-        match self.projective {
+        match self.projective.as_deref().copied() {
             Some((inv, ..)) => Some(space::mul3(&crate::placement::inverse(inv)?, &affine)),
             None => Some(affine),
         }
@@ -528,14 +528,18 @@ impl PaintedBox {
 
     pub(crate) fn scroll_rect(&self) -> Rect4 {
         self.affine.map_or_else(
-            || self.projective.map_or(self.rect, |(_, rect, ..)| rect),
+            || {
+                self.projective
+                    .as_deref()
+                    .map_or(self.rect, |&(_, rect, ..)| rect)
+            },
             |(_, rect)| rect,
         )
     }
 
     /// Bounds in a scroll container's plane, retaining the painter's depth clipping.
     pub(crate) fn scroll_bounds(&self, mapping: &[f32; 9]) -> Option<Rect4> {
-        let Some((_, _, _, planes)) = self.projective else {
+        let Some(&(_, _, _, planes)) = self.projective.as_deref() else {
             return space::mapped_bounds(mapping, self.scroll_rect());
         };
         // Depth planes are in the projective island, after the affine transform.
@@ -561,7 +565,9 @@ impl PaintedBox {
         let hit = self.hit.take().and_then(|hit| {
             let mut b = self.clone();
             b.hit = Some(hit);
-            b.for_hit().with_scroll_rect(rect).map(|b| b.geometry())
+            b.for_hit()
+                .with_scroll_rect(rect)
+                .map(|b| Box::new(b.geometry()))
         });
         let local = if let Some((ts, local)) = self.affine.as_mut() {
             *local = rect;
@@ -569,7 +575,7 @@ impl PaintedBox {
         } else {
             rect
         };
-        if let Some((_, bounds, _, _)) = self.projective.as_mut() {
+        if let Some((_, bounds, _, _)) = self.projective.as_deref_mut() {
             *bounds = local;
         }
         self.rect = rect;
@@ -681,7 +687,7 @@ pub(crate) fn content_size_with(
     presented: &dyn Fn(ViewId) -> Presented,
     scaled_presented: &std::collections::BTreeSet<ViewId>,
 ) -> (f32, f32) {
-    let (_, w, h) = content_extent_with(node, kernel, presented, scaled_presented);
+    let (_, _, w, h) = content_extent_with(node, kernel, presented, scaled_presented);
     (w, h)
 }
 
@@ -690,7 +696,7 @@ pub(crate) fn content_extent_with(
     kernel: &Kernel,
     presented: &dyn Fn(ViewId) -> Presented,
     scaled_presented: &std::collections::BTreeSet<ViewId>,
-) -> (f32, f32, f32) {
+) -> (f32, f32, f32, f32) {
     fn overflow(
         node: &NodeRef<'_>,
         kernel: &Kernel,
@@ -771,55 +777,147 @@ pub(crate) fn content_extent_with(
             }
             false
         });
+    let (pl, pt, pr, pb) = kernel.layout_padding(node.key).unwrap_or_default();
+    let [rev_x, rev_y] = node.content_reversed();
+    let port = kernel.laid_out_scrollport(node.key).unwrap_or(node.frame);
+    let (bl, bt) = (port.x - node.frame.x, port.y - node.frame.y);
     if !transformed {
-        let (pl, _, pr, pb) = kernel.layout_padding(node.key).unwrap_or_default();
-        let rtl = node.style.direction == exact_kernel::Direction::Rtl;
-        let mut min_x = 0.0f32;
+        let mut min_x = if rev_x {
+            (port.width - node.content.0).min(0.0)
+        } else {
+            0.0
+        };
+        let mut min_y = if rev_y {
+            (port.height - node.content.1).min(0.0)
+        } else {
+            0.0
+        };
         let mut size = (
-            if rtl {
+            if rev_x {
                 node.frame.width
             } else {
                 node.frame.width.max(node.content.0)
             },
-            node.frame.height.max(node.content.1),
+            if rev_y {
+                node.frame.height
+            } else {
+                node.frame.height.max(node.content.1)
+            },
         );
         for id in node.children() {
             if let Some(c) = kernel.node_unblocked(id) {
+                if c.layout_position() == exact_kernel::PositionType::Fixed
+                    && c.fixed_containing_block()
+                        != Some(exact_kernel::FixedContainingBlock::Ancestor(node.id))
+                {
+                    continue;
+                }
+                let out_of_flow = c.layout_position().is_out_of_flow();
+                let (l, t, r, b) = if out_of_flow {
+                    (0.0, 0.0, 0.0, 0.0)
+                } else {
+                    (pl, pt, pr, pb)
+                };
                 let cx = c.frame.x - node.frame.x;
-                if rtl {
-                    min_x = min_x.min(cx - pl);
-                    if effective_overflow(&c).0 == Overflow::Visible && c.content.0 > c.frame.width
-                    {
-                        if c.style.direction == exact_kernel::Direction::Rtl {
-                            min_x = min_x.min(cx + c.frame.width - c.content.0 - pl);
+                let cy = c.frame.y - node.frame.y;
+                let [c_rev_x, c_rev_y] = c.content_reversed();
+                let (c_ox, c_oy) = effective_overflow(&c);
+                if rev_x {
+                    min_x = min_x.min(cx - bl - l);
+                    if c_ox == Overflow::Visible && c.content.0 > c.frame.width {
+                        if c_rev_x {
+                            min_x = min_x.min(cx - bl + c.frame.width - c.content.0 - l);
                         } else {
-                            size.0 = size.0.max(cx + c.content.0 + pr);
+                            size.0 = size.0.max(cx + c.content.0 + r);
                         }
                     }
+                } else {
+                    size.0 = size.0.max(cx + c.frame.width + r);
                 }
-                size.0 = size.0.max(cx + c.frame.width + pr);
-                size.1 = size.1.max(c.frame.y - node.frame.y + c.frame.height + pb);
+                if rev_y {
+                    min_y = min_y.min(cy - bt - t);
+                    if c_oy == Overflow::Visible && c.content.1 > c.frame.height {
+                        if c_rev_y {
+                            min_y = min_y.min(cy - bt + c.frame.height - c.content.1 - t);
+                        } else {
+                            size.1 = size.1.max(cy + c.content.1 + b);
+                        }
+                    }
+                } else {
+                    size.1 = size.1.max(cy + c.frame.height + b);
+                }
             }
         }
-        return (min_x, size.0, size.1);
+        return (min_x, min_y, size.0, size.1);
     }
-    let (pl, _, pr, pb) = kernel.layout_padding(node.key).unwrap_or_default();
-    let rtl = node.style.direction == exact_kernel::Direction::Rtl;
     let mut min_x = 0.0f32;
+    let mut min_y = 0.0f32;
     let mut size = (node.frame.width, node.frame.height);
     for id in node.children() {
         if let Some(child) = kernel.node_unblocked(id) {
+            if child.layout_position() == exact_kernel::PositionType::Fixed
+                && child.fixed_containing_block()
+                    != Some(exact_kernel::FixedContainingBlock::Ancestor(node.id))
+            {
+                continue;
+            }
             let Some((r, _)) = overflow(&child, kernel, presented) else {
                 continue;
             };
-            if rtl {
-                min_x = min_x.min(r.0 - node.frame.x - pl);
+            let out_of_flow = child.layout_position().is_out_of_flow();
+            let (l, t, pr, pb) = if out_of_flow {
+                (0.0, 0.0, 0.0, 0.0)
+            } else {
+                (pl, pt, pr, pb)
+            };
+            if rev_x {
+                min_x = min_x.min(r.0 - node.frame.x - bl - l);
+            } else {
+                size.0 = size.0.max(r.0 + r.2 - node.frame.x + pr);
             }
-            size.0 = size.0.max(r.0 + r.2 - node.frame.x + pr);
-            size.1 = size.1.max(r.1 + r.3 - node.frame.y + pb);
+            if rev_y {
+                min_y = min_y.min(r.1 - node.frame.y - bt - t);
+            } else {
+                size.1 = size.1.max(r.1 + r.3 - node.frame.y + pb);
+            }
         }
     }
-    (min_x, size.0, size.1)
+    (min_x, min_y, size.0, size.1)
+}
+
+impl PaintedBox {
+    pub(super) fn clip_within(&mut self, clip: Option<Rect4>) {
+        self.clip = super::rows::within(self.clip, clip);
+        if let Some(hit) = self.hit.as_mut() {
+            hit.clip = super::rows::within(hit.clip, clip);
+        }
+    }
+
+    pub(super) fn place_row(&mut self, dx: f32, dy: f32) {
+        let translate = |(x, y, w, h): Rect4| (x + dx, y + dy, w, h);
+        let mapping = |(ts, rect): (Transform, Rect4)| (ts.post_translate(dx, dy), rect);
+        let unplace = [1., 0., -dx, 0., 1., -dy, 0., 0., 1.];
+        self.translate_clips(dx, dy);
+        self.rect = translate(self.rect);
+        self.clip = self.clip.map(translate);
+        if let Some((inv, ..)) = self.projective.as_deref_mut() {
+            *inv = mul3(inv, &unplace);
+        } else {
+            self.affine = self.affine.map(mapping);
+        }
+        if let Some(hit) = &mut self.hit {
+            for clip in &mut hit.shape_clips {
+                clip.translate(dx, dy);
+            }
+            hit.rect = translate(hit.rect);
+            hit.clip = hit.clip.map(translate);
+            if let Some((inv, ..)) = hit.projective.as_deref_mut() {
+                *inv = mul3(inv, &unplace);
+            } else {
+                hit.affine = hit.affine.map(mapping);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

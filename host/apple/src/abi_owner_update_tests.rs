@@ -89,6 +89,7 @@ fn an_owner_update_rides_the_covers_door_after_its_block() {
     let bytes = [block(route, 390.0), record(route, &update().encode())].concat();
     let batch = covers(&mut bridge, &bytes);
     assert!(batch.contains("\"error\":null"), "{batch}");
+    assert!(!batch.contains("\"refused\""), "{batch}");
     assert_eq!(
         read(&bridge, route, readers),
         ([210.0, KEYBOARD], Some(390.0))
@@ -111,6 +112,7 @@ fn a_bad_update_refuses_the_whole_call() {
         &[block(route, 300.0), record(route, &[2])].concat(),
     );
     assert!(refused.contains("presence byte"), "{refused}");
+    assert!(refused.contains("\"refused\":true"), "{refused}");
     assert_eq!(read(&bridge, route, readers), before);
     // One the kernel refuses, a nonfinite keyboard frame, beside another block
     let mut bad = update();
@@ -123,6 +125,7 @@ fn a_bad_update_refuses_the_whole_call() {
         refused.contains("nothing in the call was applied"),
         "{refused}"
     );
+    assert!(refused.contains("\"refused\":true"), "{refused}");
     assert_eq!(read(&bridge, route, readers), before);
     // Two for one owner
     let twice = [
@@ -132,6 +135,7 @@ fn a_bad_update_refuses_the_whole_call() {
     .concat();
     let refused = covers(&mut bridge, &[block(route, 300.0), twice].concat());
     assert!(refused.contains("two for view"), "{refused}");
+    assert!(refused.contains("\"refused\":true"), "{refused}");
     assert_eq!(read(&bridge, route, readers), before);
 }
 
@@ -192,6 +196,7 @@ fn an_owner_update_rides_exact_views_trailer_beside_its_block() {
         refused.contains("nothing in the call was applied"),
         "{refused}"
     );
+    assert!(refused.contains("\"refused\":true"), "{refused}");
     assert_eq!(
         read(&bridge, route, readers),
         ([210.0, KEYBOARD], Some(390.0))
@@ -207,6 +212,7 @@ fn an_owner_update_rides_exact_views_trailer_beside_its_block() {
     let len = bridge.view(len);
     let refused = String::from_utf8_lossy(bridge.output_bytes(len as usize)).into_owned();
     assert!(refused.contains("view: an owner update"), "{refused}");
+    assert!(refused.contains("\"refused\":true"), "{refused}");
 }
 
 /// `update()` with its keyboard dismissed.
@@ -257,6 +263,7 @@ fn an_update_for_a_view_that_is_gone_refuses_only_itself() {
         &[block(route, 300.0), record(gone, &update().encode())].concat(),
     );
     assert!(batch.contains("UnknownView"), "{batch}");
+    assert!(!batch.contains("\"refused\""), "{batch}");
     assert_eq!(read(&bridge, route, readers).1, Some(300.0));
 }
 
@@ -482,9 +489,10 @@ fn the_launch_modes_set_the_owner_layout_for_every_boot_after_them() {
     );
 }
 
-/// A session update with every field present and no two edges alike, and its bytes in the hosts' wire form, which
+/// A session update with every field present and no two edges alike but its margins, which its band leaves at 0, and
+/// its bytes in the hosts' wire form, which
 /// `OwnerUpdateIOSTests` asserts Swift's `SessionUpdateWire` encodes alike.
-const SESSION_GOLDEN: &str = "00006c420000803f0000084200000040010000000b0000000000000002000000000000000100006c420000000000000842000000000100000000000000000000c94300805a440401000000030c000000000000000100000000000000000100000000000000000000c94300805a440200000000000001440000c9430000b3430102010000803f00000000000000000000803f000000000000a0410107000000000000000101000000050000000000000001000020410000a0410000f041000020420000803f00000040000040400000804001";
+const SESSION_GOLDEN: &str = "00006c420000803f0000084200000040010000000b0000000000000002000000000000000100006c420000000000000842000000000100000000000000000000c94300805a440401000000030c000000000000000100000000000000000100000000000000000000c94300805a440200000000000001440000c9430000b3430102010000803f00000000000000000000803f000000000000a0410107000000000000000101000000050000000000000001000020410000a0410000f041000020420000803f0000004000004040000080400100000000000000000000000000000000";
 
 #[test]
 fn a_session_update_encodes_to_the_hosts_golden_bytes() {
@@ -519,6 +527,8 @@ fn a_session_update_encodes_to_the_hosts_golden_bytes() {
             margins: [1.0, 2.0, 3.0, 4.0],
             active: true,
         }]),
+        // Every edge's band is the view's here, so the session's margins are 0 (D13)
+        margins: [0.0; 4],
     };
     let bytes = update.encode();
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -569,4 +579,911 @@ fn one_call_applies_an_owners_update_a_registration_and_the_sessions_update() {
         top_padding(&bridge, reader),
     );
     assert_eq!(seen, (210.0, true, 30.0));
+}
+
+#[test]
+fn under_the_owner_layout_a_batch_carries_the_terms_the_reach_and_the_placement_that_changed() {
+    // A route under the owner layout holds a scroller at its top and a filled box at its bottom:
+    // with a band, the batch carries the scroller's terms, the box's reach and where the route's
+    // root lies by its own placement, at its block's edges; the same update again carries none of
+    // them; with the band gone the scroller's terms go again, reaching nothing, and the box's reach
+    // is taken back, while the route's placement, which no band moves, is not sent again
+    let plan = contract::compile(
+        "component Page\n  view\n    column\n      box testId=\"route\" width=390 height=844\n        box testId=\"scroller\" height=400 overflow-y=\"scroll\"\n          box height=900\n        box testId=\"fill\" height=363 background-color=\"#336699\"\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    let id = |test: &str| k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id;
+    let (route, scroller, fill) = (id("route"), id("scroller"), id("fill"));
+    let band = |band| OwnerUpdate {
+        band,
+        ..OwnerUpdate::default()
+    };
+    let sent = |batch: &str| -> Vec<serde_json::Value> {
+        let batch: serde_json::Value = serde_json::from_str(batch).unwrap();
+        assert!(batch["error"].is_null(), "{batch}");
+        let ops = batch["ops"].as_array().cloned().unwrap_or_default();
+        ops.into_iter()
+            .filter(|op| {
+                ["scrollTerms", "reach", "rootOffset"].contains(&op["op"].as_str().unwrap_or(""))
+            })
+            .collect()
+    };
+    let banded = record(route, &band(Some([47.0, 0.0, 34.0, 0.0])).encode());
+    let first = sent(&covers(
+        &mut bridge,
+        &[block(route, 390.0), banded.clone()].concat(),
+    ));
+    assert_eq!(first.len(), 3, "{first:?}");
+    assert_eq!(first[0]["id"], scroller);
+    assert_eq!(
+        first[0]["scrollTerms"]["reach"],
+        serde_json::json!([47, 0, 0, 0])
+    );
+    assert_eq!(
+        first[0]["scrollTerms"]["bandReaches"],
+        serde_json::json!([true, true, true, true])
+    );
+    assert_eq!(first[0]["scrollTerms"]["pinnedDepth"], serde_json::json!(0));
+    assert_eq!(
+        first[1],
+        serde_json::json!({"op": "reach", "id": fill, "reach": [0, 0, 34, 0]})
+    );
+    assert_eq!(
+        first[2],
+        serde_json::json!({"op": "rootOffset", "id": route, "offset": [0, 0, 0, 0]})
+    );
+    assert_eq!(
+        sent(&covers(&mut bridge, &banded)),
+        Vec::<serde_json::Value>::new()
+    );
+    let gone = sent(&covers(&mut bridge, &record(route, &band(None).encode())));
+    assert_eq!(gone.len(), 2, "{gone:?}");
+    assert_eq!(gone[0]["id"], scroller);
+    assert_eq!(
+        gone[0]["scrollTerms"]["reach"],
+        serde_json::json!([0, 0, 0, 0])
+    );
+    assert_eq!(
+        gone[0]["scrollTerms"]["bandReaches"],
+        serde_json::json!([false, false, false, false])
+    );
+    assert_eq!(gone[1], serde_json::json!({"op": "reach", "id": fill}));
+}
+
+#[test]
+fn a_batch_sends_a_non_zero_root_offset_and_withdraws_it_when_its_block_leaves() {
+    let plan = contract::compile(
+        r##"component Page
+  view
+    column width="100%" height="100%"
+      column testId="route" position="absolute" top=0 right=0 bottom=0 left=80
+        box height=40
+"##,
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    let route = k.node_by_key(k.find_by_test_id("route")[0]).unwrap().id;
+    let offsets = |batch: &str| -> Vec<serde_json::Value> {
+        let batch: serde_json::Value = serde_json::from_str(batch).unwrap();
+        assert!(batch["error"].is_null(), "{batch}");
+        batch["ops"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|op| op["op"] == "rootOffset")
+            .collect()
+    };
+    let banded = record(
+        route,
+        &OwnerUpdate {
+            band: Some([0.0, 0.0, 0.0, 80.0]),
+            ..OwnerUpdate::default()
+        }
+        .encode(),
+    );
+    let first = offsets(&covers(
+        &mut bridge,
+        &[block(route, 390.0), banded.clone()].concat(),
+    ));
+    assert_eq!(
+        first,
+        vec![serde_json::json!({"op": "rootOffset", "id": route, "offset": [0, 0, 0, 80]})]
+    );
+    // Removing the host block withdraws `rootOffset` with no `offset` payload.
+    let remove: Vec<u8> = [route, 5, 0, 0, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let removed = offsets(&covers(&mut bridge, &remove));
+    assert_eq!(
+        removed,
+        vec![serde_json::json!({"op": "rootOffset", "id": route})]
+    );
+}
+
+#[test]
+fn a_batch_carries_styled_and_holder_reach_separately_until_the_childs_block_is_withdrawn() {
+    let plan = contract::compile(
+        r##"component Page
+  view
+    column
+      column testId="route" width=390 height="100%"
+        box -exact-safe-area-bar="top" height=50
+        box testId="holder" flex-grow=1 background-color="#336699"
+          box testId="pane"
+"##,
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    let id = |test: &str| k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id;
+    let [route, holder, pane] = ["route", "holder", "pane"].map(id);
+    let band = OwnerUpdate {
+        band: Some([47.0, 0.0, 34.0, 0.0]),
+        ..OwnerUpdate::default()
+    };
+    let reaches = |batch: &str| -> Vec<serde_json::Value> {
+        let batch: serde_json::Value = serde_json::from_str(batch).unwrap();
+        assert!(batch["error"].is_null(), "{batch}");
+        batch["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|op| (op["op"] == "reach" || op["op"] == "holderReach") && op["id"] == holder)
+            .cloned()
+            .collect()
+    };
+    let initial = [
+        block(route, 390.0),
+        record(route, &band.encode()),
+        block(pane, 390.0),
+    ]
+    .concat();
+    assert_eq!(
+        reaches(&covers(&mut bridge, &initial)),
+        [
+            serde_json::json!({"op": "reach", "id": holder, "reach": [97, 0, 34, 0]}),
+            serde_json::json!({"op": "holderReach", "id": holder, "reach": [0, 0, 34, 0]}),
+        ]
+    );
+    let forget: Vec<u8> = [pane, 5, 0, 0, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert_eq!(
+        reaches(&covers(&mut bridge, &forget)),
+        [serde_json::json!({"op": "holderReach", "id": holder})]
+    );
+}
+
+#[test]
+fn under_the_owner_layout_a_batch_carries_the_scrollers_each_owner_registers() {
+    // The route's scroller meets its top band and nothing scrolls at its bottom: the batch carries
+    // the scroller on the top and none on the bottom, the same update again carries nothing, and
+    // with the band gone neither edge has one
+    let plan = contract::compile(
+        "component Page\n  view\n    column\n      box testId=\"route\" width=390 height=844\n        box testId=\"scroller\" height=400 overflow-y=\"scroll\"\n          box height=900\n        box height=363\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    let id = |test: &str| k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id;
+    let (route, scroller) = (id("route"), id("scroller"));
+    let band = |band| OwnerUpdate {
+        band,
+        ..OwnerUpdate::default()
+    };
+    let sent = |batch: &str| -> Vec<serde_json::Value> {
+        let batch: serde_json::Value = serde_json::from_str(batch).unwrap();
+        assert!(batch["error"].is_null(), "{batch}");
+        let ops = batch["ops"].as_array().cloned().unwrap_or_default();
+        ops.into_iter()
+            .filter(|op| op["op"] == "edgeScrollers")
+            .collect()
+    };
+    let banded = record(route, &band(Some([47.0, 0.0, 34.0, 0.0])).encode());
+    let first = sent(&covers(
+        &mut bridge,
+        &[block(route, 390.0), banded.clone()].concat(),
+    ));
+    assert_eq!(
+        first,
+        vec![serde_json::json!({"op": "edgeScrollers", "id": route, "edges": [scroller, null]})]
+    );
+    assert_eq!(
+        sent(&covers(&mut bridge, &banded)),
+        Vec::<serde_json::Value>::new()
+    );
+    let gone = sent(&covers(&mut bridge, &record(route, &band(None).encode())));
+    assert_eq!(
+        gone,
+        vec![serde_json::json!({"op": "edgeScrollers", "id": route, "edges": [null, null]})]
+    );
+}
+
+#[test]
+fn under_the_owner_layout_a_routes_own_placement_goes_out_and_comes_back_with_its_block() {
+    // A route set 80 points in from its block's left by its own inset, 310 wide: its offsets go out
+    // with its block, the right edge 0 as its width fills the rest, and are taken back with the block
+    let plan = contract::compile(
+        "component Page\n  view\n    column\n      box testId=\"route\" position=\"absolute\" left=80 width=310 height=844\n        box height=100\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    let route = k.node_by_key(k.find_by_test_id("route")[0]).unwrap().id;
+    let offsets = |batch: &str| -> Vec<serde_json::Value> {
+        let batch: serde_json::Value = serde_json::from_str(batch).unwrap();
+        assert!(batch["error"].is_null(), "{batch}");
+        let ops = batch["ops"].as_array().cloned().unwrap_or_default();
+        ops.into_iter()
+            .filter(|op| op["op"] == "rootOffset")
+            .collect()
+    };
+    let given = offsets(&covers(&mut bridge, &block(route, 390.0)));
+    assert_eq!(
+        given,
+        vec![serde_json::json!({"op": "rootOffset", "id": route, "offset": [0, 0, 0, 80]})]
+    );
+    let none: Vec<u8> = [route, 5, 0, 0, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert_eq!(
+        offsets(&covers(&mut bridge, &none)),
+        vec![serde_json::json!({"op": "rootOffset", "id": route})]
+    );
+}
+
+#[test]
+fn under_the_owner_layout_a_presented_route_waits_for_its_block() {
+    // A press presents `sheet`: the press's commit lays nothing of it out, its new views placed at zero size, and the
+    // block its host gives it in the presentation's setup lays it out (LLP 1123, "a presented owner waits for its block")
+    let plan = contract::compile(
+        "routes nav\n  home \"/\"\n  sheet \"/sheet\"\ncomponent App\n  action open\n    nav = push(nav, \"/sheet\")\n  view\n    main width=\"100%\" height=\"100%\"\n      button press=open testId=\"open\" width=60 height=20\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` navigationPresentation=(e.name == \"sheet\" ? \"modal\" : \"\") testId=`route-${e.name}` position=\"absolute\" inset=0\n          box testId=`body-${e.name}` height=100\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let id = |bridge: &Bridge<StorageModule>, test: &str| {
+        let k = bridge.host.as_ref().unwrap().runner().kernel();
+        k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id
+    };
+    let open = id(&bridge, "open");
+    let len = bridge.dispatch(open, 0, 0, 0.0);
+    let batch: serde_json::Value =
+        serde_json::from_slice(bridge.output_bytes(len as usize)).unwrap();
+    assert!(batch["error"].is_null(), "{batch}");
+    let (route, body) = (id(&bridge, "route-sheet"), id(&bridge, "body-sheet"));
+    let pending = |bridge: &Bridge<StorageModule>, view: u32| {
+        bridge
+            .host
+            .as_ref()
+            .unwrap()
+            .runner()
+            .kernel()
+            .inside_pending(view)
+    };
+    assert!(pending(&bridge, body) && !pending(&bridge, id(&bridge, "body-home")));
+    // The height of the last frame a batch gives `view`
+    let height = |batch: &serde_json::Value, view: u32| {
+        let ops = batch["ops"].as_array().cloned().unwrap_or_default();
+        (ops.iter().rev())
+            .find(|op| op["op"] == "frame" && op["id"] == view)
+            .and_then(|op| op["h"].as_f64())
+    };
+    assert_eq!(height(&batch, body).unwrap_or(0.0), 0.0, "{batch}");
+    let given: serde_json::Value =
+        serde_json::from_str(&covers(&mut bridge, &block(route, 390.0))).unwrap();
+    assert!(given["error"].is_null(), "{given}");
+    assert_eq!(height(&given, body), Some(100.0), "{given}");
+    assert!(!pending(&bridge, body));
+}
+
+/// Encode `exact_measure_block` policy-7 fitted-step input: `below`, candidate `HostBlock`,
+/// lifted covers, and encoded `OwnerUpdate`.
+fn fit_step_input(
+    below: f32,
+    width: f32,
+    max_height: f32,
+    covers: &[(u32, u32)],
+    update: &OwnerUpdate,
+) -> Vec<u8> {
+    let encoded = update.encode();
+    let mut bytes = Vec::new();
+    // 28-byte header: below, bw, bh, bwp (0=Is), bhp (1=AtMost), tactic (228), cover_count.
+    for word in [
+        below.to_bits(),
+        width.to_bits(),
+        max_height.to_bits(),
+        0u32,
+        1u32,
+        228u32,
+        covers.len() as u32,
+    ] {
+        bytes.extend(word.to_le_bytes());
+    }
+    for &(id, kind) in covers {
+        bytes.extend(id.to_le_bytes());
+        bytes.extend(kind.to_le_bytes());
+    }
+    bytes.extend((encoded.len() as u32).to_le_bytes());
+    bytes.extend(&encoded);
+    bytes
+}
+
+/// 24-byte fixed record matching `HostBlock.swift` (`Runtime.blockRecords`) for kinds 33 / 34.
+fn fit_flag_record(route: u32, kind: u32, on: bool) -> Vec<u8> {
+    [
+        route,
+        kind,
+        (if on { 1.0_f32 } else { 0.0_f32 }).to_bits(),
+        0,
+        0,
+        0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect()
+}
+
+/// Decode the 20-byte reply from `Bridge::measure_block` policy 7: `(value, natural, flags, rounds)`.
+fn decode_fit_step(bytes: &[u8]) -> (f32, f32, u32, u32) {
+    assert_eq!(bytes.len(), 20, "expected 20-byte fitted step reply");
+    let word = |i: usize| u32::from_le_bytes(bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+    (
+        f32::from_bits(word(0)),
+        f32::from_bits(word(1)),
+        word(2),
+        word(3),
+    )
+}
+
+#[test]
+fn under_the_owner_layout_emit_fitted_emits_no_content_ops() {
+    let plan = contract::compile(
+        "routes nav\n  home \"/\"\n  sheet \"/sheet\"\ncomponent App\n  state tall = 120\n  action open\n    nav = push(nav, \"/sheet\")\n  action grow\n    tall = 260\n  view\n    main width=\"100%\" height=\"100%\"\n      button press=open testId=\"open\" width=60 height=20\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` navigationPresentation=(e.name == \"sheet\" ? \"modal\" : \"\") navigationDetent=(e.name == \"sheet\" ? \"fit-content\" : \"\") testId=`route-${e.name}`\n          button press=grow testId=`grow-${e.name}` height=tall\n",
+    )
+    .unwrap()
+    .encode();
+    let has_content_op = |batch: &serde_json::Value, view: u32| {
+        batch["ops"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|op| op["op"] == "content" && op["id"] == view)
+    };
+    for owner_layout in [false, true] {
+        let mut bridge = Bridge::new();
+        if owner_layout {
+            bridge.set_launch_modes(2);
+        }
+        bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+        let id = |bridge: &Bridge<StorageModule>, test: &str| {
+            let k = bridge.host.as_ref().unwrap().runner().kernel();
+            k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id
+        };
+        let open = id(&bridge, "open");
+        let len = bridge.dispatch(open, 0, 0, 0.0);
+        let opened: serde_json::Value =
+            serde_json::from_slice(bridge.output_bytes(len as usize)).unwrap();
+        let route = id(&bridge, "route-sheet");
+        let given: serde_json::Value =
+            serde_json::from_str(&covers(&mut bridge, &block(route, 390.0))).unwrap();
+        let grow = id(&bridge, "grow-sheet");
+        let len = bridge.dispatch(grow, 0, 0, 0.0);
+        let grown: serde_json::Value =
+            serde_json::from_slice(bridge.output_bytes(len as usize)).unwrap();
+        let any = has_content_op(&opened, route)
+            || has_content_op(&given, route)
+            || has_content_op(&grown, route);
+        assert_eq!(
+            any, !owner_layout,
+            "owner_layout={owner_layout}: opened={opened}, given={given}, grown={grown}"
+        );
+    }
+}
+
+#[test]
+fn fitted_step_abi_and_host_covers_unsettled_and_adopt_work_end_to_end() {
+    let plan = contract::compile(
+        "routes nav\n  home \"/\"\n  sheet \"/sheet\"\ncomponent App\n  action open\n    nav = push(nav, \"/sheet\")\n  view\n    main width=\"100%\" height=\"100%\"\n      button press=open testId=\"open\" width=60 height=20\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` navigationPresentation=(e.name == \"sheet\" ? \"modal\" : \"\") navigationDetent=(e.name == \"sheet\" ? \"fit-content\" : \"\") testId=`route-${e.name}`\n          box testId=`body-${e.name}` height=180\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let id = |bridge: &Bridge<StorageModule>, test: &str| {
+        let k = bridge.host.as_ref().unwrap().runner().kernel();
+        k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id
+    };
+    let open = id(&bridge, "open");
+    let _ = bridge.dispatch(open, 0, 0, 0.0);
+    let route = id(&bridge, "route-sheet");
+    let update = OwnerUpdate {
+        band: Some([20.0, 0.0, 34.0, 0.0]),
+        ..OwnerUpdate::default()
+    };
+    let input = fit_step_input(34.0, 390.0, 834.0, &[], &update);
+    // Step 1: reset=1 (bit 1), shown_fitted=1 (bit 0) -> flags_policy = 3.
+    bridge.input_write(&input);
+    let n1 = bridge.measure_block(route, [800.0, 800.0], [7, input.len() as u32], 3);
+    let (v1, nat1, f1, r1) = decode_fit_step(bridge.output_bytes(n1 as usize));
+    // Need = top 20 + content 180 + bottom 34 = 234; detent = 234 - below 34 = 200.
+    assert_eq!((v1, nat1, f1 & 1, r1), (200.0, 200.0, 0, 1));
+    // Step 2: same sample at candidate 200 -> fast-path hit (done=1, settled=2, fast_hit=4 -> flags=7).
+    bridge.input_write(&input);
+    let n2 = bridge.measure_block(route, [v1, 800.0], [7, input.len() as u32], 1);
+    let (v2, nat2, f2, r2) = decode_fit_step(bridge.output_bytes(n2 as usize));
+    assert_eq!((v2, nat2, f2, r2), (200.0, 200.0, 7, 1));
+
+    // Publish AtMost(834) block + OwnerUpdate + kind 33 (fit_unsettled = true) + kind 34 (fit_adopt = true).
+    let at_most_block: Vec<u8> = [
+        route,
+        4,
+        390.0_f32.to_bits(),
+        834.0_f32.to_bits(),
+        0,
+        1,
+        228,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let set_unsettled = fit_flag_record(route, 33, true);
+    let set_adopt = fit_flag_record(route, 34, true);
+    let published = covers(
+        &mut bridge,
+        &[
+            at_most_block,
+            record(route, &update.encode()),
+            set_unsettled,
+            set_adopt,
+        ]
+        .concat(),
+    );
+    assert!(published.contains("\"error\":null"), "{published}");
+    assert!(!published.contains("\"refused\""), "{published}");
+    {
+        let k = bridge.host.as_ref().unwrap().runner().kernel();
+        assert_eq!(k.safe_area_unsettled(), vec![route]);
+        assert!(!k.inside_pending(id(&bridge, "body-sheet")));
+    }
+    // Clearing unsettled via kind 33 = 0 removes the route from `safe_area_unsettled()`.
+    let clear_unsettled = fit_flag_record(route, 33, false);
+    let cleared = covers(&mut bridge, &clear_unsettled);
+    assert!(cleared.contains("\"error\":null"), "{cleared}");
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    assert!(k.safe_area_unsettled().is_empty());
+}
+
+#[test]
+fn fitted_adopt_record_applies_after_owner_update_so_readers_spend_zero_extra_rounds() {
+    // A reader inside the fitted route (`padding-top: var(--exact-safe-area-inset-top)`):
+    // stepping solves the reader in the private copy and stashes its `FitCarry`; publishing with
+    // block + OwnerUpdate + kind 34 (`fit_adopt = 1`) must adopt AFTER `update_owner` so band
+    // invalidation never wipes the carried observation inputs (0 extra observation rounds).
+    let plan = contract::compile(
+        "routes nav\n  home \"/\"\n  sheet \"/sheet\"\ncomponent App\n  action open\n    nav = push(nav, \"/sheet\")\n  view\n    main width=\"100%\" height=\"100%\"\n      button press=open testId=\"open\" width=60 height=20\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` navigationPresentation=(e.name == \"sheet\" ? \"modal\" : \"\") navigationDetent=(e.name == \"sheet\" ? \"fit-content\" : \"\") -exact-safe-area-ignore=\"container top\" testId=`route-${e.name}`\n          box testId=`reader-${e.name}` padding-top=\"var(--exact-safe-area-corners-inset-top, 0px)\"\n            box height=100\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let id = |bridge: &Bridge<StorageModule>, test: &str| {
+        let k = bridge.host.as_ref().unwrap().runner().kernel();
+        k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id
+    };
+    let open = id(&bridge, "open");
+    let _ = bridge.dispatch(open, 0, 0, 0.0);
+    let route = id(&bridge, "route-sheet");
+    let reader = id(&bridge, "reader-sheet");
+    let update = OwnerUpdate {
+        band: Some([24.0, 0.0, 34.0, 0.0]),
+        ..OwnerUpdate::default()
+    };
+    let input = fit_step_input(34.0, 390.0, 834.0, &[], &update);
+    // Step 1: x = 800 -> root ignores top so reader overlaps the 24pt band and reads 24pt top padding;
+    // need = 0 + (24 + 100) + 34 = 158; detent = 158 - below 34 = 124.
+    bridge.input_write(&input);
+    let n1 = bridge.measure_block(route, [800.0, 800.0], [7, input.len() as u32], 3);
+    let (v1, _, f1, _) = decode_fit_step(bridge.output_bytes(n1 as usize));
+    assert_eq!(
+        (v1, f1 & 1),
+        (124.0, 0),
+        "first step on reader route returns next candidate"
+    );
+    // Step 2: x = v1 -> settles (done=1, settled=2, fast_hit=0 because reader exists).
+    bridge.input_write(&input);
+    let n2 = bridge.measure_block(route, [v1, 800.0], [7, input.len() as u32], 1);
+    let (v2, _, f2, _) = decode_fit_step(bridge.output_bytes(n2 as usize));
+    assert_eq!((v2, f2), (v1, 3));
+
+    let at_most_block: Vec<u8> = [
+        route,
+        4,
+        390.0_f32.to_bits(),
+        834.0_f32.to_bits(),
+        0,
+        1,
+        228,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let set_adopt = fit_flag_record(route, 34, true);
+    let published = covers(
+        &mut bridge,
+        &[at_most_block, record(route, &update.encode()), set_adopt].concat(),
+    );
+    assert!(published.contains("\"error\":null"), "{published}");
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    assert_eq!(
+        k.observation_rounds(),
+        0,
+        "adopted carry prevents extra observation rounds after update_owner"
+    );
+    let pad_top = k.resolved_padding(k.node(reader).unwrap().key).unwrap().1;
+    assert_eq!(pad_top, 24.0);
+}
+
+#[test]
+fn scrolling_fitted_route_keeps_content_ops_under_owner_layout() {
+    let plan = contract::compile(
+        "routes nav\n  home \"/\"\n  scroll \"/scroll\"\ncomponent App\n  state tall = 900\n  action open\n    nav = push(nav, \"/scroll\")\n  action grow\n    tall = 1200\n  view\n    main width=\"100%\" height=\"100%\"\n      button press=open testId=\"open\" width=60 height=20\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` navigationPresentation=(e.name == \"scroll\" ? \"modal\" : \"\") navigationDetent=(e.name == \"scroll\" ? \"fit-content\" : \"\") height=(e.name == \"scroll\" ? \"100%\" : \"auto\") overflow-y=(e.name == \"scroll\" ? \"auto\" : \"visible\") testId=`route-${e.name}`\n          button press=grow testId=`grow-${e.name}` height=tall flex-shrink=0\n",
+    )
+    .unwrap()
+    .encode();
+    let has_content_op = |batch: &serde_json::Value, view: u32| {
+        batch["ops"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|op| op["op"] == "content" && op["id"] == view)
+    };
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let id = |bridge: &Bridge<StorageModule>, test: &str| {
+        let k = bridge.host.as_ref().unwrap().runner().kernel();
+        k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id
+    };
+    let open = id(&bridge, "open");
+    let len = bridge.dispatch(open, 0, 0, 0.0);
+    let opened: serde_json::Value =
+        serde_json::from_slice(bridge.output_bytes(len as usize)).unwrap();
+    let route = id(&bridge, "route-scroll");
+    let given: serde_json::Value =
+        serde_json::from_str(&covers(&mut bridge, &block(route, 390.0))).unwrap();
+    let grow = id(&bridge, "grow-scroll");
+    let len = bridge.dispatch(grow, 0, 0, 0.0);
+    let grown: serde_json::Value =
+        serde_json::from_slice(bridge.output_bytes(len as usize)).unwrap();
+    let content_h = |batch: &serde_json::Value, view: u32| {
+        batch["ops"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|op| op["op"] == "content" && op["id"] == view)
+            .and_then(|op| op["h"].as_f64())
+    };
+    assert!(
+        (has_content_op(&opened, route) || has_content_op(&given, route))
+            && content_h(&grown, route) == Some(1200.0),
+        "scrolling fitted route must still emit content ops under owner_layout: opened={opened}, given={given}, grown={grown}"
+    );
+}
+
+#[test]
+fn exact_view_trailer_applies_fit_unsettled_and_fit_adopt_records() {
+    let plan = contract::compile(
+        "routes nav\n  home \"/\"\n  sheet \"/sheet\"\ncomponent App\n  action open\n    nav = push(nav, \"/sheet\")\n  view\n    main width=\"100%\" height=\"100%\"\n      button press=open testId=\"open\" width=60 height=20\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` navigationPresentation=(e.name == \"sheet\" ? \"modal\" : \"\") navigationDetent=(e.name == \"sheet\" ? \"fit-content\" : \"\") -exact-safe-area-ignore=\"container top\" testId=`route-${e.name}`\n          box testId=`reader-${e.name}` padding-top=\"var(--exact-safe-area-corners-inset-top, 0px)\"\n            box height=100\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let id = |bridge: &Bridge<StorageModule>, test: &str| {
+        let k = bridge.host.as_ref().unwrap().runner().kernel();
+        k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id
+    };
+    let open = id(&bridge, "open");
+    let _ = bridge.dispatch(open, 0, 0, 0.0);
+    let route = id(&bridge, "route-sheet");
+    let update = OwnerUpdate {
+        band: Some([24.0, 0.0, 34.0, 0.0]),
+        ..OwnerUpdate::default()
+    };
+    let input = fit_step_input(34.0, 390.0, 834.0, &[], &update);
+    bridge.input_write(&input);
+    let n1 = bridge.measure_block(route, [800.0, 800.0], [7, input.len() as u32], 3);
+    let (v1, _, _, _) = decode_fit_step(bridge.output_bytes(n1 as usize));
+    bridge.input_write(&input);
+    let n2 = bridge.measure_block(route, [v1, 800.0], [7, input.len() as u32], 1);
+    let (_, _, f2, _) = decode_fit_step(bridge.output_bytes(n2 as usize));
+    assert_eq!(f2, 3);
+
+    // Send block + OwnerUpdate + kind 33 + kind 34 through `exact_view`'s trailer (mask 64).
+    let at_most_block: Vec<u8> = [
+        route,
+        4,
+        390.0_f32.to_bits(),
+        834.0_f32.to_bits(),
+        0,
+        1,
+        228,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let mut wire: Vec<u8> = [64u32]
+        .into_iter()
+        .chain([0; 9])
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    wire.extend(&at_most_block);
+    wire.extend(record(route, &update.encode()));
+    wire.extend(fit_flag_record(route, 33, true));
+    wire.extend(fit_flag_record(route, 34, true));
+    let len = bridge.input_write(&wire);
+    let len = bridge.view(len);
+    let batch = String::from_utf8_lossy(bridge.output_bytes(len as usize)).into_owned();
+    assert!(batch.contains("\"error\":null"), "{batch}");
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    assert_eq!(k.safe_area_unsettled(), vec![route]);
+    assert_eq!(k.observation_rounds(), 0);
+}
+
+#[test]
+fn refused_owner_update_preserves_fit_unsettled_and_fit_carries() {
+    let plan = contract::compile(
+        "routes nav\n  home \"/\"\n  sheet \"/sheet\"\ncomponent App\n  action open\n    nav = push(nav, \"/sheet\")\n  view\n    main width=\"100%\" height=\"100%\"\n      button press=open testId=\"open\" width=60 height=20\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` navigationPresentation=(e.name == \"sheet\" ? \"modal\" : \"\") navigationDetent=(e.name == \"sheet\" ? \"fit-content\" : \"\") -exact-safe-area-ignore=\"container top\" testId=`route-${e.name}`\n          box testId=`reader-${e.name}` padding-top=\"var(--exact-safe-area-corners-inset-top, 0px)\"\n            box height=100\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let id = |bridge: &Bridge<StorageModule>, test: &str| {
+        let k = bridge.host.as_ref().unwrap().runner().kernel();
+        k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id
+    };
+    let open = id(&bridge, "open");
+    let _ = bridge.dispatch(open, 0, 0, 0.0);
+    let route = id(&bridge, "route-sheet");
+    let update = OwnerUpdate {
+        band: Some([24.0, 0.0, 34.0, 0.0]),
+        ..OwnerUpdate::default()
+    };
+    let input = fit_step_input(34.0, 390.0, 834.0, &[], &update);
+    bridge.input_write(&input);
+    let n1 = bridge.measure_block(route, [800.0, 800.0], [7, input.len() as u32], 3);
+    let (v1, _, _, _) = decode_fit_step(bridge.output_bytes(n1 as usize));
+    bridge.input_write(&input);
+    let n2 = bridge.measure_block(route, [v1, 800.0], [7, input.len() as u32], 1);
+    assert_eq!(decode_fit_step(bridge.output_bytes(n2 as usize)).2, 3);
+
+    // Send a bad OwnerUpdate alongside kind 33 + kind 34: entire call refuses atomically,
+    // leaving `safe_area_unsettled` empty and `fit_carries[route]` intact for retry.
+    let at_most_block: Vec<u8> = [
+        route,
+        4,
+        390.0_f32.to_bits(),
+        834.0_f32.to_bits(),
+        0,
+        1,
+        228,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let bad = OwnerUpdate {
+        band: Some([f32::NAN, 0.0, 0.0, 0.0]),
+        ..OwnerUpdate::default()
+    };
+    let refused = covers(
+        &mut bridge,
+        &[
+            at_most_block.clone(),
+            record(route, &bad.encode()),
+            fit_flag_record(route, 33, true),
+            fit_flag_record(route, 34, true),
+        ]
+        .concat(),
+    );
+    assert!(refused.contains("\"refused\":true"), "{refused}");
+    assert!(bridge
+        .host
+        .as_ref()
+        .unwrap()
+        .runner()
+        .kernel()
+        .safe_area_unsettled()
+        .is_empty());
+
+    // Subsequent valid publication still has `fit_carries[route]` and adopts in 0 extra rounds.
+    let ok = covers(
+        &mut bridge,
+        &[
+            at_most_block,
+            record(route, &update.encode()),
+            fit_flag_record(route, 34, true),
+        ]
+        .concat(),
+    );
+    assert!(ok.contains("\"error\":null"), "{ok}");
+    assert_eq!(
+        bridge
+            .host
+            .as_ref()
+            .unwrap()
+            .runner()
+            .kernel()
+            .observation_rounds(),
+        0
+    );
+}
+
+#[test]
+fn malformed_policy_7_packets_return_zero_without_corrupting_fit_states() {
+    let plan = contract::compile(
+        "routes nav\n  home \"/\"\n  sheet \"/sheet\"\ncomponent App\n  action open\n    nav = push(nav, \"/sheet\")\n  view\n    main width=\"100%\" height=\"100%\"\n      button press=open testId=\"open\" width=60 height=20\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` navigationPresentation=(e.name == \"sheet\" ? \"modal\" : \"\") navigationDetent=(e.name == \"sheet\" ? \"fit-content\" : \"\") testId=`route-${e.name}`\n          box height=180\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let id = |bridge: &Bridge<StorageModule>, test: &str| {
+        let k = bridge.host.as_ref().unwrap().runner().kernel();
+        k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id
+    };
+    let open = id(&bridge, "open");
+    let _ = bridge.dispatch(open, 0, 0, 0.0);
+    let route = id(&bridge, "route-sheet");
+    let update = OwnerUpdate {
+        band: Some([20.0, 0.0, 34.0, 0.0]),
+        ..OwnerUpdate::default()
+    };
+    let valid = fit_step_input(34.0, 390.0, 834.0, &[], &update);
+    // Step 1 establishes `FitFast` in `fit_states[route]`.
+    bridge.input_write(&valid);
+    let n1 = bridge.measure_block(route, [800.0, 800.0], [7, valid.len() as u32], 3);
+    let (v1, _, f1, _) = decode_fit_step(bridge.output_bytes(n1 as usize));
+    assert_eq!((v1, f1 & 1), (200.0, 0));
+
+    // Malformed packets must return 0 without disturbing `fit_states[route]` or leaking unknown views.
+    let short = [0u8; 12];
+    bridge.input_write(&short);
+    assert_eq!(bridge.measure_block(route, [v1, 800.0], [7, 12], 1), 0);
+
+    let mut bad_policy = valid.clone();
+    bad_policy[12..16].copy_from_slice(&99u32.to_le_bytes());
+    bridge.input_write(&bad_policy);
+    assert_eq!(
+        bridge.measure_block(route, [v1, 800.0], [7, bad_policy.len() as u32], 1),
+        0
+    );
+
+    let mut overflow_covers = valid.clone();
+    overflow_covers[24..28].copy_from_slice(&1000u32.to_le_bytes());
+    bridge.input_write(&overflow_covers);
+    assert_eq!(
+        bridge.measure_block(route, [v1, 800.0], [7, overflow_covers.len() as u32], 1),
+        0
+    );
+
+    // Unknown view with `reset = 1` returns 0 and must not leak an entry into `fit_states`.
+    bridge.input_write(&valid);
+    assert_eq!(
+        bridge.measure_block(99_999, [800.0, 800.0], [7, valid.len() as u32], 3),
+        0
+    );
+    assert!(!bridge
+        .host
+        .as_ref()
+        .unwrap()
+        .fit_states
+        .contains_key(&99_999));
+
+    // Valid step 2 on `route` still hits step 1's intact `FitFast` (flags == 7).
+    bridge.input_write(&valid);
+    let n2 = bridge.measure_block(route, [v1, 800.0], [7, valid.len() as u32], 1);
+    let (v2, _, f2, _) = decode_fit_step(bridge.output_bytes(n2 as usize));
+    assert_eq!((v2, f2), (200.0, 7));
+}
+
+#[test]
+fn block_removal_and_view_destruction_clean_fit_states_carries_and_unsettled() {
+    let plan = contract::compile(
+        "routes nav\n  home \"/\"\n  sheet \"/sheet\"\ncomponent App\n  action open\n    nav = push(nav, \"/sheet\")\n  action close\n    nav = back(nav)\n  view\n    main width=\"100%\" height=\"100%\"\n      button press=open testId=\"open\" width=60 height=20\n      button press=close testId=\"close\" width=60 height=20\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` navigationPresentation=(e.name == \"sheet\" ? \"modal\" : \"\") navigationDetent=(e.name == \"sheet\" ? \"fit-content\" : \"\") testId=`route-${e.name}`\n          box height=180\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_launch_modes(2);
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let id = |bridge: &Bridge<StorageModule>, test: &str| {
+        let k = bridge.host.as_ref().unwrap().runner().kernel();
+        k.node_by_key(k.find_by_test_id(test)[0]).unwrap().id
+    };
+    let open = id(&bridge, "open");
+    let close = id(&bridge, "close");
+    let update = OwnerUpdate {
+        band: Some([20.0, 0.0, 34.0, 0.0]),
+        ..OwnerUpdate::default()
+    };
+    let input = fit_step_input(34.0, 390.0, 834.0, &[], &update);
+
+    // 1) Removing the block (kind 5) cleans `fit_states`, `fit_carries`, and `safe_area_unsettled`.
+    let _ = bridge.dispatch(open, 0, 0, 0.0);
+    let route = id(&bridge, "route-sheet");
+    bridge.input_write(&input);
+    let _ = bridge.measure_block(route, [800.0, 800.0], [7, input.len() as u32], 3);
+    let _ = covers(
+        &mut bridge,
+        &[block(route, 390.0), fit_flag_record(route, 33, true)].concat(),
+    );
+    assert_eq!(
+        bridge
+            .host
+            .as_ref()
+            .unwrap()
+            .runner()
+            .kernel()
+            .safe_area_unsettled(),
+        vec![route]
+    );
+    let remove_block: Vec<u8> = [route, 5, 0, 0, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let _ = covers(&mut bridge, &remove_block);
+    let host = bridge.host.as_ref().unwrap();
+    assert!(!host.fit_states.contains_key(&route));
+    assert!(!host.fit_carries.contains_key(&route));
+    assert!(host.runner().kernel().safe_area_unsettled().is_empty());
+
+    // 2) Destroying the route directly (without kind 5) also prunes `fit_states`, `fit_carries`, and `unsettled`.
+    bridge.input_write(&input);
+    let _ = bridge.measure_block(route, [800.0, 800.0], [7, input.len() as u32], 3);
+    let _ = covers(
+        &mut bridge,
+        &[block(route, 390.0), fit_flag_record(route, 33, true)].concat(),
+    );
+    assert!(bridge
+        .host
+        .as_ref()
+        .unwrap()
+        .fit_states
+        .contains_key(&route));
+    let _ = bridge.dispatch(close, 0, 0, 0.0);
+    let host = bridge.host.as_ref().unwrap();
+    assert!(!host.fit_states.contains_key(&route));
+    assert!(!host.fit_carries.contains_key(&route));
+    assert!(host.runner().kernel().safe_area_unsettled().is_empty());
 }

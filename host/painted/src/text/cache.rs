@@ -14,14 +14,14 @@
 //! their bytes nor paragraph size are bounded by the cold target.
 //! Paragraph costs include lazy CPU ink and stroke bands in O(1); diagnostics and
 //! maintenance run outside paint/build while its exclusive ink borrow is released.
-//! At most 256 payload-free stamp shortcuts refer to current canonical identities.
+//! At most 4096 payload-free stamp shortcuts refer to current canonical identities.
 //! They own neither text nor paragraph; revision replacement and cold eviction
 //! retire them. Their vector capacity is counted in key/owned diagnostics, not
 //! added to the existing cold-paragraph budget. Catalog replacement drops all.
 use super::{Paragraph, Run, ShapedSource, Spec};
+use exact_ink::hash::{Crc32cHasher, FxMap, FxSet};
 use exact_kernel::{ParagraphStamp, TextMetrics};
 use std::borrow::Cow;
-use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::rc::{Rc, Weak};
@@ -30,6 +30,9 @@ use std::sync::Arc;
 pub(super) const COLD_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const COLD_IDENTITIES: usize = 256;
 pub(super) const HANDOFF_IDENTITIES: usize = 64;
+/// Stamp shortcuts kept, one per owner: more than a screen's text nodes,
+/// since a frame that paints more owners than are kept finds none of them.
+pub(super) const SHORTCUTS: usize = 4096;
 
 /// Transient measured storage awaiting a paint attempt. Unique backings are
 /// counted once here, but can also belong to accepted owners/residency: do not
@@ -118,14 +121,14 @@ impl From<Option<f32>> for Width {
 // allocator reservations, font caches, or RSS. Never retain payloads/history.
 #[derive(Default)]
 struct Payloads {
-    sources: HashSet<*const super::shaping::ShapeData>,
-    hard_lines: HashSet<*const super::shaping::LineShape>,
-    flows: HashSet<*const ShapedSource>,
-    lines: HashSet<*const super::Lines>,
-    glyph_blocks: HashSet<*const super::lines::Block>,
-    baselines: HashSet<*const Vec<f32>>,
-    indexes: HashSet<*const super::ink::Index>,
-    strokes: HashSet<*const Paragraph>,
+    sources: FxSet<*const super::shaping::ShapeData>,
+    hard_lines: FxSet<*const super::shaping::LineShape>,
+    flows: FxSet<*const ShapedSource>,
+    lines: FxSet<*const super::Lines>,
+    glyph_blocks: FxSet<*const super::lines::Block>,
+    baselines: FxSet<*const Vec<f32>>,
+    indexes: FxSet<*const super::ink::Index>,
+    strokes: FxSet<*const Paragraph>,
 }
 impl Payloads {
     fn source(&mut self, source: &ShapedSource) -> usize {
@@ -215,7 +218,7 @@ struct Identity {
     id: u64,
     spec: Arc<Spec>,
     source: Option<Rc<ShapedSource>>,
-    widths: HashMap<Width, Snapshot>,
+    widths: FxMap<Width, Snapshot>,
     intrinsic: [Option<TextMetrics>; 2],
     used: u64,
 }
@@ -254,7 +257,7 @@ struct Binding {
 }
 
 pub(super) struct Cache {
-    identities: HashMap<u64, Vec<Identity>>,
+    identities: FxMap<u64, Vec<Identity>>,
     serial: u64,
     clock: u64,
     target: usize,
@@ -262,7 +265,7 @@ pub(super) struct Cache {
     handoffs: Vec<Handoff>,
     // Non-owning shortcuts, one latest metric identity per owner; no revisions.
     // By owner (a measure looks one up per call), each with its recency.
-    bindings: HashMap<exact_kernel::NodeKey, Binding>,
+    bindings: FxMap<exact_kernel::NodeKey, Binding>,
     recency: u64,
     /// What maintenance ([`Cache::maintain`]) weighs to skip the
     /// eviction walk: every entry's policy bytes, pinned or not, at the last
@@ -273,7 +276,7 @@ pub(super) struct Cache {
     unwalked: u32,
     /// What each field's value and caret prefix showed last, and earlier
     /// ones a paint still held ([`Cache::superseding`]).
-    superseded: HashMap<(u32, u8), Vec<(u64, u64)>>,
+    superseded: FxMap<(u32, u8), Vec<(u64, u64)>>,
 }
 /// New identities since the last walk after which maintenance walks.
 pub(super) const WALK_IDENTITIES: usize = 64;
@@ -299,18 +302,18 @@ pub fn deferring_eviction<T>(f: impl FnOnce() -> T) -> T {
 impl Default for Cache {
     fn default() -> Self {
         Self {
-            identities: HashMap::new(),
+            identities: FxMap::default(),
             serial: 0,
             clock: 0,
             target: COLD_BYTES,
             handoffs: Vec::new(),
-            bindings: HashMap::new(),
+            bindings: FxMap::default(),
             recency: 0,
             walked_bytes: 0,
             grown_bytes: 0,
             grown_identities: 0,
             unwalked: 0,
-            superseded: HashMap::new(),
+            superseded: FxMap::default(),
         }
     }
 }
@@ -318,7 +321,7 @@ impl Cache {
     /// A forecast can shape a new stack id before the live catalog has it.
     /// Retire only identities that used those ids when the catalog catches up.
     pub fn invalidate_families(&mut self, added: std::ops::Range<u16>) {
-        let mut removed = HashSet::new();
+        let mut removed = FxSet::default();
         self.identities.retain(|_, bucket| {
             bucket.retain(|entry| {
                 let uses = added.contains(&entry.spec.strut.family)
@@ -411,15 +414,12 @@ impl Cache {
         // alias: lookup above compares the complete metric proof. Correctness
         // falls back to exact content; this table is only a bounded accelerator.
         self.bindings.remove(&stamp.owner());
-        if self.bindings.len() == COLD_IDENTITIES {
-            let oldest = self
-                .bindings
-                .iter()
-                .min_by_key(|(_, b)| b.recency)
-                .map(|(owner, _)| *owner);
-            if let Some(owner) = oldest {
-                self.bindings.remove(&owner);
-            }
+        if self.bindings.len() == SHORTCUTS {
+            // The oldest quarter at once: a scan per bind would be quadratic
+            // in a frame's binds.
+            let mut ages: Vec<u64> = self.bindings.values().map(|b| b.recency).collect();
+            let cut = *ages.select_nth_unstable(SHORTCUTS / 4 - 1).1;
+            self.bindings.retain(|_, b| b.recency > cut);
         }
         self.push_binding(stamp, key);
     }
@@ -473,7 +473,7 @@ impl Cache {
             cold_target_reference_bytes: self.target,
             ..HandoffResidency::default()
         };
-        let mut unique = HashSet::new();
+        let mut unique = FxSet::default();
         let mut payloads = Payloads::default();
         for h in &self.handoffs {
             if unique.insert(Rc::as_ptr(&h.paragraph)) {
@@ -523,7 +523,7 @@ impl Cache {
                 other => other.as_ref().clone(),
             }),
             source: None,
-            widths: HashMap::new(),
+            widths: FxMap::default(),
             intrinsic: [None; 2],
             used: self.clock,
         });
@@ -661,13 +661,13 @@ impl Cache {
     ) -> RetiringResidency {
         // Diagnostic-only scan. Pointer sets neither retain a catalog nor add a
         // persistent owner/history index, and no Rc upgrade changes pin counts.
-        let current: HashSet<_> = self
+        let current: FxSet<_> = self
             .identities
             .values()
             .flatten()
             .flat_map(|e| e.widths.values().map(|s| s.weak.as_ptr()))
             .collect();
-        let mut seen = HashSet::new();
+        let mut seen = FxSet::default();
         let mut payloads = Payloads::default();
         for entry in self.identities.values().flatten() {
             if let Some(source) = &entry.source {
@@ -1033,7 +1033,7 @@ impl Cache {
 }
 
 fn fingerprint(spec: &Spec) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = Crc32cHasher::new();
     std::mem::discriminant(&spec.align).hash(&mut h);
     std::mem::discriminant(&spec.overflow_wrap).hash(&mut h);
     std::mem::discriminant(&spec.white_space).hash(&mut h);
@@ -1069,6 +1069,10 @@ fn fingerprint(spec: &Spec) -> u64 {
         run.href.hash(&mut h);
         run.edges.start.to_bits().hash(&mut h);
         run.edges.end.to_bits().hash(&mut h);
+        run.clone_edges.start.to_bits().hash(&mut h);
+        run.clone_edges.end.to_bits().hash(&mut h);
+        run.clone_edges.join_start.to_bits().hash(&mut h);
+        run.clone_edges.join_end.to_bits().hash(&mut h);
         if let Some(b) = run.inline {
             for v in [b.width, b.height, b.shift] {
                 v.to_bits().hash(&mut h);
@@ -1126,6 +1130,7 @@ pub(super) fn same_run_style(a: &super::Run, b: &super::Run) -> bool {
         && a.bold_text == b.bold_text
         && a.inline == b.inline
         && a.edges == b.edges
+        && a.clone_edges == b.clone_edges
 }
 
 pub(super) fn capacities(paragraph: &Paragraph) -> usize {

@@ -323,6 +323,41 @@ final class NativeButtonsIOSTests: XCTestCase {
         try XCTUnwrap(p.controls.controls[id] as? NativeButtonIOS)
     }
 
+    /// A control's own action that assigns what its `value` reads shows the
+    /// committed value: the runner writes `value` in that action's batch,
+    /// the value it had included (LLP 1069.001 D4). An action that writes
+    /// nothing leaves the choice.
+    func testAControlShowsTheValueItsOwnActionCommitted() throws {
+        func control(_ id: Int, _ type: String, _ value: String, y: Double) -> [[String: Any]] {
+            [["op": "create", "id": id, "kind": "control", "props": ["type": type, "value": value], "handlers": ["input", "change"], "style": [:]],
+             ["op": "frame", "id": id, "x": 0.0, "y": y, "w": 200.0, "h": 34.0]]
+        }
+        let bound: [UInt32: String] = [10: "2026-11-25", 11: "40", 12: "a"]
+        let p = presenter(box(1) + control(10, "date", "2026-11-25", y: 0) + control(11, "range", "40", y: 40) + control(12, "select", "a", y: 80)
+                          + [["op": "children", "id": 1, "ids": [10, 11, 12]], ["op": "roots", "ids": [1]]],
+                          options: SelectMenu(options: [.init(value: "a", label: "Alpha", disabled: false), .init(value: "b", label: "Beta", disabled: false)], chosen: 0))
+        var commits = false
+        p.onControlValue = { id, _, _, _ in
+            if commits { p.apply(wireBatch([["op": "props", "id": Int(id), "set": ["value": bound[id] ?? ""]]])) }
+        }
+        let choices: [(UInt32, String)] = [(10, "2026-12-01"), (11, "41"), (12, "b")]
+        for (id, choice) in choices {
+            let reply = try XCTUnwrap(p.controls.type(try XCTUnwrap(p.views[id]), choice))
+            XCTAssertEqual(reply["value"] as? String, choice, "an action that writes nothing: \(reply)")
+        }
+        commits = true
+        for (id, choice) in choices {
+            let reply = try XCTUnwrap(p.controls.type(try XCTUnwrap(p.views[id]), choice))
+            XCTAssertEqual(reply["value"] as? String, bound[id], "\(reply)")
+        }
+        XCTAssertEqual((p.controls.controls[12] as? UIButton)?.currentTitle, "Alpha")
+        let slider = try XCTUnwrap(p.controls.controls[11] as? RangeSlider)
+        XCTAssertEqual(slider.value, 40)
+        slider.value = 55
+        p.controls.rangeMoved(slider)
+        XCTAssertEqual(slider.value, 40, "a moved thumb too")
+    }
+
     /// b6 review B7: a cleared date reads as no date until a value is
     /// applied or chosen, as the Mac's `DateField.empty`; a `UIDatePicker`
     /// always holds some date, so the picker records it.
@@ -333,6 +368,7 @@ final class NativeButtonsIOSTests: XCTestCase {
         XCTAssertEqual(p.controls.valueObservation(picker)?["value"] as? String, "2026-06-01")
         let cleared = try XCTUnwrap(p.controls.type(node, ""))
         XCTAssertNil(cleared["error"], "\(cleared)")
+        XCTAssertEqual(cleared["value"] as? String, "", "the reply is what the picker shows, though no action wrote the bound value")
         XCTAssertEqual(p.controls.valueObservation(picker)?["value"] as? String, "", "cleared reads empty")
         XCTAssertNotNil(p.controls.type(node, "2026-07-04"))
         XCTAssertEqual(p.controls.valueObservation(picker)?["value"] as? String, "2026-07-04")
@@ -1136,6 +1172,37 @@ final class NativeButtonsIOSTests: XCTestCase {
         XCTAssertFalse(fade.isGlass)
         XCTAssertNil(node.glassSlot)
         XCTAssertTrue(fade.superview === node)
+    }
+
+    /// LLP 1053.000.000 D4: a fade on a glass button, or on a box between it
+    /// and its group, isolates it in the batch that carries the fade, and the
+    /// batch that ends the fade joins it again. The batch is presentation
+    /// alone, without the control reads a runtime's batch carries and with
+    /// them, or it restyles a node too.
+    func testAFadeOnAGlassButtonsPathIsolatesItInAnyBatch() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Liquid Glass is iOS 26") }
+        let faces: [UInt32: ButtonFace] = [2: face("Lock", style: "glass", ios: "glass"), 4: face("Fade", style: "glass", ios: "glass")]
+        let p = presenter(box(1, ["glassGroup": "24"]) + native(2, x: 130) + box(3, w: 120) + native(4)
+                          + [["op": "children", "id": 3, "ids": [4]], ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]]], faces: faces)
+        let slot = try XCTUnwrap(p.views[4]?.glassSlot), neighbour = try XCTUnwrap(p.views[2]?.glassSlot)
+        XCTAssertFalse(slot.isolates, "joined")
+        let restyle: [String: Any] = ["op": "style", "id": 1, "style": ["text_color": [0, 0, 0, 255]]]
+        let kinds: [(name: String, others: [[String: Any]], runtime: Bool)] = [
+            ("presentation alone", [], false), ("a runtime's presentation alone", [], true), ("with a restyle", [restyle], false)]
+        for (faded, name) in [(4, "the button"), (3, "the box above it")] {
+            for (kind, others, runtime) in kinds {
+                func fade(_ opacity: Double) {
+                    var batch = wireBatch([["op": "present", "id": faded, "property": "opacity", "x": opacity, "y": 0.0, "w": 0.0, "h": 0.0]] + others)
+                    if runtime { batch.controlReads = [:] }
+                    p.apply(batch)
+                }
+                fade(0.3)
+                XCTAssertTrue(slot.isolates, "\(name) fades, \(kind): isolated")
+                XCTAssertFalse(neighbour.isolates, "\(name) fades, \(kind): its neighbour stays joined")
+                fade(1)
+                XCTAssertFalse(slot.isolates, "\(name) at full opacity, \(kind): joined")
+            }
+        }
     }
 
     func testALeavingButtonKeepsItsControlUntilItsExitEnds() throws {

@@ -68,6 +68,12 @@ pub struct RareStyle<S: CheapCloneStr = DefaultCheapStr> {
     pub bar_regions: [Option<[f32; 3]>; 4],
     /// EXACT PATCH 81: whether this bar lies on its parent's region on its edge (`bar_regions`).
     pub bar_region: bool,
+    /// EXACT PATCH 83 (LLP 1083.001): whether this node establishes a CSS containing block for
+    /// `position: fixed` descendants (transform, filter, backdrop-filter, perspective).
+    pub fixed_cb: bool,
+    /// EXACT PATCH 83 (LLP 1083.001): on a content-fitting host block root, whether each axis
+    /// sizes its `position: fixed` containing block to the laid-out border box (capped by the offer).
+    pub fixed_viewport_fit: [bool; 2],
     /// Keeps the custom identifier type when grid layout is disabled.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub dummy: core::marker::PhantomData<S>,
@@ -117,6 +123,10 @@ pub struct RareStyle<S: CheapCloneStr = DefaultCheapStr> {
     /// EXACT PATCH 27: a multi-column container's columns
     #[cfg(feature = "block_layout")]
     pub multicol: Option<Multicol>,
+    /// EXACT PATCH 97: the least the box's content box is on each axis, whatever its
+    /// `box_sizing`, beside its `min_size`: the size of a control a host draws in the box in
+    /// place of its children.
+    pub content_min_size: Size<Option<f32>>,
 }
 
 impl<S: CheapCloneStr> RareStyle<S> {
@@ -140,6 +150,8 @@ impl<S: CheapCloneStr> RareStyle<S> {
         bar_scrollport: false,
         bar_regions: [None; 4],
         bar_region: false,
+        fixed_cb: false,
+        fixed_viewport_fit: [false; 2],
         dummy: core::marker::PhantomData,
         #[cfg(all(feature = "calc", any(feature = "alloc", feature = "std")))]
         calc_owners: crate::sys::Vec::new(),
@@ -166,6 +178,7 @@ impl<S: CheapCloneStr> RareStyle<S> {
         grid_column: Line { start: GridPlacement::<S>::Auto, end: GridPlacement::<S>::Auto },
         #[cfg(feature = "block_layout")]
         multicol: None,
+        content_min_size: Size::NONE,
     };
 
     #[cfg(any(feature = "alloc", feature = "std"))]

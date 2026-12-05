@@ -574,7 +574,7 @@ fn a_kept_module_is_taken_only_by_a_checkout_of_the_same_bytes() {
 import assert from 'node:assert/strict';
 import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, utimesSync, readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {resolve} from 'node:path';
+import {dirname, resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {keptModules} from './host/apple/modules.mjs';
 const run = mkdtempSync(resolve(tmpdir(), 'exact-kept-modules-')), home = resolve(run, 'home');
@@ -594,11 +594,13 @@ const checkout = (name, source = 'pub fn draw() {}\n') => {
 // What Cargo leaves after compiling the module there: the dylib, its dep-info, a build script's output.
 const compiled = (root, bytes) => {
   const moduleTarget = resolve(root, 'target/apple-modules'), lib = resolve(moduleTarget, 'aarch64-apple-darwin/host-dev');
-  mkdirSync(resolve(lib, 'build/dep-1/out'), {recursive:true});
-  writeFileSync(resolve(lib, 'build/dep-1/output'), 'cargo:rerun-if-env-changed=DEP_FLAVOR\n');
-  writeFileSync(resolve(lib, 'build/dep-1/out/made.rs'), '');
+  const unit = resolve(lib, 'build/dep/0000000000000001'), generated = resolve(unit, 'out/made.rs');
+  mkdirSync(dirname(generated), {recursive:true});
+  mkdirSync(resolve(unit, 'run'), {recursive:true});
+  writeFileSync(resolve(unit, 'run/stdout'), 'cargo:rerun-if-env-changed=DEP_FLAVOR\n');
+  writeFileSync(generated, '');
   writeFileSync(resolve(lib, 'libexact_canvas_vello.dylib'), bytes);
-  writeFileSync(resolve(lib, 'libexact_canvas_vello.d'), `${resolve(lib, 'libexact_canvas_vello.dylib')}: ${resolve(root, 'canvas/src/lib.rs')} ${resolve(root, 'canvas/shaders')} ${resolve(lib, 'build/dep-1/out/made.rs')}\n`);
+  writeFileSync(resolve(lib, 'libexact_canvas_vello.d'), `${resolve(lib, 'libexact_canvas_vello.dylib')}: ${resolve(root, 'canvas/src/lib.rs')} ${resolve(root, 'canvas/shaders')} ${generated}\n`);
 };
 const kept = (root, env = {}) => keptModules({root, moduleTarget: resolve(root, 'target/apple-modules'), target: 'aarch64-apple-darwin', profile: 'host-dev',
   env: {HOME: home, PATH: process.env.PATH, MACOSX_DEPLOYMENT_TARGET: '14.0', ...env}, sdk: resolve(run, 'no-sdk'), metal: 'metal 1'});
@@ -666,7 +668,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, utimesSync, readdirSync, statSync, realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {resolve, dirname} from 'node:path';
-import {keptCrates, registryPackages} from './host/apple/crates.mjs';
+import {keptCrates, keptStoreDir, registryPackages} from './scripts/kept-crates.mjs';
 const run = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-kept-crates-'))), home = resolve(run, 'home');
 const put = (file, text, at) => { mkdirSync(dirname(file), {recursive:true}); writeFileSync(file, text); if (at) utimesSync(file, at, at); };
 const lock = resolve(run, 'Cargo.lock');
@@ -682,61 +684,67 @@ const TRIPLE = 'aarch64-apple-darwin/host-dev', HOST = 'host-dev', then = new Da
 // What Cargo leaves for one compiled unit: its fingerprint, its files, rustc's dep-info naming the target directory.
 // rustc's dep-info names itself first, then the unit's other outputs.
 const depInfo = (file, outputs, source) => [file, ...outputs].map(output => `${output}: ${source}\n`).join('\n');
-const unit = (target, dir, pkg, hash, build = false) => {
-  const at = resolve(target, dir), lib = pkg.replaceAll('-', '_');
-  put(resolve(at, '.fingerprint', `${pkg}-${hash}`, `lib-${lib}`), hash, then);
-  put(resolve(at, 'deps', `lib${lib}-${hash}.rlib`), `${pkg} compiled in ${target}`, then);
-  const deps = resolve(at, 'deps', `${lib}-${hash}.d`);
-  put(deps, depInfo(deps, [`${at}/deps/lib${lib}-${hash}.rlib`], `/registry/${pkg}/src/lib.rs`), then);
-  if (build) {
-    const script = resolve(at, 'build', `${pkg}-${hash}`, `build_script_build-${hash}`);
-    put(resolve(at, 'build', `${pkg}-${hash}`, 'output'), 'cargo:rustc-cfg=x\n', then);
-    put(`${script}.d`, depInfo(`${script}.d`, [script], `/registry/${pkg}/build.rs`), then);
-  }
+const unit = (target, dir, pkg, hash) => {
+  const at = resolve(target, dir, 'build', pkg, hash), lib = pkg.replaceAll('-', '_');
+  put(resolve(at, 'fingerprint', `lib-${lib}`), hash, then);
+  const artifact = resolve(at, 'out', `lib${lib}-${hash}.rlib`), dep = resolve(at, 'out', `${lib}-${hash}.d`);
+  put(artifact, `${pkg} compiled in ${target}`, then);
+  put(dep, depInfo(dep, [artifact], `/registry/${pkg}/src/lib.rs`), then);
 };
 const A = '0'.repeat(15), kept = (lockFile = lock) => keptCrates({root: run, env: {HOME: home, RUSTUP_TOOLCHAIN: '1.0.0'}, profile: 'host-dev'});
-const store = resolve(home, '.cache/exact/apple-crates/1.0.0-host-dev/app'), generations = () => existsSync(store) ? readdirSync(store).filter(n => n.startsWith('gen-')).sort() : [];
-const units = (target, dir) => existsSync(resolve(target, dir, '.fingerprint')) ? readdirSync(resolve(target, dir, '.fingerprint')).sort() : [];
+const store = resolve(keptStoreDir({env: {HOME: home}, channel: '1.0.0', profile: 'host-dev'}), 'app'), generations = () => existsSync(store) ? readdirSync(store).filter(n => n.startsWith('gen-')).sort() : [];
+const units = (target, dir) => {
+  const build = resolve(target, dir, 'build');
+  return readdirSync(build).flatMap(pkg => readdirSync(resolve(build, pkg)).map(hash => `${pkg}/${hash}`)).sort();
+};
 try {
   // The first directory to build makes the first generation: its registry units, not its own crates nor what stands on them.
   const first = resolve(run, 'first/target');
   kept().take(first, 'app'); assert.ok(!existsSync(first), 'nothing is kept yet');
-  for (const [dir, pkg, hash, build] of [[TRIPLE, 'plain', A + '1', true], [TRIPLE, 'over-plain', A + '2'], [TRIPLE, 'kernel', A + '3'], [TRIPLE, 'over-path', A + '4'], [TRIPLE, 'vendored', A + '5'], [HOST, 'plain', A + '6', true]]) unit(first, dir, pkg, hash, build);
+  for (const [dir, pkg, hash] of [[TRIPLE, 'plain', A + '1'], [TRIPLE, 'over-plain', A + '2'], [TRIPLE, 'kernel', A + '3'], [TRIPLE, 'over-path', A + '4'], [TRIPLE, 'vendored', A + '5'], [HOST, 'plain', A + '6']]) unit(first, dir, pkg, hash);
+  const lib = `build/plain/${A}1/out`, script = `build/plain/${A}0/out/build_script_build`;
+  const compiled = resolve(first, TRIPLE, script);
+  put(resolve(first, TRIPLE, `build/plain/${A}0/fingerprint/build-script-build-script-build`), A + '0', then);
+  put(compiled, 'compiled build script', then);
+  put(`${compiled}.d`, depInfo(`${compiled}.d`, [compiled], '/registry/plain/build.rs'), then);
+  const depFiles = [`${lib}/plain-${A}1.d`, `${script}.d`];
   kept().keep(first, 'app', lock);
   assert.equal(generations().length, 1);
   const one = resolve(store, generations()[0]);
-  assert.deepEqual(units(one, TRIPLE), [`over-plain-${A}2`, `plain-${A}1`]); assert.deepEqual(units(one, HOST), [`plain-${A}6`]);
-  assert.deepEqual(readdirSync(resolve(one, TRIPLE, 'deps')).sort(), [`libover_plain-${A}2.rlib`, `libplain-${A}1.rlib`, `over_plain-${A}2.d`, `plain-${A}1.d`]);
-  for (const file of [`deps/plain-${A}1.d`, `build/plain-${A}1/build_script_build-${A}1.d`]) assert.ok(readFileSync(resolve(one, TRIPLE, file), 'utf8').startsWith('@exact-target@/aarch64-apple-darwin/host-dev/'), file);
+  assert.deepEqual(units(one, TRIPLE), [`over-plain/${A}2`, `plain/${A}0`, `plain/${A}1`]); assert.deepEqual(units(one, HOST), [`plain/${A}6`]);
+  assert.deepEqual(readdirSync(resolve(one, TRIPLE, lib)).sort(), [`libplain-${A}1.rlib`, `plain-${A}1.d`]);
+  for (const file of depFiles) assert.ok(readFileSync(resolve(one, TRIPLE, file), 'utf8').startsWith('@exact-target@/aarch64-apple-darwin/host-dev/'), file);
   kept().keep(first, 'app', lock); assert.equal(generations().length, 1, 'nothing new, no new generation');
   // A directory that has compiled nothing starts with that generation: its files, their times, and dep-info naming this directory.
   const second = resolve(run, 'second/target');
   kept().take(second, 'app');
   assert.deepEqual(units(second, TRIPLE), units(one, TRIPLE)); assert.deepEqual(units(second, HOST), units(one, HOST));
-  assert.equal(readFileSync(resolve(second, TRIPLE, 'deps', `libplain-${A}1.rlib`), 'utf8'), `plain compiled in ${first}`);
-  for (const file of [`deps/plain-${A}1.d`, `build/plain-${A}1/build_script_build-${A}1.d`]) {
+  const artifact = resolve(second, TRIPLE, lib, `libplain-${A}1.rlib`);
+  assert.equal(readFileSync(artifact, 'utf8'), `plain compiled in ${first}`);
+  for (const file of depFiles) {
     assert.ok(readFileSync(resolve(second, TRIPLE, file), 'utf8').startsWith(`${second}/aarch64-apple-darwin/host-dev/`), file);
     assert.equal(Math.round(statSync(resolve(second, TRIPLE, file)).mtimeMs), Math.round(statSync(resolve(first, TRIPLE, file)).mtimeMs), `${file} keeps its time`);
   }
-  assert.equal(Math.round(statSync(resolve(second, TRIPLE, 'deps', `libplain-${A}1.rlib`)).mtimeMs), then.getTime());
+  assert.equal(Math.round(statSync(artifact).mtimeMs), then.getTime());
+  assert.notEqual(statSync(artifact).ino, statSync(resolve(one, TRIPLE, lib, `libplain-${A}1.rlib`)).ino, 'restored artifacts have independent inodes');
   // One that has compiled is left alone, and one that compiled apart from every generation adds nothing to them.
   const apart = resolve(run, 'apart/target');
   unit(apart, HOST, 'plain', A + '7'); unit(apart, TRIPLE, 'over-plain', A + '8');
-  kept().take(apart, 'app'); assert.deepEqual(units(apart, TRIPLE), [`over-plain-${A}8`]);
+  kept().take(apart, 'app'); assert.deepEqual(units(apart, TRIPLE), [`over-plain/${A}8`]);
   kept().keep(apart, 'app', lock); assert.equal(generations().length, 1);
   // One that took a generation and compiled a new registry unit makes the next: everything it has, taken or compiled.
   unit(second, TRIPLE, 'over-plain', A + '9'); unit(second, TRIPLE, 'kernel', A + 'a');
   kept().keep(second, 'app', lock);
   assert.equal(generations().length, 2);
   const two = resolve(store, generations()[1]);
-  assert.deepEqual(units(two, TRIPLE), [`over-plain-${A}2`, `over-plain-${A}9`, `plain-${A}1`]);
-  assert.ok(readFileSync(resolve(two, TRIPLE, 'deps', `plain-${A}1.d`), 'utf8').startsWith('@exact-target@/'));
+  assert.deepEqual(units(two, TRIPLE), [`over-plain/${A}2`, `over-plain/${A}9`, `plain/${A}0`, `plain/${A}1`]);
+  assert.ok(readFileSync(resolve(two, TRIPLE, depFiles[0]), 'utf8').startsWith('@exact-target@/'));
   // A unit it took is carried on even where its own lock no longer names the package.
   const other = resolve(run, 'other.lock'); put(other, '[[package]]\nname = "plain"\nversion = "1.0.0"\nsource = "registry+x"\n');
   const third = resolve(run, 'third/target');
   kept().take(third, 'app'); unit(third, TRIPLE, 'plain', A + 'b');
   kept().keep(third, 'app', other);
-  assert.deepEqual(units(resolve(store, generations().at(-1)), TRIPLE), [`over-plain-${A}2`, `over-plain-${A}9`, `plain-${A}1`, `plain-${A}b`]);
+  assert.deepEqual(units(resolve(store, generations().at(-1)), TRIPLE), [`over-plain/${A}2`, `over-plain/${A}9`, `plain/${A}0`, `plain/${A}1`, `plain/${A}b`]);
   // Two generations stay: the newest, and the one a build may still be cloning.
   assert.equal(generations().length, 2); assert.ok(!existsSync(one));
 } finally { rmSync(run,{recursive:true,force:true}); }
@@ -821,7 +829,7 @@ fn inline_image_labels_follow_their_own_computed_visibility() {
       button "Show" testId="show" press=show
       text testId="paragraph" visibility=visibility
         image "symbol:star" aria-label="Inherited" testId="inherited" width=16 height=16
-        image "symbol:star" aria-label="Shown" testId="shown" width=16 height=16 visibility="visible"
+        image "symbol:star" aria-label="Shown" aria-hidden=true testId="shown" width=16 height=16 visibility="visible"
       text testId="own"
         image "symbol:star" aria-label="Own" testId="image" width=16 height=16 visibility=visibility
 "#,
@@ -835,11 +843,10 @@ fn inline_image_labels_follow_their_own_computed_visibility() {
         800.0,
     )
     .unwrap();
-    let check = |batch: &str, hidden: bool| {
+    let check = |batch: &str, hidden: bool, creating: bool| {
         let batch: serde_json::Value = serde_json::from_str(batch).unwrap();
-        let runs: Vec<_> = batch["ops"]
-            .as_array()
-            .unwrap()
+        let ops = batch["ops"].as_array().unwrap();
+        let runs: Vec<_> = ops
             .iter()
             .filter(|op| op["op"] == "paragraph")
             .flat_map(|op| op["runs"].as_array().unwrap())
@@ -854,12 +861,26 @@ fn inline_image_labels_follow_their_own_computed_visibility() {
                 hidden && name != "shown",
                 "{name}: {batch}"
             );
+            assert_eq!(
+                run["props"]
+                    .get("accessibilityElementsHidden")
+                    .and_then(serde_json::Value::as_str),
+                (name == "shown").then_some("true"),
+                "{name}: only an authored `aria-hidden` marks the run: {batch}"
+            );
+            if creating {
+                let image = ops
+                    .iter()
+                    .find(|op| op["op"] == "create" && op["id"] == run["id"])
+                    .unwrap();
+                assert_eq!(image["props"]["accessibilityElementsHidden"], "true");
+            }
         }
     };
-    check(&first, false);
+    check(&first, false, true);
     for (action, hidden) in [("hide", true), ("collapse", true), ("show", false)] {
         let batch = host.dispatch(view(&host, action), Event::Press);
-        check(&batch, hidden);
+        check(&batch, hidden, false);
     }
 }
 

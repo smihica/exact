@@ -1,6 +1,27 @@
 //! Authored tests: a `test` block and its steps (LLP 1017 P7).
 use crate::{Expr, Span, TapForm};
 
+/// One entry in a drag leg's `during` clause: a plain read or clock op, or a
+/// single-reply expectation checked against its waypoint's recorded reply after
+/// the gesture lifts (LLP 1080.000 §11 AR6).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DuringOp {
+    /// A quoted read or clock op (`tree`, `layout`, `state`, `logs`, `screenshot`, `clock`).
+    Read(String),
+    /// A single-reply expectation (`ExpectState`, `ExpectTree`, or `ExpectText`).
+    Expect(Box<Step>),
+}
+
+impl DuringOp {
+    /// The span of a checkpoint expectation, or `None` for a plain read or clock op.
+    pub fn expect_span(&self) -> Option<Span> {
+        match self {
+            Self::Read(_) => None,
+            Self::Expect(step) => Some(step.span()),
+        }
+    }
+}
+
 /// A drag's `then dx dy [over ms] [hold ms] [during "op" …]`: a further leg
 /// of the same contact, from where the one before ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,8 +34,8 @@ pub struct DragLeg {
     pub over: Option<f64>,
     /// Milliseconds held after the move.
     pub hold: Option<f64>,
-    /// Quoted reads or `clock`, after the move and before the hold.
-    pub during: Vec<String>,
+    /// Quoted reads, `clock`, or checkpoint expectations, after the move and before the hold.
+    pub during: Vec<DuringOp>,
 }
 
 /// The comparison in an authored `expect state` step.
@@ -111,6 +132,8 @@ pub enum Step {
         target: String,
         /// Which input: a press, unless the step names another.
         form: TapForm,
+        /// An explicit point in CSS pixels from the target's top-left corner.
+        at: Option<(f64, f64)>,
         /// `modifiers "Shift+Meta"`: the keys held through a press (empty
         /// for none; gallery F20).
         modifiers: String,
@@ -149,7 +172,7 @@ pub enum Step {
         hold: Option<f64>,
         /// Quoted ops run while the finger is down, after the move, before
         /// the hold. Empty when the step names none.
-        during: Vec<String>,
+        during: Vec<DuringOp>,
         /// `modifiers "Shift+Meta"`: the keys held from the press to the lift
         /// (empty for none).
         modifiers: String,
@@ -217,6 +240,14 @@ pub enum Step {
         /// Where.
         span: Span,
     },
+    /// `prefer platform <name>`: launch-only override of `exactPage().platform`
+    /// and `formatShortcut()`'s keyboard notation.
+    PreferPlatform {
+        /// One of the runner's ten `Platform::name()` values.
+        platform: String,
+        /// Where.
+        span: Span,
+    },
     /// `before data` skips the initial `clock data` wait. A native app runs
     /// on real time before the driver connects; the web uses the agent's.
     BeforeData {
@@ -232,6 +263,19 @@ pub enum Step {
         /// What a matching fetch's URL starts with.
         prefix: String,
         /// How many matching fetches fail; `None`, every one until `pass`.
+        times: Option<u32>,
+        /// Where.
+        span: Span,
+    },
+    /// `fail source <name> ["<message>"] [times N]`: every later query or
+    /// mutation against the named source fails at the runner / web-js source
+    /// boundary with `code: "error"`, or the next `times` of them.
+    FailSource {
+        /// The source name as the app's resources and sends name it.
+        source: String,
+        /// Optional error message (`None` uses the driver default).
+        message: Option<String>,
+        /// How many matching calls fail; `None`, every one until `pass source`.
         times: Option<u32>,
         /// Where.
         span: Span,
@@ -274,6 +318,34 @@ pub enum Step {
     PassFetch {
         /// The prefix a `fail fetch` armed.
         prefix: String,
+        /// Where.
+        span: Span,
+    },
+    /// `hold fetch "<prefix>" [method <M>]` (LLP 1158.000): park admitted
+    /// matching fetches before transport until `release fetch` or deadline.
+    HoldFetch {
+        /// What a matching fetch's URL starts with.
+        prefix: String,
+        /// An explicit HTTP method restricts the hold to that method.
+        method: Option<String>,
+        /// Where.
+        span: Span,
+    },
+    /// `release fetch "<prefix>" [method <M>]` (LLP 1158.000): disarm matching
+    /// hold rule(s) and dispatch matching parked fetches against the current
+    /// fault table.
+    ReleaseFetch {
+        /// The prefix to disarm and release.
+        prefix: String,
+        /// An explicit HTTP method restricts the release to that method.
+        method: Option<String>,
+        /// Where.
+        span: Span,
+    },
+    /// `pass source <name>`: the source stops failing.
+    PassSource {
+        /// The source name a `fail source` armed.
+        source: String,
         /// Where.
         span: Span,
     },
@@ -417,6 +489,24 @@ pub enum Step {
         /// Where.
         span: Span,
     },
+    /// `tap listed <state> "<key>" [kind <kind>] [<choice>]`: tap a live entry
+    /// listed by a package's `substitute.list` (for example `globalShortcuts`,
+    /// `notifications`, `alarms`, `geofences`, `backgroundSync`, or `calls`) by
+    /// resolving its runtime `ref` from `state.<state>` (#2454).
+    TapListed {
+        /// The `state` list name declared by the package (e.g. `globalShortcuts`).
+        state: String,
+        /// The entry's key value (matching the package's `list.key` field).
+        key: String,
+        /// Optional `kind` discriminator when a state list holds multiple kinds (e.g. `sync`, `periodicsync`).
+        kind: Option<String>,
+        /// Optional tap choice or edge (e.g. `down`, `up`, `stop`, `snooze`, `answer`, or a notification action).
+        choice: Option<String>,
+        /// The package's declared `list.key` field name, resolved when compiled with the app.
+        key_field: Option<String>,
+        /// Where.
+        span: Span,
+    },
     /// `type "testId" copy`, `… cut`, `… paste "text"`: the clipboard's
     /// event at the node, a paste carrying `text` as the clipboard's.
     Clipboard {
@@ -549,8 +639,9 @@ pub enum Step {
         span: Span,
     },
     /// `expect text "testId" == "value"`: the node's text — its `text` prop,
-    /// else its descendants' text in order (the web's `textContent`), else a
-    /// field's value.
+    /// followed by its runs' when it is a `text` that holds them, else its
+    /// descendants' text in order (the web's `textContent`), else a field's
+    /// value.
     ExpectText {
         /// The node, by `testId`.
         target: String,
@@ -580,6 +671,33 @@ pub enum Step {
         /// Where.
         span: Span,
     },
+    /// `session settings`: the later steps go to the session that label
+    /// names, a Mac window's name (`main`, a link's `target`, `window-<n>`)
+    /// or a sample host's pane, as the driver's `session` does.
+    Session {
+        /// The session's label.
+        label: String,
+        /// Where.
+        span: Span,
+    },
+    /// `keyboard height <points|clear>` (LLP 1039 D11): set a synthetic resting
+    /// keyboard overlap in logical points (0 or more), or clear it back to the
+    /// host's own keyboard geometry.
+    KeyboardHeight {
+        /// Synthetic overlap in logical points, or `None` to clear.
+        points: Option<f64>,
+        /// Where.
+        span: Span,
+    },
+    /// `await keyboard overlap` / `await keyboard no overlap` (LLP 1039 D11):
+    /// wait on iOS simulator or Android API 31+ for the current generation's
+    /// accepted resting overlap to be > 0 or == 0.
+    AwaitKeyboard {
+        /// `true` for `overlap` (> 0), `false` for `no overlap` (== 0).
+        overlap: bool,
+        /// Where.
+        span: Span,
+    },
     /// `expect state name <comparison> <operand>`: a slot, derive, or resource from the
     /// `state` reply, or a field of one (`name.field.field`, feed F10), or a
     /// list index (`rows.0`, drums R7).
@@ -589,6 +707,23 @@ pub enum Step {
         /// The comparison.
         comparison: StateComparison,
         /// A literal or another state path.
+        value: StateOperand,
+        /// Where.
+        span: Span,
+    },
+    /// `expect sent <source>[.<path>] <comparison> <operand>` or
+    /// `expect sent <source> times <comparison> <operand>`: the last arguments
+    /// sent to a mutation source, or how many times it was sent (#2458).
+    ExpectSent {
+        /// The source name (e.g. `save` or `photos.addToPhotoLibrary`).
+        source: String,
+        /// Dot-separated path into the last argument list (e.g. `""`, `"0"`, `"0.path"`).
+        path: String,
+        /// Whether this step compares the send count (`times`) instead of the last arguments.
+        times: bool,
+        /// The comparison.
+        comparison: StateComparison,
+        /// A literal or a state path.
         value: StateOperand,
         /// Where.
         span: Span,

@@ -6,6 +6,13 @@ use super::{
 };
 use exact_plan::EventKind;
 
+pub(super) fn first_prop<S: Source>(src: &S, roots: &[ViewId], id: PropId) -> Option<String> {
+    roots
+        .first()
+        .and_then(|root| src.facts(*root))
+        .and_then(|n| n.props.str(id).map(str::to_owned))
+}
+
 /// The image selected for a JavaScript page's preload and fetch priority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeroImage {
@@ -55,6 +62,7 @@ impl Before {
         roots: &[ViewId],
         handlers: &SortedMap<ViewId, Vec<EventKind>>,
         lazy: &dyn Fn(ViewId) -> bool,
+        assets: Option<&std::collections::HashMap<String, String>>,
     ) -> Self {
         let mut before = Self::default();
         let mut live = Vec::new();
@@ -63,6 +71,7 @@ impl Before {
                 src,
                 handlers,
                 lazy,
+                assets,
                 *root,
                 false,
                 false,
@@ -86,6 +95,7 @@ impl Before {
         src: &S,
         handlers: &SortedMap<ViewId, Vec<EventKind>>,
         lazy: &dyn Fn(ViewId) -> bool,
+        assets: Option<&std::collections::HashMap<String, String>>,
         id: ViewId,
         hidden: bool,
         covered: bool,
@@ -137,8 +147,14 @@ impl Before {
                 // A first image in a repeated row is lazy; no later image replaces it.
                 self.hero_seen = true;
                 if !lazy(id) {
+                    let src = match assets {
+                        Some(assets) => {
+                            super::rewrite_media_asset(assets, "img", "src", source).into_owned()
+                        }
+                        None => source.to_owned(),
+                    };
                     let hero = HeroImage {
-                        src: source.to_owned(),
+                        src,
                         crossorigin: props.get("crossorigin").cloned(),
                         priority_at: None,
                     };
@@ -151,7 +167,7 @@ impl Before {
         path.push(id);
         for child in children.iter().copied() {
             self.scan(
-                src, handlers, lazy, child, hidden, covered, visibility, path, live,
+                src, handlers, lazy, assets, child, hidden, covered, visibility, path, live,
             );
         }
         path.pop();

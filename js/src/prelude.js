@@ -11,7 +11,7 @@
 (function (global) {
   "use strict";
   // (op, a, b) -> string | undefined, js/src/door.rs's ops: 1 a request, 2-4 and 18-20 the store, 5 storage,
-  // 6 native, 7 pure, 8 secure randomness drawn, 9/10 canvas, 11 the agent's random bytes, 12 auth, 13 a journal line,
+  // 6 native, 7 pure, 8 secure randomness drawn, 9/10 canvas, 11 the agent's random bytes, 12 auth and a render's locale, 13 a journal line,
   // 16 a request withdrawn unsent, 21 the runner's clock as the call began, 22 module work's state (module-work.js), 23
   // a handed-out request the app aborted, 27 a native request/call id, 28 a setting's value from the launch (launch.js).
   var host = global.__exact_host;
@@ -45,14 +45,12 @@
   var tracker = global.HermesInternal;
   time.virtualClock(
     tracker,
-    function (kind) {
-      return host(30, kind || "wall", "");
-    },
+    function (kind) { return host(30, kind || "wall", ""); },
     host(12, "bake", "") === "1",
-    function () {
-      return overlaying;
-    }
+    function () { return overlaying; },
+    tracker ? host(12, "timeZone", "") : undefined
   );
+  if (tracker && host(12, "locale", "") !== undefined) global.__exact_locale = function () { return host(12, "locale", ""); };
   // What the runtime itself says through `console`: natively a line that is
   // not the app's, so no host writes it to the platform's log
   // (js/src/console.js, LLP 1027.009 D1); in a browser realm, its console.
@@ -152,14 +150,14 @@
       leftOpen();
     });
   // Natively: `(op, name, arrayBuffer) -> string`, the byte work in Rust.
-  var bytesDoor = global.__exact_bytes;
+  var bytesDoor = global.__exact_bytes, moduleWide = bytesDoor !== undefined;
   delete global.__exact_bytes;
   // LLP 1133.003 §9's stub decode, natively and under the agent only (op
   // 11 answers there): the gate's fixture calls it until `VideoDecoder`.
   if (binary.gateDecode && host(11, "", "0") !== undefined) global.__exact_gate_decode = binary.gateDecode;
   var initializing = true; // until the executor first calls in
   function answerOnly(api) {
-    if (!currentCall || currentCall.status !== "pending")
+    if (!currentCall || currentCall.status !== "pending" || (currentCall.letGo ? !(work && work.inModuleTurn()) : currentCall.replied))
       throw new Error(
         api +
           " is unavailable " +
@@ -172,6 +170,12 @@
     var kind = host(12, "host", "");
     if (kind === undefined) throw storageError("exactHost() is unavailable during bake", "bake");
     return kind;
+  };
+  global.exactProcess = function exactProcess() {
+    answerOnly("exactProcess()");
+    var id = host(12, "process", "");
+    if (id === undefined) throw storageError("exactProcess() is unavailable during bake", "bake");
+    return Object.freeze({ id: id });
   };
   // Host work an answer waits on that is neither a fetch nor storage (the
   // browser's digest settles in a later task): on the web it joins the
@@ -236,8 +240,7 @@
     currentCall = null,
     // the id of the answer whose turn the engine runs (an id, so that no ended call's value is kept alive by it), and
     // whether the turn is a module turn delivering a report's reply (LLP 1175 D3)
-    turnId = 0,
-    reportTurn = false,
+    turnId = 0, foreignSteps = 0, reportTurn = false,
     // a socket's mapper answering a frame (D7)
     mapping = null,
     // any mapper call
@@ -246,6 +249,7 @@
   // in a module turn; `route` keeps a live answer's async step in its own turn.
   var work = global.__exact_module_work({
     host: host,
+    route: moduleWide,
     live: function (c) {
       return !!c && c !== background && !c.stream && !c.module && c.status === "pending" && !c.replied && !c.letGo;
     },
@@ -260,6 +264,7 @@
       var before = currentCall;
       currentCall = call;
       if (call) call.ran = true;
+      if (turnId && call && (call === background || call.id !== turnId || call.replied)) foreignSteps++;
       return before;
     },
     route: work.route,
@@ -348,19 +353,24 @@
   // Neither Ibex's abort hooks nor a browser's dependent signal can be stopped by a listener on the caller's signal.
   var abortHooks = global.__exact_ibex2_abort_hooks;
   delete global.__exact_ibex2_abort_hooks;
-  // --- scheduler.yield (WICG Prioritized Task Scheduling; LLP 1141.001 D10): `settle` parks the
-  // answer as `yielded`, the host asks it again at once (`Dispatch::Again`), and `__exact_yielded`
-  // resolves its yields in that new turn. Counted: an answer awaiting another's yielding work waits.
-  var yielded = 0;
+  // --- scheduler.yield (WICG Prioritized Task Scheduling; LLP 1141.001 D10)
+  var yielded = 0, toldNoTurnYield = new Set();
+  function warnNoTurnYield(call) {
+    var key = (call && call.source) || "";
+    if (toldNoTurnYield.has(key)) return;
+    toldNoTurnYield.add(key);
+    journal("data: scheduler.yield()" + (key ? " in `" + key + "`" : "") + " after its answer replied: this yield ends no turn; return a promise (an async mapper) to give its yields turns");
+  }
   function yieldTurn() {
     if (overlaying) return Promise.reject(inOverlay("scheduler.yield()"));
     var call = currentCall;
-    if (call && (call.letGo || (call.replied && call.status === "pending")))
+    if (call && (call.letGo || (call.mapper && call.mapper.letGo)))
       return Promise.reject(new DOMException("the answer was let go", "AbortError"));
-    // No answer's turn to end (module evaluation, a mapper where it cannot await, background work, a continuation after
-    // its reply): go on.
-    if (!call || call === background || (inMapper && !call.mapper) || call.status !== "pending" || call.replied)
+    // No live answer's turn to end (module evaluation, background, replied/completed call): go on.
+    if (!call || call === background || (inMapper && !call.mapper) || call.status !== "pending" || call.replied) {
+      if (call && (call.replied || call.status !== "pending")) warnNoTurnYield(call);
       return Promise.resolve();
+    }
     return new Promise(function (resolve, reject) {
       (call.yields || (call.yields = [])).push([resolve, reject]);
       yielded++;
@@ -389,7 +399,7 @@
       },
     })
   );
-  var responses = binary.responses(blobHelpers),
+  var responses = binary.responses(blobHelpers, function () { return host(12, "locale", "") === undefined; }),
     Response = responses.Response,
     hostReply = responses.reply,
     hostHeaders = responses.headers;
@@ -479,6 +489,7 @@
     calls: calls, background: background, work: work,
     current: function () { return currentCall; },
     setCurrent: function (call) { currentCall = call; },
+    noteStep: function (t) { if (turnId && (!t || t === background || t.id !== turnId || t.replied)) foreignSteps++; },
   });
   delete global.__exact_promise_context;
   // --- the store (store.js) and storage (storage.js) ------------------------
@@ -588,6 +599,7 @@
   var replies = global.__exact_reply({
     captureString: captureString,
     keptReply: binary.keptReply,
+    replyStringLimit: binary.replyStringLimit,
     owe: function () {
       gcOwed = true;
     },
@@ -596,7 +608,6 @@
   var ok = replies.ok,
     fail = replies.fail;
   // A fetch with no live owner is claimed by one waiter (LLP 1162 D2).
-  var moduleWide = bytesDoor !== undefined;
   function claim(call, ticket) {
     var p = pending.get(ticket);
     p.claimed = true;
@@ -699,7 +710,7 @@
         if (p.call === call && p.claimed && !p.module) inFlight = true;
       });
       if (moduleWide && inFlight) return JSON.stringify({ tag: 1, call: call.id, ticket: 0, waiting: true });
-      if (call.status === "done") handSocketOps(call);
+      if (call.socketOps) handSocketOps(call);
       try {
         var body =
           call.status === "done"
@@ -834,27 +845,72 @@
     r = f(args, store, storage);
     return r && typeof r.then === "function" ? r.then(text) : text(r);
   }
+  var nativeObject = Object.freeze({
+    get available() {
+      return host(6, "available", "") === "native";
+    },
+    call: nativeCall,
+    // This answer depends on a device topic the module announces when it
+    // changes (a level, a step, new words): the host asks it again then,
+    // instead of the app polling (LLP 1016.002).
+    watch: function (topic) {
+      if (overlaying) throw inOverlay("native.watch()");
+      if (!currentCall || currentCall.status !== "pending") throw new Error("native.watch outside an answer");
+      host(6, "watch", String(topic));
+    },
+    // Long work: off the source's thread and outside its budget, settled
+    // when the module's own work replies. It travels as a request the
+    // host hands to the module (on the web, the app's page module), so
+    // the answer waits for it as for a fetch. A module that takes no
+    // long calls answers through `call`, now.
+    later: function (request) {
+      if (overlaying) return Promise.reject(inOverlay("native.later()"));
+      if (host(6, "later", "") !== "later") {
+        try {
+          return Promise.resolve(nativeCall(request));
+        } catch (e) {
+          return Promise.reject(e);
+        }
+      }
+      return rawThen(
+        global.fetch("exact-native:", {
+          method: "POST",
+          body: JSON.stringify(request),
+          exactIndependentHttp: { maxResponseBytes: 1048576 },
+        }),
+        function (r) {
+          return rawThen(r.text(), function (t) {
+            if (r.status === 200) return JSON.parse(t);
+            if ((r.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase() === "application/json") {
+              var refusal;
+              try { refusal = JSON.parse(t); } catch (_) {}
+              if (refusal && typeof refusal.error === "string") {
+                var error = new Error(refusal.message || refusal.error);
+                error.name = refusal.error;
+                throw error;
+              }
+            }
+            throw new Error(t || "native call failed");
+          });
+        }
+      );
+    },
+  });
+  Object.freeze(Object.getOwnPropertyDescriptor(nativeObject, "available").get);
+  Object.freeze(nativeObject.watch);
+  Object.freeze(nativeObject.later);
   global.__exact_call = function (source, argsJson, mutation) {
     initializing = false;
     var call = {
-      id: nextId(),
-      status: "pending",
-      value: undefined,
-      error: undefined,
-      tickets: [],
-      storage: 0,
-      replied: false,
-      mutation: mutation === "mutation",
-      tool: mutation === "tool",
-      answer: mutation === "resource",
-      set: mutation === "resource",
-      sync: false,
-      socketOps: null,
-      epoch: syncEpoch(),
+      id: nextId(), source: source, status: "pending", value: undefined, error: undefined,
+      tickets: [], storage: 0, replied: false, mutation: mutation === "mutation",
+      tool: mutation === "tool", answer: mutation === "resource", set: mutation === "resource",
+      sync: false, socketOps: null, epoch: syncEpoch(),
     };
     var result;
     currentCall = call;
     turnId = call.id;
+    foreignSteps = 0;
     work.setTurn(call);
     calls.set(call.id, call);
     try {
@@ -862,60 +918,7 @@
       // object; whether a module is linked is the device's fact, not the
       // build's, so asking `available` marks the answer as the device's: the
       // bake leaves it uncompiled and the host asks it again.
-      var native =
-        host(6, "kind", "") !== "native"
-          ? null
-          : Object.freeze({
-              get available() {
-                return host(6, "available", "") === "native";
-              },
-              call: nativeCall,
-              // This answer depends on a device topic the module announces when it
-              // changes (a level, a step, new words): the host asks it again then,
-              // instead of the app polling (LLP 1016.002).
-              watch: function (topic) {
-                if (overlaying) throw inOverlay("native.watch()");
-                if (!currentCall || currentCall.status !== "pending") throw new Error("native.watch outside an answer");
-                host(6, "watch", String(topic));
-              },
-              // Long work: off the source's thread and outside its budget, settled
-              // when the module's own work replies. It travels as a request the
-              // host hands to the module (on the web, the app's page module), so
-              // the answer waits for it as for a fetch. A module that takes no
-              // long calls answers through `call`, now.
-              later: function (request) {
-                if (overlaying) return Promise.reject(inOverlay("native.later()"));
-                if (host(6, "later", "") !== "later") {
-                  try {
-                    return Promise.resolve(nativeCall(request));
-                  } catch (e) {
-                    return Promise.reject(e);
-                  }
-                }
-                return rawThen(
-                  global.fetch("exact-native:", {
-                    method: "POST",
-                    body: JSON.stringify(request),
-                    exactIndependentHttp: { maxResponseBytes: 1048576 },
-                  }),
-                  function (r) {
-                    return rawThen(r.text(), function (t) {
-                      if (r.status === 200) return JSON.parse(t);
-                      if ((r.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase() === "application/json") {
-                        var refusal;
-                        try { refusal = JSON.parse(t); } catch (_) {}
-                        if (refusal && typeof refusal.error === "string") {
-                          var error = new Error(refusal.message || refusal.error);
-                          error.name = refusal.error;
-                          throw error;
-                        }
-                      }
-                      throw new Error(t || "native call failed");
-                    });
-                  }
-                );
-              },
-            });
+      var native = host(6, "kind", "") !== "native" ? null : nativeObject;
       call.sync = true;
       try {
         result =
@@ -940,8 +943,12 @@
         e = new Error(SOCKET_AND_FETCH);
       }
       // A refused socket mutation makes no fetch later either: its
-      // continuation's are refused as the second effect.
-      if (call.socketOps) call.socketConflict = true;
+      // continuation's are refused as the second effect. Hand discarded staged
+      // ops so the runner latches any socket whose accepted data frames were dropped (#3003).
+      if (call.socketOps) {
+        call.socketConflict = true;
+        handSocketOps(call);
+      }
       call.socketOps = null;
       call.status = "failed";
       call.error = e;
@@ -1082,7 +1089,7 @@
     return rejected.trim();
   };
   global.__exact_let_go = function (failed, message) {
-    work.setTurn(null);
+    currentCall = null; work.setTurn(null);
     // A let-go call's compression so failed is settled, and what is queued
     // behind it issued; the call keeps its other storage (LLP 1069.002
     // A1.5). Said so, and the caller delivers on.
@@ -1132,14 +1139,7 @@
         lastEventId: "",
         coalesced: 0,
       };
-    else if (o.message)
-      event = {
-        type: o.message.event || "message",
-        data: binary.messageData(o.message),
-        lastEventId: o.message.id,
-        coalesced: o.message.coalesced,
-        protocol: o.message.protocol,
-      };
+    else if (o.message) event = binary.messageEvent(o.message);
     else if (o.closed)
       event = {
         type: "close",
@@ -1190,23 +1190,14 @@
     // its yields turns with their own budget, its value the stream's when it settles (Charlie, 2026-11-10). Not on
     // wasm.
     var mine = moduleWide
-      ? {
-          id: nextId(),
-          status: "pending",
-          tickets: [],
-          storage: 0,
-          replied: false,
-          mapper: call,
-          answer: true,
-          sync: true,
-          socketOps: null,
-          epoch: syncEpoch(),
-        }
+      ? { id: nextId(), source: call.source, status: "pending", tickets: [], storage: 0, replied: false, mapper: call, answer: true, sync: true, socketOps: null, epoch: syncEpoch() }
       : call;
     var prevCall = currentCall,
       prevInMapper = inMapper,
       prevMapping = mapping;
     currentCall = mine;
+    turnId = mine.id;
+    foreignSteps = 0;
     inMapper = true;
     if (mine !== call) work.setTurn(mine);
     // Its mapper may reply on it answering `open` or a `message` (never on wasm, where it never opens): handed over
@@ -1218,7 +1209,7 @@
         : null;
     var turn = (mapping =
       socket && o.message && socket.state === 1 && (!socket.listen || own)
-        ? { owner: socket, connection: own, socketOps: null, overload: null }
+        ? { owner: socket, connection: own, socketOps: null }
         : null);
     try {
       var value = !socket
@@ -1228,10 +1219,10 @@
           : call.stream(event, socket.handle);
       if (value && typeof value.then === "function" && mine === call)
         throw new Error("exactStream answers each event now on this target; it cannot await");
-      if (turn && turn.overload) throw turn.overload;
       if (!value || typeof value.then !== "function") {
         if (mine !== call) {
-          endYields(mine);
+          mine.status = "done";
+          if (endYields(mine) > 0) warnNoTurnYield(mine);
           mine.replied = true;
         }
         return ok(value);
@@ -1249,6 +1240,7 @@
       return JSON.stringify({ tag: 3, call: mine.id });
     } catch (e) {
       if (mine !== call) {
+        mine.status = "failed";
         endYields(mine);
         mine.replied = true;
       }
@@ -1437,9 +1429,12 @@
     var t = id === "module" ? work.MODULE : id ? calls.get(Number(id)) || null : null;
     currentCall = t === work.MODULE ? null : t;
     turnId = currentCall ? currentCall.id : 0;
+    foreignSteps = 0;
     reportTurn = false;
     work.setTurn(t);
   };
+  global.__exact_foreign_steps = function () { return String(foreignSteps); };
+  global.__exact_overrun = function (source, payloadJson) { errors.overrun(source, payloadJson); };
   global.__exact_module_discarded = function () {
     work.runDiscarded();
   };
@@ -1472,7 +1467,7 @@
       return failed;
     };
   delete global.__exact_launch_refusal;
-  global.__exact_fulfill = function (ticket, outcomeJson) {
+  global.__exact_fulfill = function (ticket, outcomeJson, bodyText) {
     var p = settled(Number(ticket));
     if (!p) return;
     var o = JSON.parse(outcomeJson);
@@ -1494,6 +1489,6 @@
       var failure = new FetchError(launchRefusal(o.failed, p.url));
       p.reject(p.report ? errors.quietReason(failure) : failure);
     }
-    else p.resolve(hostReply(o.response, p.bodyTo, p.head));
+    else p.resolve(hostReply(o.response, p.bodyTo, p.head, bodyText));
   };
 })(globalThis);

@@ -26,6 +26,8 @@ fn provider_charge_outlives_session_and_duplicate_stale_delivery() {
         scratch_bytes: 65536,
         priority: 0,
         variant: variant::OWN8,
+        rank: 0,
+        reveal: 0,
     };
     let first = request(session, demand);
     let second = request(session, RasterDemand { view: 8, ..demand });
@@ -76,6 +78,8 @@ fn accepted_same_view_replacement_bounds_ffi_ids_and_refused_keeps_old() {
         scratch_bytes: 4,
         priority: 1,
         variant: variant::OWN8,
+        rank: 0,
+        reveal: 0,
     };
     let mut current = 0;
     for _ in 0..4000 {
@@ -121,6 +125,8 @@ fn native_destructor_reenters_charge_release_after_session_shutdown() {
         scratch_bytes: 4,
         priority: 0,
         variant: variant::OWN8,
+        rank: 0,
+        reveal: 0,
     };
     let request = request(session, d);
     let work = next_decode(0, 0);
@@ -136,4 +142,183 @@ fn native_destructor_reenters_charge_release_after_session_shutdown() {
         .unwrap()
         .charges
         .contains_key(&work.charge));
+}
+
+#[test]
+fn session_control_op_6_updates_process_decode_concurrency() {
+    let _serial = SERIAL.lock().unwrap();
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            Gate::process().set_running_limit(self.0);
+        }
+    }
+    let _restore = Restore(Gate::process().running_limit());
+    let session = session_create(0);
+    let make = |i: u64| RasterDemand {
+        view: i,
+        view_generation: 1,
+        source: i,
+        generation: 1,
+        width: 1,
+        height: 1,
+        natural_width: 1,
+        natural_height: 1,
+        encoded_bytes: 20,
+        header_bytes: 20,
+        stride: 4,
+        scratch_bytes: 4,
+        priority: 0,
+        variant: variant::OWN8,
+        rank: 0,
+        reveal: 0,
+    };
+    for i in 1..=5 {
+        assert_ne!(request(session, make(i)), 0);
+    }
+    session_control(1, 6);
+    assert_eq!(Gate::process().running_limit(), 1);
+    let w1 = next_decode(0, 0);
+    assert_ne!(w1.permit, 0);
+    assert_eq!(next_decode(0, 0).permit, 0);
+    session_control(3, 6);
+    assert_eq!(Gate::process().running_limit(), 3);
+    let w2 = next_decode(0, 0);
+    let w3 = next_decode(0, 0);
+    assert_ne!(w2.permit, 0);
+    assert_ne!(w3.permit, 0);
+    assert_eq!(next_decode(0, 0).permit, 0);
+    for w in [w1, w2, w3] {
+        fail(w.permit);
+        charge_release(w.charge);
+    }
+    session_control(session, 3);
+}
+
+#[test]
+fn rank_orders_queued_decodes_and_updates_in_place_through_abi() {
+    let _serial = SERIAL.lock().unwrap();
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            Gate::process().set_running_limit(self.0);
+        }
+    }
+    let _restore = Restore(Gate::process().running_limit());
+    session_control(1, 6);
+    let session = session_create(0);
+    let make = |id: u64, priority: u32, rank: u32| RasterDemand {
+        view: id,
+        view_generation: 1,
+        source: id,
+        generation: 1,
+        width: 1,
+        height: 1,
+        natural_width: 1,
+        natural_height: 1,
+        encoded_bytes: 20,
+        header_bytes: 20,
+        stride: 4,
+        scratch_bytes: 4,
+        priority,
+        variant: variant::OWN8,
+        rank,
+        reveal: 0,
+    };
+    let r1 = request(session, make(1, 1, 10));
+    let r2 = request(session, make(2, 0, 500));
+    let r3 = request(session, make(3, 0, 50));
+    assert!(r1 != 0 && r2 != 0 && r3 != 0);
+
+    // Source 3 (Visible, rank 50) admits first despite being created last.
+    let w1 = next_decode(0, 0);
+    assert_eq!(w1.source, 3);
+
+    // Promoting queued source 1 to Visible rank 1 keeps its request id and beats source 2.
+    let r1_updated = request(session, make(1, 0, 1));
+    assert_eq!(r1_updated, r1);
+    // Updating in-flight source 3 does not cancel it.
+    let r3_updated = request(session, make(3, 1, 900));
+    assert_eq!(r3_updated, r3);
+    assert_eq!(is_cancelled(w1.permit), 0);
+
+    fail(w1.permit);
+    charge_release(w1.charge);
+    let w2 = next_decode(0, 0);
+    assert_eq!(w2.source, 1);
+    fail(w2.permit);
+    charge_release(w2.charge);
+    let w3 = next_decode(0, 0);
+    assert_eq!(w3.source, 2);
+    fail(w3.permit);
+    charge_release(w3.charge);
+    session_control(session, 3);
+}
+
+#[test]
+fn reveal_abi_prioritizes_pops_deliveries_waits_and_detaches() {
+    let _serial = SERIAL.lock().unwrap();
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            Gate::process().set_running_limit(self.0);
+        }
+    }
+    let _restore = Restore(Gate::process().running_limit());
+    session_control(1, 6);
+    let session = session_create(0);
+    let make = |id: u64, reveal: u32| RasterDemand {
+        view: id,
+        view_generation: 1,
+        source: id,
+        generation: 1,
+        width: 1,
+        height: 1,
+        natural_width: 1,
+        natural_height: 1,
+        encoded_bytes: 20,
+        header_bytes: 20,
+        stride: 4,
+        scratch_bytes: 4,
+        priority: 0,
+        variant: variant::OWN8,
+        rank: 0,
+        reveal,
+    };
+    let ord = request(session, make(1, 0));
+    let rev = request(session, make(2, 1));
+    assert!(ord != 0 && rev != 0);
+
+    // Reveal preempts ordinary work.
+    extern "C" fn noop_release(_: u64) {}
+    let w = next_decode(0, 0);
+    assert_eq!(w.source, 2);
+    let seq0 = take_ready(session, 0).sequence;
+    assert_eq!(complete(w.permit, 42, Some(noop_release), 4), 1);
+    let seq1 = stats(session).session_sequence;
+    assert_ne!(seq1, seq0);
+
+    // Pop unclaimed delivery cell via request == 0.
+    let popped = take_ready(session, 0);
+    assert_eq!(popped.request, rev);
+    assert_eq!(popped.payload, 42);
+    assert_eq!(stats(session).delivery_cells, 0);
+    lease_release(popped.lease);
+    charge_release(w.charge);
+
+    // Host notify (op 7) advances sequence; wait with stale seq returns immediately.
+    session_control(session, 7);
+    let seq2 = stats(session).session_sequence;
+    assert_ne!(seq2, seq1);
+    let wait_flag: u64 = (1u64 << 63) | (1000u64 << 48) | (seq1 & 0xFFFF_FFFF_FFFF);
+    let waited = take_ready(session, wait_flag);
+    assert_eq!(waited.sequence, seq2);
+
+    // Detach all reveals (op 8) leaves ordinary work unaffected.
+    session_control(session, 8);
+    let w_ord = next_decode(0, 0);
+    assert_eq!(w_ord.source, 1);
+    fail(w_ord.permit);
+    charge_release(w_ord.charge);
+    session_control(session, 3);
 }

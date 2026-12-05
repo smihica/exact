@@ -97,8 +97,11 @@ impl<D: DataSource> Runner<D> {
         timing: Option<crate::CompletionTiming>,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
         self.hear_aborted();
+        self.remove_held_fetch(ticket);
         if let Some(message) = self.failed_tickets.remove(&ticket) {
-            return self.executor_failed(ticket, message);
+            let result = self.executor_failed(ticket, message);
+            self.data.dropped_reply(&mut self.store, &outcome);
+            return result;
         }
         if self.is_background(ticket) {
             // Its own path (LLP 1097 D5): no commit, no `then`, no update.
@@ -135,6 +138,7 @@ impl<D: DataSource> Runner<D> {
         }
         let Some(pos) = self.pending.iter().position(|p| p.ticket == ticket) else {
             self.log(super::lines::dropped(ticket, &summary));
+            self.data.dropped_reply(&mut self.store, &outcome);
             // A module's reply carrying handles that is not delivered
             // disposes of them (LLP 1133.009 D6).
             self.dispose_dropped();
@@ -183,6 +187,10 @@ impl<D: DataSource> Runner<D> {
         }
         self.overrun.replied = false;
         let was_poisoned = self.poisoned;
+        // An upload's reply says it reached the network too (D10), which a
+        // refused commit of it does not undo.
+        let p = &mut self.pending[pos];
+        p.sent |= p.upload && !matches!(outcome, Outcome::Failed { .. });
         let checkpoint = self.checkpoint();
         let p = self.pending.remove(pos);
         self.sync_pending_flags();
@@ -272,7 +280,8 @@ impl<D: DataSource> Runner<D> {
         // addressed for the commit, or left staged by a frame that failed.
         // The commit's answers may have sent too (its amendment of
         // 2026-10-18); their batches are not the mapper's.
-        let left = !self.store.take_sockets().is_empty();
+        let left_ops = self.store.take_sockets();
+        let left = !left_ops.is_empty();
         let mapper = |b: &crate::SocketSend| matches!(b.origin, crate::SocketOrigin::Mapper(_));
         let replied = left || self.sockets[before..].iter().any(mapper);
         self.conclude(checkpoint, &result, was_poisoned);
@@ -286,6 +295,9 @@ impl<D: DataSource> Runner<D> {
                 .map_or("its answer reopened the stream".into(), |e| {
                     crate::failure::Failure::of(e).message
                 });
+            if left {
+                self.discard_staged_sockets(&left_ops, &why);
+            }
             self.log(sockets::refused(&crate::SocketOrigin::Mapper(name), &why));
         }
         if let (Err(e), true) = (&result, self.holds(ticket)) {
@@ -307,7 +319,6 @@ impl<D: DataSource> Runner<D> {
         let turn = std::mem::take(&mut self.mapper_turns.landing);
         let message = p.stream.is_some() && !outcome.messages().is_empty();
         let messages = outcome.messages().len().max(1) as u64;
-        let failed_end = matches!(outcome, Outcome::Failed { .. });
         let ty = match p.target {
             Target::Resource(i) => self.resource_row(i).ty,
             Target::Mutation(m) | Target::Sent(m, _) => self.mutation_row(m).ty,
@@ -453,7 +464,7 @@ impl<D: DataSource> Runner<D> {
                         p.source.clone(),
                         p.args.clone(),
                         requests,
-                        false,
+                        super::resources::Enqueue::Ordinary,
                     );
                 } else {
                     for request in requests {
@@ -475,14 +486,26 @@ impl<D: DataSource> Runner<D> {
                     (self.pending.iter_mut()).filter(|n| n.ticket >= ticket && n.target == p.target)
                 {
                     next.launch = launch;
+                    next.asked_args.clone_from(&p.asked_args);
                     if p.upload {
-                        self.uploads
-                            .continue_at(p.ticket, next, p.sent || !failed_end);
+                        self.uploads.continue_at(p.ticket, next, p.sent);
                     }
                 }
                 return self.update();
             }
         };
+        self.land_answer(p, value, (name, ty), message, turn, messages)
+    }
+
+    fn land_answer(
+        &mut self,
+        p: PendingReq,
+        value: Value,
+        (name, ty): (String, exact_plan::TypesId),
+        message: bool,
+        turn: bool,
+        messages: u64,
+    ) -> Result<CommitReceipt, RunnerError> {
         if !message && !turn {
             self.forget_ticket(p.target);
             self.sync_pending_flags();
@@ -513,12 +536,18 @@ impl<D: DataSource> Runner<D> {
                 self.revalidated(i, shown.as_ref(), &value);
                 self.resources[i].stale = false;
                 self.resources[i].failed_args = None;
-                self.keep_answer(i, &p.args, &value);
-                // An upload's end is the answer it stands on at its arguments;
-                // one that never reached the network is an ordinary answer (D10).
-                if p.upload && !message && !turn {
+                let upload_end = p.upload && !message && !turn;
+                // A sent upload's end answers the arguments its resource asks, as its
+                // mark does (D10); anything else, those its source was asked at.
+                let args = if upload_end && p.sent {
+                    p.args
+                } else {
+                    p.asked_args.unwrap_or(p.args)
+                };
+                self.keep_answer(i, &args, &value);
+                if upload_end {
                     let end = super::UploadEnd::Answered(value.clone());
-                    self.upload_over(p.ticket, p.sent || !failed_end, end);
+                    self.upload_over(p.ticket, p.sent, end);
                 }
                 if p.ask_again.context {
                     self.resources[i].landing_read = true;
@@ -527,11 +556,14 @@ impl<D: DataSource> Runner<D> {
                     if !p.ask_again.context {
                         self.log(super::lines::asked_again(p.ticket, &name, false));
                     }
+                    if p.ask_again.untraced {
+                        self.note_untraced_ask(i);
+                    }
                     self.force_refresh(i);
                 }
                 self.resources[i].state = Some(ResourceState {
                     inspection_generation: p.inspection_generation,
-                    args: p.args,
+                    args,
                     value: crate::held::Held::new(value),
                     store_revision: self.store.revision(),
                     placeholder: false,
@@ -601,6 +633,7 @@ impl<D: DataSource> Runner<D> {
             .filter(|n| n.target == previous.target)
         {
             next.ask_again.refresh |= previous.ask_again.refresh;
+            next.ask_again.untraced |= previous.ask_again.untraced;
             next.ask_again.context |=
                 previous.ask_again.context && next.stream.is_none() && !next.upload;
             next.module_again = next.module_again.or(previous.module_again);

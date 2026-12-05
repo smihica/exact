@@ -42,7 +42,7 @@ enum WireHarness {
         let app = fixture["app"] as! [String: Any]
         let config: [String: Any] = [
             "session": fixture["session"]!, "sessionStart": fixture["sessionStart"]!, "environment": fixture["environment"]!,
-            "app.CFBundleIdentifier": app["id"]!, "app.CFBundleName": app["name"]!,
+            "app.CFBundleIdentifier": app["id"]!, "app.CFBundleName": app["name"]!, "app.CFBundleShortVersionString": app["version"]!,
         ]
         // The handoff is length-prefixed JSON records. The device record holds the state at TTI.
         let record = try JSONSerialization.data(withJSONObject: ["kind": "device", "params": fixture["device"]!])
@@ -70,6 +70,8 @@ enum WireHarness {
         out["retry"] = try retryState(fixture, config: config, root: root.appendingPathComponent("retry"))
         out["crash"] = try crashState(fixture, config: config, root: root.appendingPathComponent("crash"))
         out["outOfSample"] = try outOfSampleState(fixture, config: config, root: root.appendingPathComponent("sample"))
+        out["buildIds"] = ["0b4c5a1e-3f0d-4c62-9d1a-7e2f8b6c4d10", "0B4C5A1E-3F0D-4C62-9D1A-7E2F8B6C4D10",
+                           "0b4c5a1e-3f0d-4c62-0d1a-7e2f8b6c4d10", "local-build"].map(ObserveWire.ingestUUID)
         FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: out))
     }
 

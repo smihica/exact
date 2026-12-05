@@ -55,6 +55,7 @@ export function preferGroups(facts) {
   const norm = n => String(n).toLowerCase().replace(/[^a-z]/g, '').replace(/^prefers?/, '');
   for (const [given, value] of Object.entries(facts ?? {})) {
     const name = Object.keys(all).find(k => k === given || norm(k) === norm(given)) ?? given;
+    if (norm(name) === 'platform') throw new MalformedOperation('prefer platform: platform is launch-only (platform and shortcut notation are fixed at boot); set `prefer platform <name>` before a test\'s first step or at the top of a test file');
     // A module's permission (LLP 1133.002 §6): `permission.geolocation granted|denied|prompt`; one of a
     // family (`permission.health.steps`), or a fact of one whose answer the platform hides (`shared=false`,
     // `since=2026-10-01`, LLP 1133.026 D19 item 1).
@@ -73,7 +74,7 @@ export function preferGroups(facts) {
     if ((Object.hasOwn(PREFERENCES, name) ? PREFERENCES[name] : []).includes(value)) media[name] = value;
     else if (name === 'safe-area') {
       const edges = String(value).trim().split(/\s+/);
-      if (edges.length !== 4 || edges.some(v => !/^\d+$/.test(v) || Number(v) > 2147483647)) throw new MalformedOperation(`prefer safe-area: expected four nonnegative integers (top right bottom left in CSS px), got ${value}`);
+      if (edges.length !== 4 || edges.some(v => !/^\d+$/.test(v) || Number(v) > 10_000)) throw new MalformedOperation(`prefer safe-area: expected four integers from 0 to 10000 (top right bottom left in CSS px), got ${value}`);
       page[name] = edges.map(Number).join(' ');
     }
     else if ((Object.hasOwn(PAGE_FACTS, name) ? PAGE_FACTS[name] : []).includes(String(value))) page[name] = PAGE_FACTS[name][0] === 'true' ? String(value) === 'true' : String(value);
@@ -243,7 +244,36 @@ export async function preferWeb({ media, page, fold = {}, mode = {}, emulated, c
 }
 
 export function faultRequest(op, args) {
-  if (args[0] !== 'fetch' || !args[1]) throw new MalformedOperation(`${op} fetch <url-prefix>${op === 'fail' ? ' [times <n>]' : ''}: what a matching fetch's URL starts with`);
+  if (op === 'hold' || op === 'release') {
+    if (args[0] !== 'fetch' || !args[1] || /[\t\r\n]/.test(args[1])) {
+      throw new MalformedOperation(`${op} fetch <url-prefix> [method <METHOD>]`);
+    }
+    if (args.length === 2) return { op: 'prefer', faults: { [op]: args[1] } };
+    if (args.length === 4 && args[2] === 'method' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(args[3])) {
+      return { op: 'prefer', faults: { [op]: args[1], method: args[3].toUpperCase() } };
+    }
+    throw new MalformedOperation(`${op} fetch <url-prefix> [method <METHOD>]`);
+  }
+  if (args[0] === 'source' && args[1]) {
+    if (op === 'pass') {
+      if (args.length > 2) throw new MalformedOperation('pass source <name> takes nothing after the source name');
+      return { op: 'prefer', faults: { passSource: args[1] } };
+    }
+    if (args.length === 2) return { op: 'prefer', faults: { failSource: args[1] } };
+    if (args.length === 3) return { op: 'prefer', faults: { failSource: args[1], message: args[2] } };
+    if (args.length === 4 && args[2] === 'times') {
+      const times = Number(args[3]);
+      if (!Number.isInteger(times) || times < 1) throw new MalformedOperation('fail source <name> times <n>: n a positive integer');
+      return { op: 'prefer', faults: { failSource: args[1], times } };
+    }
+    if (args.length === 5 && args[3] === 'times') {
+      const times = Number(args[4]);
+      if (!Number.isInteger(times) || times < 1) throw new MalformedOperation('fail source <name> "<message>" times <n>: n a positive integer');
+      return { op: 'prefer', faults: { failSource: args[1], message: args[2], times } };
+    }
+    throw new MalformedOperation('fail source <name> ["<message>"] [times <n>]');
+  }
+  if (args[0] !== 'fetch' || !args[1]) throw new MalformedOperation(`${op} fetch <url-prefix>${op === 'fail' ? ' [times <n>]' : ''} or ${op} source <name>${op === 'fail' ? ' ["<message>"] [times <n>]' : ''}`);
   if (op === 'pass') { if (args.length > 2) throw new MalformedOperation('pass fetch <url-prefix> takes nothing after the prefix'); return { op: 'prefer', faults: { pass: args[1] } }; }
   if (args.length === 2) return { op: 'prefer', faults: { fail: args[1] } };
   const times = Number(args[3]);

@@ -44,6 +44,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, posix, relative, resolve } from 'node:path';
+import './installed.mjs';
 import { parseAst } from 'rolldown/parseAst';
 import { classesReached } from '../host/apple/xctest.mjs';
 import { OFFLINE_MISSING } from './filesystem.mjs';
@@ -128,6 +129,7 @@ export function xctestClasses(root, host, because) {
  *   `conform`  the web JS target against the wasm runner and the Linux host, for one app (`app`)
  *   `parity`   a gallery (`app`) painted by the Linux host against Chrome's picture of it, `smoke.mjs <smoke> --hosts linux`
  *   `drive`    a standalone module drive (`file`, `args`), including its fixture build and browser launch
+ *   `bench`    the scroll render bench's check on an iOS simulator (`file`, `args`; LLP 1144 D7, `--check`)
  */
 export function suites(repo) {
   const out = [];
@@ -175,6 +177,11 @@ export function suites(repo) {
     roots: [...moduleWeb, 'js:contract/cli/tests/bell/seams.mjs', 'dir:contract/cli/tests/bell'] });
   out.push({ id: 'drive:notifications-web', kind: 'drive', file: 'packages/notifications/test/drive.mjs', args: ['web'],
     roots: [...moduleWeb, 'js:packages/notifications/test/drive.mjs', 'dir:packages/notifications'] });
+  // What an app hands the render server as it scrolls depends on the Apple host (the recorder, `host/apple/feel`, is
+  // one of its files, and the kernel one of its crates), and the bench's apps and baseline (LLP 1144 D7, "The lane").
+  // The bench's own directory and the Images comparison's apps, which its script names, select it too.
+  out.push({ id: 'bench:scroll-render', kind: 'bench', host: 'ios', file: 'bench/scroll-render/run.mjs', args: ['run', '--hourly', '--apps', 'exact', '--check'],
+    roots: ['platform:apple', 'js:host/apple/build.mjs', 'dir:bench/scroll-render', 'js:bench/scroll-render/run.mjs'] });
   return out;
 }
 
@@ -839,7 +846,7 @@ export function commands(selected) {
     else if (s.kind === 'touch') out.push(['bun', 'scripts/smoke-touch.mjs', '--build']);
     else if (s.kind === 'compile') out.push(s.command ?? ['bun', 'host/apple/build.mjs', `--${s.host}`, '--no-install']);
     else if (s.kind === 'parity') out.push(['sh', '-c', parityLeg(s.smoke)]);
-    else if (s.kind === 'drive') out.push(['bun', s.file, ...s.args]);
+    else if (s.kind === 'drive' || s.kind === 'bench') out.push(['bun', s.file, ...s.args]);
   }
   const conform = selected.filter(s => s.suite.kind === 'conform').map(s => s.suite.app);
   if (conform.length) out.push(['bun', 'host/web-js/conform.mjs', ...conform, '--synthetic', '--build', '--linux']);
@@ -874,7 +881,7 @@ export function cargoTests(root, manifest, packages, args = []) {
   const host = /^host: (\S+)$/m.exec(spawnSync('rustc', ['-vV'], { cwd: root, encoding: 'utf8' }).stdout)?.[1];
   const libraryPath = process.platform === 'darwin' ? 'DYLD_FALLBACK_LIBRARY_PATH' : 'LD_LIBRARY_PATH';
   const fallback = process.platform === 'darwin' ? `${homedir()}/lib:/usr/local/lib:/usr/lib` : '';
-  const libraries = [...linked, join(target, 'debug'), join(target, 'debug', 'deps'), join(sysroot, 'lib', 'rustlib', host ?? '', 'lib'), join(sysroot, 'lib'), process.env[libraryPath] ?? fallback].filter(Boolean).join(':');
+  const libraries = [...linked, join(target, 'debug'), join(sysroot, 'lib', 'rustlib', host ?? '', 'lib'), join(sysroot, 'lib'), process.env[libraryPath] ?? fallback].filter(Boolean).join(':');
   const failed = [];
   for (const b of binaries) {
     const p = byId.get(b.package_id), dir = dirname(p.manifest_path), [major, minor, patch] = p.version.split(/[.+-]/);
@@ -970,7 +977,7 @@ if (import.meta.main) {
     process.exit(0);
   }
   const counts = kind => `${selected.filter(s => s.suite.kind === kind).length} of ${catalogue.filter(s => s.kind === kind).length}`;
-  console.log(`${changed.length} changed files select ${selected.length} of ${catalogue.length} suites: Cargo packages ${counts('cargo')}, Bun files ${counts('bun')}, app tests ${counts('app')}, Apple ${['xctest', 'touch', 'compile'].map(counts).join(' + ')}, conformance ${counts('conform')}, parity ${counts('parity')}, module drives ${counts('drive')}`);
+  console.log(`${changed.length} changed files select ${selected.length} of ${catalogue.length} suites: Cargo packages ${counts('cargo')}, Bun files ${counts('bun')}, app tests ${counts('app')}, Apple ${['xctest', 'touch', 'compile'].map(counts).join(' + ')}, conformance ${counts('conform')}, parity ${counts('parity')}, module drives ${counts('drive')}, benches ${counts('bench')}`);
   const run = commands(selected);
   for (const c of run) console.log(`  ${c.map(quote).join(' ')}`);
   if (!argv.includes('--run')) process.exit(0);

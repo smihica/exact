@@ -7,9 +7,11 @@
 // browser-owned state, else `insertBefore` within the same task, which HTML's media removal check lets a playing video
 // survive (https://html.spec.whatwg.org/multipage/media.html#playing-the-media-resource) but which an iframe reloads
 // through and focus leaves.
-import { onEnd, untracked, say } from './rt.js';
+import { onEnd, untracked, say, Hooks } from './rt.js';
+import { rt as Link } from './rt-link.js';
 import { usePortals, adopting } from './mount.js';
 import { Mismatch } from './tree.js';
+import { syncVirtualRow, virtualRowFor } from './navigation.js';
 
 const Movers = new Set();
 let Holder = null;
@@ -74,9 +76,25 @@ function holder() {
 }
 // The focus a move took (a fallback move, or one into the holder), given back once placement settles (D5).
 let Refocus = null;
+// Virtualized row wrappers and moved nodes whose placement changed before `place` settles.
+let MovedRows = null,
+  MovedNodes = null;
+function noteRow(parent) {
+  const wrapper = parent?.nodeType === 1 ? virtualRowFor(parent) : null;
+  if (wrapper) (MovedRows ??= new Set()).add(wrapper);
+}
+function flushRows() {
+  const rows = MovedRows, nodes = MovedNodes;
+  MovedRows = MovedNodes = null;
+  if (rows) for (const wrapper of rows) syncVirtualRow(wrapper);
+  if (nodes && Hooks.virtualListsIn) for (const n of nodes) Hooks.virtualListsIn(n)?.();
+}
 /** Move `n` before `ref` under `parent`, keeping its state where the browser can. */
 function move(parent, n, ref) {
   if (n.contains(document.activeElement)) Refocus = document.activeElement;
+  noteRow(n.parentNode);
+  noteRow(parent);
+  if (Hooks.virtualListsIn) (MovedNodes ??= new Set()).add(n);
   if (parent.moveBefore && n.isConnected && parent.isConnected && parent.ownerDocument === n.ownerDocument)
     try {
       return parent.moveBefore(n, ref);
@@ -93,15 +111,17 @@ export function portal(e, value) {
   const anchor = document.createComment('portal');
   e.parentNode.insertBefore(anchor, e);
   const m = { e, anchor, value };
-  e.$portal = m;
+  e.$portal = anchor.$portal = m;
   Movers.add(m);
   // Its declaration ended: the element goes from wherever it is shown, after any other mover shown inside it is
   // rescued. One shown at its declaration leaves with the region around it (an exit animation included).
   onEnd(() => {
     Movers.delete(m);
     if (e.previousSibling !== anchor) {
+      const from = e.parentNode?.nodeType === 1 ? virtualRowFor(e.parentNode) : null;
       rescue(e);
       e.remove();
+      if (from) syncVirtualRow(from);
     }
   });
 }
@@ -173,6 +193,7 @@ const WHY = {
 function place() {
   const top = root();
   if (Movers.size && top) placeAll(top);
+  flushRows();
   // D5: the focus a move took returns once, to an element still shown.
   const f = Refocus;
   Refocus = null;
@@ -274,3 +295,4 @@ function placeAll(top) {
 }
 
 usePortals({ place, rescue, moveRange, path });
+Link.portalMovers = () => Movers;

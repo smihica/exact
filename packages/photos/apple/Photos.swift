@@ -152,9 +152,18 @@ public final class PhotosModule: ExactPackage {
     }
 
     private static func asset(_ a: AgentLibrary.Asset) -> [String: Any] {
-        ["id": a.id, "mediaType": "image", "width": a.width, "height": a.height, "creationDate": a.created,
-         "favorite": false, "picture": "photos:\(a.id)",
-         "apple": ["mediaSubtypes": a.screenshot ? ["photoScreenshot"] : [String](), "burstIdentifier": NSNull(), "hasAdjustments": false], "android": NSNull()]
+        assert(!a.own || a.version == nil, "app-writable imports carry no contentVersion")
+        let version: Any
+        if #available(iOS 18, macOS 15, *) {
+            version = a.version ?? NSNull()
+        } else {
+            version = NSNull()
+        }
+        return ["id": a.id, "mediaType": "image", "width": a.width, "height": a.height, "creationDate": a.created,
+                "favorite": false, "picture": "photos:\(a.id)", "contentVersion": version,
+                "apple": ["mediaSubtypes": a.screenshot ? ["photoScreenshot"] : [String](), "burstIdentifier": NSNull(),
+                          "hasAdjustments": false, "modificationDate": a.created, "adjustmentTimestamp": NSNull()],
+                "android": NSNull()]
     }
 
     /// The agent's journal from `since` (LLP 1133.019.000 D1, D5). A walk
@@ -203,13 +212,23 @@ public final class PhotosModule: ExactPackage {
         guard let path = args["path"] as? String, let url = context.file(path), let data = try? Data(contentsOf: url) else {
             return reply(["error": "NotFoundError"])
         }
-        guard let directory = context.file("app:/tmp/photos-library/x")?.deletingLastPathComponent(),
-              let asset = library.add(data, directory: directory, now: context.now()) else { return reply(["error": "DataError"]) }
-        say("added \(asset.id) from \(path) sha256 \(AgentLibrary.sha256(data)) \(asset.width)x\(asset.height) \(asset.type)")
-        context.changed("photos.photoAssets")
-        context.changed("photos.photoChanges")
-        // The new photo's id where the app may read it (D6): not under add-only access.
-        reply(["asset": library.visible.contains(asset.id) ? asset.id : NSNull()])
+        if let directory = context.file("app:/tmp/photos-library/x")?.deletingLastPathComponent(),
+           let asset = library.add(data, directory: directory, now: context.now()) {
+            say("added \(asset.id) from \(path) sha256 \(AgentLibrary.sha256(data)) \(asset.width)x\(asset.height) \(asset.type)")
+            context.changed("photos.photoAssets")
+            context.changed("photos.photoChanges")
+            // The new photo's id where the app may read it (D6): not under add-only access.
+            return reply(["asset": library.visible.contains(asset.id) ? asset.id : NSNull()])
+        }
+        Task {
+            let media = await LibraryMedia.classify(url)
+            DispatchQueue.main.async { [self] in
+                guard case .movie(let mime) = media else { return reply(["error": "DataError"]) }
+                say("added a movie from \(path) sha256 \(AgentLibrary.sha256(data)) \(mime)")
+                // Movies do not join the image-only agent library or announce photoAssets/photoChanges.
+                reply(["asset": NSNull()])
+            }
+        }
     }
 }
 
@@ -229,8 +248,9 @@ enum PageCursor {
     static let refused: [String: Any] = ["error": "SyntaxError", "message": "not a cursor photoAssets answered here"]
 
     static func text(_ library: String, _ key: Key) -> String {
+        precondition(key.date?.isFinite ?? true, "PageCursor requires a finite date or nil")
         // A Double's description reads back as the same Double.
-        Data("\(library)\n\(key.date.map { "\($0)" } ?? "")\n\(key.id)".utf8).base64EncodedString()
+        return Data("\(library)\n\(key.date.map { "\($0)" } ?? "")\n\(key.id)".utf8).base64EncodedString()
     }
 
     /// Nil for the first page: no cursor, or an empty one.

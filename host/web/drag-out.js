@@ -6,6 +6,8 @@
 // receiver reads the URL. A node that carries nothing begins no drag. The node hears the drag's start and end (D16,
 // `follow`). The JS target loads it from `drag.js`; the wasm target's glue loads it when a node first turns draggable.
 
+import { beginLift, confirmActiveLift, endLift } from './page-drag.js';
+import { isValidCustomData, isValidCustomType, mimeOfExtension } from './drag-accept.js';
 import { DRAG_FIELDS, downForDrag, dragPathFrom, observeDragInput, pressedAt } from './drag-input.js';
 
 /** Whether `el` is a drag's source by its own `draggable`, HTML's enumerated attribute, read in any case. Firefox ignores
@@ -13,44 +15,93 @@ import { DRAG_FIELDS, downForDrag, dragPathFrom, observeDragInput, pressedAt } f
  * SVG element, which the listener leaves to its script as an element inside the node (Measured). */
 const explicit = (el) => el.namespaceURI !== 'http://www.w3.org/2000/svg' && el.matches('[draggable="true" i]');
 
-/** A file's type by its extension, as `expect drag` reads it (`scripts/share-target.mjs`); anything else is bytes. */
-const TYPES = {
-  txt: 'text/plain', text: 'text/plain', md: 'text/markdown', markdown: 'text/markdown', html: 'text/html', htm: 'text/html',
-  csv: 'text/csv', tsv: 'text/tab-separated-values', json: 'application/json', pdf: 'application/pdf', zip: 'application/zip',
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
-  heic: 'image/heic', heif: 'image/heif', mp4: 'video/mp4', mov: 'video/quicktime', m4a: 'audio/mp4', mp3: 'audio/mpeg',
-};
-
-export function typeOf(name) {
-  const dot = name.lastIndexOf('.'), extension = name.slice(dot + 1).toLowerCase();
-  return (dot > 0 && Object.hasOwn(TYPES, extension) && TYPES[extension]) || 'application/octet-stream';
-}
+/** A file's type by its extension, shared with inbound drop receipt (`drag-accept.js`) and `expect drag`. */
+export const typeOf = mimeOfExtension;
 
 /** What keeps a contact from the draggable node around it (LLP 1094.000 D8, rule 3): a control or a text input for
  * every pointer, a read-only Markdown field among them (`markup-editor.js`), and for a mouse also a press, a button or a
  * link, as AppKit's mouse chain keeps it. */
 const KEEPS_A_MOUSE = `${DRAG_FIELDS},button,a[href],[data-exact-on~="press"]`;
 
-/** What `node`'s drag carries, `{ text, uris, html, download }`, or null when it carries nothing. Its files are
- * shipped `assets/` paths (the page admits nothing else), made absolute against `base`. */
-export function carried(node, base) {
+/** A shipped `assets/` path made absolute against `base`, a trailing space encoded, which the URL parser would
+ * otherwise strip. */
+const absolute = (entry, base) => new URL(entry.replace(/ +$/, (spaces) => '%20'.repeat(spaces.length)), base).href;
+const UNESCAPES = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" };
+
+/** What `node`'s drag carries, `{ text, uris, html, download, files }`, or null when it carries nothing. Its files are
+ * shipped `assets/` paths (the page admits nothing else), made absolute against `base`. Its `text/html` is its
+ * formatted text (LLP 1094.000 D19), each picture's `src` its shipped file's URL, each colour role resolved as the
+ * app shows it now and each `rem` written as `px` at 16, else an image file's `<img>`. `roles` maps an Exact role's
+ * name to the CSS the page writes it with; `resolve(css)` is the colour the page computes for a CSS colour. */
+export function carried(node, base, roles = {}, resolve = computed(node)) {
   const names = (node.getAttribute('data-datatransfernames') ?? '').split('\n');
   const files = (node.getAttribute('data-datatransferfiles') ?? '').split('\n').filter(Boolean).map((entry, at) => {
-    // A name's trailing spaces encoded, which the URL parser would otherwise strip
-    const href = new URL(entry.replace(/ +$/, (spaces) => '%20'.repeat(spaces.length)), base).href;
+    const href = absolute(entry, base);
     const own = entry.slice(entry.lastIndexOf('/') + 1);
     // The name D14 admitted, else the file's own; the type is the file's own suffix's
     return { href, name: names[at] || own, type: typeOf(own) };
   });
   const text = node.getAttribute('data-datatransfertext') || '', url = node.getAttribute('data-datatransferurl') || '';
-  if (!text && !url && !files.length) return null;
+  const rawType = node.getAttribute('data-datatransfertype');
+  const rawData = node.getAttribute('data-datatransferdata');
+  const customType = rawType != null && rawData != null && isValidCustomType(rawType) && isValidCustomData(rawData) ? rawType : null;
+  const customData = customType != null ? rawData : null;
+  if (!text && !url && !files.length && customType == null) return null;
   const image = files.find((f) => f.type.startsWith('image/'));
-  const first = files[0];
+  const first = files[0], formatted = node.getAttribute('data-datatransferhtml') || '';
+  const escaped = (href) => href.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  // The canonical form writes each `src` escaped and quoted (exact_plan::canonical_html)
+  const unescape = (v) => v.replace(/&(?:amp|lt|gt|quot|#39);/g, (e) => UNESCAPES[e]);
+  const linked = formatted.replace(/<img src="([^"]*)"/g, (_, src) => `<img src="${escaped(absolute(unescape(src), base))}"`)
+    .replace(/ style="([^"]*)"/g, (_, style) => ` style="${escaped(pageStyle(unescape(style), roles, resolve))}"`);
   return {
     text,
     uris: [url, ...files.map((f) => f.href)].filter(Boolean),
-    html: image ? `<img src="${image.href.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">` : '',
+    html: formatted ? linked : image ? `<img src="${escaped(image.href)}">` : '',
     download: first ? `${first.type}:${first.name}:${first.href}` : '',
+    files,
+    ...(customType != null ? { customType, customData } : {}),
+  };
+}
+
+const SYSTEM = new Set(['accentcolor', 'accentcolortext', 'activetext', 'buttonborder', 'buttonface', 'buttontext', 'canvas',
+  'canvastext', 'field', 'fieldtext', 'graytext', 'highlight', 'highlighttext', 'linktext', 'mark', 'marktext',
+  'selecteditem', 'selecteditemtext', 'visitedtext']);
+/** A canonical `style` as a page that drops it reads it (D19, "The web"): each colour role as the colour the app shows
+ * now, so a dark app's text lands as its light colour, and each `rem` as `px` at 16, since a `rem` there is that page's
+ * root size. A canonical `style` splits at each `;`, and only a family's name holds a quote. A role the page cannot
+ * resolve leaves its declaration out, so the destination's own colour shows: the wasm target's glue passes no table of
+ * roles, so there an Exact role's declaration goes, and CSS's system colours resolve. */
+function pageStyle(style, roles, resolve) {
+  return style.split(';').map((d) => d.trim()).filter(Boolean).flatMap((decl) => {
+    const colon = decl.indexOf(':'), name = decl.slice(0, colon), value = decl.slice(colon + 2);
+    if (name === 'font-family') return [`${decl};`];
+    let lost = false;
+    const words = value.split(' ').map((word) => {
+      if (/^-?(?:\d+(?:\.\d+)?|\.\d+)rem$/.test(word)) return `${Number((parseFloat(word) * 16).toFixed(3))}px`;
+      const exact = word.startsWith('-exact-');
+      if (!exact && !SYSTEM.has(word.toLowerCase())) return word;
+      const css = exact ? (Object.hasOwn(roles, word.slice(7)) ? roles[word.slice(7)] : null) : word;
+      const colour = css == null ? null : resolve(css);
+      if (colour == null) lost = true;
+      return colour;
+    });
+    return lost ? [] : [`${name}: ${words.join(' ')};`];
+  }).join(' ');
+}
+
+/** The colour `node`'s page computes for a CSS colour, in its scheme and with its custom properties, or null. */
+function computed(node) {
+  return (css) => {
+    const doc = node?.ownerDocument, at = doc?.body ?? doc?.documentElement;
+    if (!at || !css) return null;
+    const probe = doc.createElement('span');
+    probe.style.color = css;
+    if (!probe.style.color) return null;
+    at.append(probe);
+    const colour = doc.defaultView.getComputedStyle(probe).color;
+    probe.remove();
+    return colour || null;
   };
 }
 
@@ -117,8 +168,8 @@ function decide(event, owns, down, inPage, input) {
 /** A drag that begins nothing. */
 const CANCEL = Symbol('cancel');
 
-function readPayload(event, node, base) {
-  return node && node !== CANCEL && !event.defaultPrevented ? carried(node, base) : null;
+function readPayload(event, node, base, roles) {
+  return node && node !== CANCEL && !event.defaultPrevented ? carried(node, base, roles) : null;
 }
 
 /** Does what `decide` said: gives the drag the node's data, pictured as the node when the browser began it at another
@@ -136,6 +187,7 @@ function give(event, decision, data) {
   if (data.uris.length) transfer.setData('text/uri-list', data.uris.join('\r\n'));
   if (data.html) transfer.setData('text/html', data.html);
   if (data.download) transfer.setData('DownloadURL', data.download);
+  if (data.customType != null && data.customData != null) transfer.setData(data.customType, data.customData);
   transfer.effectAllowed = 'copy';
   if (event.target !== decision) {
     const box = decision.getBoundingClientRect();
@@ -189,11 +241,12 @@ function turnOff(now, waiting) {
  * and the one the last primary down went down in until the next, turns off the drag of every draggable node around it,
  * since Firefox selects no text by a mouse in a field inside a node it may drag. `input` and `waiting` are the wasm
  * wait's (views.js): the presses it followed, and the nodes it wrote `false`. */
-export function listen(root = globalThis.document, owns = () => true, { signal, input, waiting } = {}) {
+export function listen(root = globalThis.document, owns = () => true, { signal, input, waiting, roles = {} } = {}) {
   owned = owns;
   signal?.addEventListener('abort', () => {
     fields.clear();
     turnOff(new Set());
+    endLift();
     owned = () => true;
   });
   const protect = ({ field, held }, waiting) => {
@@ -212,19 +265,73 @@ export function listen(root = globalThis.document, owns = () => true, { signal, 
   const getRootNode = (root.defaultView?.Node ?? globalThis.Node)?.prototype.getRootNode;
   const inPage = (node) => node != null && (getRootNode ?? node.getRootNode).call(node, { composed: true }) === root;
   const given = new WeakMap();
+  const view = root.defaultView ?? globalThis;
   root.addEventListener('dragstart', (event) => {
     if (event.isTrusted === false) return;
     // The browser runs one drag at a time, so a new one ends the following of any whose end never came
     if (session) end(session);
+    endLift();
     const node = decide(event, owns, downForDrag(presses, event), inPage, presses);
-    const data = readPayload(event, node, root.baseURI ?? globalThis.document?.baseURI);
+    const data = readPayload(event, node, root.baseURI ?? globalThis.document?.baseURI, roles);
     give(event, node, data);
-    if (!data) return;
-    given.set(event, { node, data });
-    // Followed from here, as a listener at the node may stop the event's propagation; a node whose target binds
-    // `dragstart` or `dragend` is marked so
+    if (!data || event.defaultPrevented) return;
+    // Followed from here, as a listener at the node may stop the event's propagation.
     const source = event.composedPath?.()[0] ?? event.target;
-    if (node.exactDragEvents) follow(event, node, source, (el) => inPage(el) && owns(el));
+    // Provisional same-page lift snapshot (LLP 1094.002 D2, D4): confirmed after
+    // `dragstart` dispatch reaches document bubble (`restored = true`) without
+    // cancellation, with direct `source` capture `dragend` cleanup for detached
+    // nodes even when neither `dragstart` nor `dragend` is bound.
+    const onSourceEnd = (ev) => {
+      if (ev.isTrusted === false) return;
+      endLift(lift);
+      globalThis.exact?.documents?.endHover?.();
+    };
+    const onBlur = (ev) => {
+      if (ev.isTrusted === false) return;
+      endLift(lift);
+      globalThis.exact?.documents?.endHover?.();
+    };
+    const hasWindowBubble = Boolean(view && view !== root && view.addEventListener);
+    const onWindowDragStart = (ev) => {
+      if (ev !== event) return;
+      view.removeEventListener?.('dragstart', onWindowDragStart);
+      if (ev.isTrusted === false) return;
+      const src = ev.composedPath?.()[0] ?? ev.target;
+      if (inPage(node) && inPage(src) && owns(node)) {
+        give(ev, node, data);
+        if (!ev.defaultPrevented) lift.restored = true;
+      } else ev.preventDefault();
+      if (ev.defaultPrevented) endLift(lift);
+    };
+    const blurStop = new AbortController();
+    const lift = {
+      startEvent: event,
+      confirmed: false,
+      restored: false,
+      source,
+      node,
+      presenterId: node.ownerDocument ?? root,
+      nodeId: node.dataset?.view ?? null,
+      incarnation: node.exactIncarnation ?? 0,
+      hasText: Boolean(data.text),
+      hasUrl: Boolean(node.getAttribute('data-datatransferurl')),
+      filesMeta: data.files,
+      customType: data.customType ?? null,
+      customData: data.customData ?? null,
+      refusedOnDrop: false,
+      cleanup() {
+        source?.removeEventListener?.('dragend', onSourceEnd, true);
+        if (hasWindowBubble) view.removeEventListener?.('dragstart', onWindowDragStart);
+        blurStop.abort();
+      },
+    };
+    given.set(event, { node, data, lift, hasWindowBubble });
+    source?.addEventListener?.('dragend', onSourceEnd, true);
+    if (hasWindowBubble) view.addEventListener('dragstart', onWindowDragStart, { signal: blurStop.signal });
+    view?.addEventListener?.('blur', onBlur, { signal: blurStop.signal });
+    beginLift(lift);
+    // A node whose target binds `dragstart` or `dragend` is marked so
+    if (node.exactDragEvents) follow(event, node, source, (el) => inPage(el) && owns(el), lift);
   }, { capture: true, signal });
   // Given again where the event reaches the document, over what a listener at the node wrote: the drag carries the
   // data the node declared as it began. A listener that took the node or the browser's source out of the page, into
@@ -237,16 +344,25 @@ export function listen(root = globalThis.document, owns = () => true, { signal, 
     given.delete(event);
     if (!payload) return;
     const source = event.composedPath?.()[0] ?? event.target;
-    if (inPage(payload.node) && inPage(source) && owns(payload.node)) give(event, payload.node, payload.data);
-    else event.preventDefault();
+    if (inPage(payload.node) && inPage(source) && owns(payload.node)) {
+      give(event, payload.node, payload.data);
+      if (!event.defaultPrevented && !payload.hasWindowBubble) payload.lift.restored = true;
+    } else event.preventDefault();
+    if (event.defaultPrevented) endLift();
   }, { signal });
-  // The page's own hover and drop of the drag come after its source's `dragstart`, so the start goes first if its timer
-  // has not run: the window's capture listeners run before any in the document.
-  const view = root.defaultView ?? globalThis;
-  for (const type of ['dragenter', 'drop']) {
-    view.addEventListener(type, (event) => { if (session && event.isTrusted !== false) begun(session); }, { capture: true, signal });
+  // The page's own hover and drop of the drag come after its source's `dragstart`, so confirmation and start run first
+  // if their timer has not run: the window's capture listeners run before any in the document.
+  for (const type of ['dragenter', 'dragover', 'drop', 'dragend']) {
+    view.addEventListener(type, (event) => {
+      if (event.isTrusted === false) return;
+      confirmActiveLift();
+      if (session && (type === 'dragenter' || type === 'drop')) begun(session);
+    }, { capture: true, signal });
   }
-  root.addEventListener('dragend', (event) => { if (session) ended(session, event); }, { capture: true, signal });
+  root.addEventListener('dragend', (event) => {
+    if (event.isTrusted !== false) endLift();
+    if (session) ended(session, event);
+  }, { capture: true, signal });
 }
 
 /** The drag a node of the app began (D16), `{ node, start, source, at, live, started }`: the node, the browser's
@@ -259,8 +375,8 @@ let session = null;
  * in the page; then its `dragend` with the browser's `dropEffect`, once that event's dispatch is over. Neither changes
  * what the drag carries. The page's own drop of the drag is delivered within its event, before the browser's
  * `dragend`: the drag carries no file item, the one kind a drop waits for (drag-in.js `receive`). */
-function follow(start, node, source, live) {
-  const s = session = { node, start, source, at: offset(node, start), live, started: false };
+function follow(start, node, source, live, lift = null) {
+  const s = session = { node, start, source, at: offset(node, start), client: [start.clientX, start.clientY], live, lift, started: false };
   setTimeout(() => begun(s));
   // WebKit sends a source removed during the drag its `dragend` alone
   s.onEnd = (event) => ended(s, event);
@@ -281,7 +397,7 @@ function ended(s, event) {
   if (session !== s) return;
   end(s);
   // What the drag did and the keys held are read now, and told once the browser's dispatch is over
-  const effect = event.dataTransfer?.dropEffect === 'copy' ? 'copy' : 'none';
+  const effect = !s.lift?.refusedOnDrop && event.dataTransfer?.dropEffect === 'copy' ? 'copy' : 'none';
   const keys = { shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey };
   setTimeout(() => tell(s, 'dragend', effect, keys));
 }
@@ -294,7 +410,7 @@ function end(s) {
 /** Tells the node the drag's `kind`, unless it is gone from the page or the app. */
 function tell(s, kind, effect, event) {
   if (!s.live(s.node)) return;
-  const detail = { x: s.at[0], y: s.at[1], effect, shift: event.shiftKey, ctrl: event.ctrlKey, alt: event.altKey, meta: event.metaKey };
+  const detail = { x: s.at[0], y: s.at[1], cx: s.client[0], cy: s.client[1], effect, shift: event.shiftKey, ctrl: event.ctrlKey, alt: event.altKey, meta: event.metaKey };
   s.node.dispatchEvent(new CustomEvent(`exact${kind}`, { detail }));
 }
 

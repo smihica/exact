@@ -1,0 +1,164 @@
+import { test } from 'bun:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, resolve } from 'node:path';
+import { crateDir, fresh, unitDepInfo } from './cargo-dep-info.mjs';
+
+function makeCase(fn) {
+  const root = mkdtempSync(resolve(tmpdir(), 'exact-dep-info-'));
+  try { fn(root); }
+  finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+test('unitDepInfo keeps crate names starting with lib intact for non-lib-prefixed outputs', () => {
+  for (const [ext, prefix] of [['.so', 'lib'], ['.dylib', 'lib'], ['.a', 'lib'], ['.rlib', 'lib'], ['.rmeta', 'lib'], ['.dll', ''], ['.wasm', ''], ['.lib', ''], ['', '']]) {
+    const stem = prefix + 'libfoo';
+    const modes = !ext ? ['out-unhashed'] : ext === '.rmeta' ? ['out-direct'] : ['out-hashed', 'out-direct'];
+    for (const mode of modes) {
+      makeCase(root => {
+        const profile = resolve(root, 'target/release');
+        const executable = mode === 'out-unhashed';
+        const src = resolve(root, executable ? 'src/main.rs' : 'src/lib.rs');
+        const out = resolve(profile, 'build/libfoo/a11ce00000000000/out');
+        const hash = mode === 'out-hashed' || mode === 'out-direct' ? '-a11ce00000000000' : '';
+        const unitFile = `${stem}${hash}${ext}`;
+        const depFile = `libfoo${hash}.d`;
+        mkdirSync(out, { recursive: true });
+        mkdirSync(profile, { recursive: true });
+        const reported = mode === 'out-direct' ? resolve(out, unitFile) : resolve(profile, `${stem}${ext}`);
+        writeFileSync(reported, 'selected-bytes');
+        writeFileSync(resolve(out, unitFile), 'selected-bytes');
+        const expected = resolve(out, depFile);
+        writeFileSync(expected, `${expected}: ${src}\n`);
+        // Non-lib-prefixed products retain `lib` in the crate name.
+        if (!prefix) {
+          const decoy = resolve(out, depFile.replace(/^lib/, ''));
+          writeFileSync(decoy, `${decoy}: ${src}\n`);
+        }
+        const metadata = {
+          target_directory: resolve(root, 'target'),
+          build_directory: resolve(root, 'target'),
+          packages: [{ id: 'pkg-libfoo', name: 'libfoo' }],
+        };
+        const filenames = ext === '.dll' && mode !== 'out-direct'
+          ? [resolve(profile, `${stem}.dll.lib`), reported]
+          : [reported];
+        if (ext === '.dll' && mode !== 'out-direct') writeFileSync(filenames[0], 'import-lib');
+        const message = {
+          package_id: 'pkg-libfoo',
+          filenames,
+          executable: executable ? reported : null,
+          target: { name: 'libfoo', src_path: src, kind: [executable ? 'bin' : 'cdylib'] },
+        };
+        assert.equal(unitDepInfo(message, root, metadata), expected, `${ext} ${mode}`);
+      });
+    }
+  }
+});
+
+test('unitDepInfo ignores Windows .dll.lib import libraries when resolving a copied DLL', () => {
+  makeCase(root => {
+    const profile = resolve(root, 'target/x86_64-pc-windows-msvc/release');
+    const out = resolve(profile, 'build/game-gpu/a11ce00000000000/out');
+    const src = resolve(root, 'src/lib.rs');
+    mkdirSync(out, { recursive: true });
+    const imp = resolve(profile, 'game_gpu.dll.lib');
+    const dll = resolve(profile, 'game_gpu.dll');
+    writeFileSync(imp, 'import-lib');
+    writeFileSync(dll, 'dll-bytes');
+    writeFileSync(resolve(out, 'game_gpu-a11ce00000000000.dll'), 'dll-bytes');
+    const expected = resolve(out, 'game_gpu-a11ce00000000000.d');
+    writeFileSync(expected, `${expected}: ${src}\n`);
+    const metadata = {
+      target_directory: resolve(root, 'target'),
+      build_directory: resolve(root, 'target'),
+      packages: [{ id: 'gpu', name: 'game-gpu' }],
+    };
+    const message = {
+      package_id: 'gpu',
+      filenames: [imp, dll],
+      executable: null,
+      target: { name: 'game_gpu', src_path: src, kind: ['cdylib'] },
+    };
+    assert.equal(unitDepInfo(message, root, metadata), expected);
+  });
+});
+
+test.each(['build-script', 'windows-build-script'])('unitDepInfo resolves a %s with a null executable', kind => {
+  makeCase(root => {
+    const out = resolve(root, 'intermediate/debug/build/artifact-probe/29d092c8efdae7f4/out');
+    const artifact = resolve(out, kind === 'windows-build-script' ? 'build_script_build.exe' : 'build_script_build');
+    const src = resolve(root, 'build.rs');
+    const expected = resolve(out, 'build_script_build.d');
+    mkdirSync(out, { recursive: true });
+    writeFileSync(artifact, 'build script');
+    const message = {
+      reason: 'compiler-artifact',
+      filenames: [artifact],
+      executable: null,
+      target: { name: 'build-script-build', src_path: src, kind: ['custom-build'] },
+    };
+    assert.throws(() => unitDepInfo(message, root), /no matching rustc unit/);
+    writeFileSync(expected, `${expected}: build.rs\n`);
+    assert.equal(unitDepInfo(message, root), expected);
+  });
+});
+
+test('unitDepInfo resolves an uplifted example to its rustc dep-info', () => {
+  makeCase(root => {
+    const metadata = {
+      target_directory: resolve(root, 'products'),
+      build_directory: resolve(root, 'intermediate'),
+      packages: [{ id: 'probe', name: 'artifact-probe' }],
+    };
+    const artifact = resolve(metadata.target_directory, 'debug/examples/demo-run');
+    const out = resolve(metadata.build_directory, 'debug/build/artifact-probe/5de76d4165ba5f7d/out');
+    const src = resolve(root, 'examples/demo-run.rs');
+    const expected = resolve(out, 'demo_run.d');
+    mkdirSync(dirname(artifact), { recursive: true });
+    mkdirSync(out, { recursive: true });
+    writeFileSync(artifact, 'example');
+    writeFileSync(resolve(dirname(artifact), 'demo-run.d'), `${artifact}: ${src}\n`);
+    writeFileSync(resolve(out, 'demo_run'), 'example');
+    writeFileSync(expected, `${expected}: examples/demo-run.rs\n`);
+    const message = {
+      reason: 'compiler-artifact',
+      package_id: 'probe',
+      filenames: [artifact],
+      executable: artifact,
+      target: { name: 'demo-run', src_path: src, kind: ['example'] },
+    };
+    assert.equal(unitDepInfo(message, root, metadata), expected);
+  });
+});
+
+test('crateDir and fresh find the nearest [package] Cargo.toml even under a path containing /src/ (#2309)', () => {
+  makeCase(root => {
+    const repo = resolve(root, 'src/exact');
+    const crate = resolve(repo, 'kernel');
+    const schema = resolve(crate, 'tables/schema.json');
+    const src = resolve(crate, 'src/lib.rs');
+    const wsFile = resolve(repo, 'rust-toolchain.toml');
+    const target = resolve(repo, 'target/debug');
+    const product = resolve(target, 'contract');
+    const dep = resolve(target, 'contract.d');
+    mkdirSync(resolve(crate, 'tables'), { recursive: true });
+    mkdirSync(resolve(crate, 'src'), { recursive: true });
+    mkdirSync(target, { recursive: true });
+    writeFileSync(resolve(repo, 'Cargo.toml'), '[workspace]\nmembers = ["kernel"]\n');
+    writeFileSync(resolve(repo, 'Cargo.lock'), '# lock\n');
+    writeFileSync(wsFile, '[toolchain]\nchannel = "stable"\n');
+    writeFileSync(resolve(crate, 'Cargo.toml'), '[package]\nname = "exact-kernel"\nversion = "0.1.0"\n');
+    writeFileSync(schema, '{}');
+    writeFileSync(src, 'pub fn ok() {}\n');
+    // Dep-info lists a crate input outside `src/` and a workspace-level file, both under `/src/exact/`.
+    assert.equal(crateDir(schema), crate);
+    assert.equal(crateDir(src), crate);
+    assert.equal(crateDir(wsFile), null);
+    assert.equal(crateDir(resolve(target, 'build/exact-kernel/0123456789abcdef/out/gen.rs')), null);
+    writeFileSync(dep, `${product}: ${src} ${schema} ${wsFile}\n`);
+    writeFileSync(product, 'bin');
+    assert.equal(fresh(product, dep), true);
+  });
+});

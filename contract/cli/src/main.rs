@@ -640,11 +640,21 @@ fn tests(args: &[String]) -> ExitCode {
                     fn needs_program(step: &Step) -> bool {
                         match step {
                             Step::PreferExtension { .. }
+                            | Step::FailSource { .. }
+                            | Step::PassSource { .. }
+                            | Step::ExpectSent { .. }
+                            | Step::TapListed { .. }
                             | Step::ExpectState {
                                 value: StateOperand::State(_),
                                 ..
                             } => true,
                             Step::Perf { steps, .. } => steps.iter().any(needs_program),
+                            Step::Drag { during, path, .. } => during
+                                .iter()
+                                .chain(path.iter().flat_map(|leg| &leg.during))
+                                .any(|op| {
+                                    matches!(op, contract_syntax::DuringOp::Expect(s) if needs_program(s))
+                                }),
                             _ => false,
                         }
                     }
@@ -664,8 +674,9 @@ fn tests(args: &[String]) -> ExitCode {
                     return ExitCode::SUCCESS;
                 }
             };
-            let substitutes = contract::check_test_substitutes(&app, &file, None);
-            let mut t = contract::tests_with_defaults(file.tests, &file.launch);
+            let mut t = contract::tests_with_defaults(file.tests.clone(), &file.launch);
+            let substitutes =
+                contract::check_and_resolve_test_substitutes(&app, &file, &mut t, None);
             let mut p = file.properties;
             let properties = if p.is_empty() {
                 Ok(())

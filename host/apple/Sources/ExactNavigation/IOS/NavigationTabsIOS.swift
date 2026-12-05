@@ -6,9 +6,9 @@
 // Each tab's stack is kept as the router keeps it (LLP 1038 §7's "one
 // navigation owner per tab"), so a scroll offset, a draft or a pushed screen
 // survives a switch. The authored `tablist` supplies the items — a symbol
-// over a label, its `-fill` symbol when selected — and takes no room while
-// the bar shows, or the bar's where the author wrote rows between the panels
-// and it (TabBarRoomIOS.swift). A tap on the bar is UIKit's (`TabDelegateProxy`): on another
+// over a label, its `-fill` symbol when selected — and takes no room, or
+// that of what UIKit keeps at the page's bottom where the author wrote rows
+// between the panels and it (TabBarRoomIOS.swift). A tap on the bar is UIKit's (`TabDelegateProxy`): on another
 // tab, Exact presses that tab's authored tab inside `shouldSelect`, so the
 // router follows; on the selected tab above its root, UIKit pops the stack,
 // which the router follows as a Back. Under the agent
@@ -27,7 +27,11 @@ import ExactKit
 /// straight to the app's delegate. Each call goes to the app's delegate it
 /// came to, even when Exact's handling retires the container.
 final class TabDelegateProxy: ForwardingDelegate, UITabBarControllerDelegate {
-    weak var host: NavigationHost?
+    private weak var hostRef: NavigationHost?
+    var host: NavigationHost? {
+        get { hostRef?.livePresenter != nil ? hostRef : nil }
+        set { hostRef = newValue }
+    }
     var app: UITabBarControllerDelegate? { appDelegate as? UITabBarControllerDelegate }
 
     func tabBarController(_ tabs: UITabBarController, shouldSelect controller: UIViewController) -> Bool {
@@ -48,7 +52,7 @@ final class TabDelegateProxy: ForwardingDelegate, UITabBarControllerDelegate {
         app?.tabBarController?(tabs, willBeginCustomizing: controllers)
         // (An app's native code can have an image of its own come to the bar)
         (tabs as? TabController)?.mark.watch(tabs) { [weak host, weak tabs] in
-            host?.tabController === tabs && host?.presenter.session?.natives.hasAppModule == false
+            host?.tabController === tabs && host?.livePresenter?.session?.natives.hasAppModule == false
         }
     }
 
@@ -73,6 +77,12 @@ extension NavigationHost {
     /// Whether Exact's tab bar shows: not under the agent's own chrome,
     /// which sees the authored tablist (LLP 1021 D4's one presentation).
     package var tabBarShows: Bool { tabController != nil && tabOwner === tabController && !ExactEnv.authoredChrome && !tablistAppearanceNone }
+    /// Whether the app's own `tabContainer` hatch owns the tabs (neither Exact's
+    /// `UITabBarController` nor its drawn container for >5 `appearance="none"` tabs).
+    var hasAppTabContainer: Bool { tabController == nil && tabOwner != nil && !(tabOwner is DrawnTabContainer) }
+    private static func needsDrawnTabContainer(_ tabs: NavigationTabs) -> Bool {
+        tabs.tablist.wrote("appearance") && tabs.tablist.style["appearance"]?.string == "none" && tabs.panels.count > 5
+    }
     /// Whether UIKit's tab bar stands for `node`: a root tab, or what it holds, while the bar shows.
     func tabBarStands(for node: NodeView) -> Bool {
         guard tabBarShows, let tabs = container.flatMap({ NavigationTabs.of($0, presenter) }) else { return false }
@@ -96,25 +106,34 @@ extension NavigationHost {
         // assume one where the plan gives no answer
         let kernel = presenter.rootTabs[p.root.id]
         let needsNavigation = Dictionary(zip(kernel?.panels ?? [], kernel?.navigation ?? []), uniquingKeysWith: { $1 })
-        let navs = tabs.panels.enumerated().map { index, panel in
-            let routes = index == p.at ? first : base(p.wanted[index])
-            let navigation = needsNavigation[panel.id] ?? true
-            let owner: UIViewController
-            if UIDevice.current.userInterfaceIdiom == .pad, !ExactEnv.authoredChrome, routes.isEmpty,
-               kernel?.possibleSplits.contains(panel.id) == true {
-                owner = PendingTab(navigation: navigation)
-            } else {
-                owner = makeTabStack(panel.id, routes, navigation: navigation)
+        let navs = ApplyProfile.time("nav.tabs.stacks") {
+            tabs.panels.enumerated().map { index, panel in
+                let routes = index == p.at ? first : base(p.wanted[index])
+                let navigation = needsNavigation[panel.id] ?? true
+                let owner: UIViewController
+                if UIDevice.current.userInterfaceIdiom == .pad, !ExactEnv.authoredChrome, routes.isEmpty,
+                   kernel?.possibleSplits.contains(panel.id) == true {
+                    owner = PendingTab(navigation: navigation)
+                } else {
+                    owner = makeTabStack(panel.id, routes, navigation: navigation)
+                }
+                tabStacks[panel.id] = owner
+                return owner
             }
-            tabStacks[panel.id] = owner
-            return owner
         }
         split = tabSplits[tabPanels[p.at]]
         primaryNavigation = split?.list ?? (navs[p.at] as? UINavigationController)
-        syncItems(tabs)
+        ApplyProfile.time("nav.tabs.items") { syncItems(tabs) }
         let owned = askTabContainer(tabs, selected: p.at)
         tabContainerAsked = presenter.session?.natives.hatchesConnected == true
-        let holder: UIViewController = owned ?? {
+        let authored = tabs.tablist.wrote("appearance") && tabs.tablist.style["appearance"]?.string == "none"
+        tablistAppearanceNone = authored
+        let holder: UIViewController = ApplyProfile.time("nav.tabs.container") { owned ?? {
+            if authored && navs.count > 5 {
+                let drawn = DrawnTabContainer()
+                drawn.setViewControllers(navs, selected: p.at)
+                return drawn
+            }
             let container = TabController()
             container.host = self
             if #available(iOS 18.0, tvOS 18.0, *), buildsTabs(tabs) {
@@ -124,32 +143,34 @@ extension NavigationHost {
                 container.selectedIndex = p.at
             }
             tabController = container
-            tablistAppearanceNone = tabs.tablist.wrote("appearance") && tabs.tablist.style["appearance"]?.string == "none"
             if ExactEnv.authoredChrome || tablistAppearanceNone { hideTabBar(container) }
             // A path's glyph is sized by the idiom and the size class: the items again as either changes (and
             // once the bar is in its window, whose traits it then has).
-            container.tabBar.registerForTraitChanges([UITraitUserInterfaceIdiom.self, UITraitHorizontalSizeClass.self]) { [weak self] (_: UITabBar, _: UITraitCollection) in
-                self?.resyncTabItems()
+            container.tabBar.registerForTraitChanges([UITraitUserInterfaceIdiom.self, UITraitHorizontalSizeClass.self]) { [weak self, weak presenter = livePresenter] (_: UITabBar, _: UITraitCollection) in
+                guard let self, presenter != nil else { return }
+                resyncTabItems()
             }
             // A width becoming regular on an iPad makes the bar the floating one, which the stack's wish then hides.
             // A size class change on either axis moves tabs between the bar and More, their routes with them, which
             // the routes' moves report (`moved(into:)`, LLP 1075.003 §9.16); a sync in the next turn follows them and
             // builds the rows a More list on screen gains.
-            container.registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { [weak self] (tabs: UITabBarController, previous: UITraitCollection) in
+            container.registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { [weak self, weak presenter = livePresenter] (tabs: TabController, previous: UITraitCollection) in
+                guard let self, presenter != nil else { return }
                 let now = tabs.traitCollection
                 // (Only an iPad's bar changes with the width, between floating and not)
-                if previous.horizontalSizeClass != now.horizontalSizeClass, now.userInterfaceIdiom == .pad { self?.refollowTabBarWish() }
+                if previous.horizontalSizeClass != now.horizontalSizeClass, now.userInterfaceIdiom == .pad { refollowTabBarWish() }
                 // Skip the change UIKit reports as the container enters or leaves a window, from or to unspecified
-                let known = [previous.horizontalSizeClass, previous.verticalSizeClass, now.horizontalSizeClass, now.verticalSizeClass].allSatisfy { $0 != .unspecified }
-                if known { self?.syncNextTurn() }
+                if tabs.hasKnownSizeClassChange(from: previous) { syncNextTurn() }
             }
             #if os(iOS)
-            adoptMore(container.moreNavigationController)
+            // Only bars with more than five tabs use UIKit's More controller; reading
+            // `moreNavigationController` otherwise eagerly constructs a UIMoreListController.
+            if navs.count > 5 { adoptMore(container.moreNavigationController) }
             #endif
             return container
-        }()
+        }() }
         tabOwner = holder
-        mount(holder, in: parent, at: p.root)
+        ApplyProfile.time("nav.tabs.mount") { mount(holder, in: parent, at: p.root) }
         tint(tabs.tablist)
         // Kept under the agent too, where the authored tablist shows in the
         // bar's place: a real touch refuses it (LLP 1080.000 D7).
@@ -158,7 +179,8 @@ extension NavigationHost {
             presenter.session?.natives.tabsHatch(container, event: 0)
             tabsHatched = true
         }
-        presenter.session?.log("navigation: \(navs.count) tabs in \(owned.map { "the app's \(type(of: $0))" } ?? "a UITabBarController")\(ExactEnv.authoredChrome ? " (the authored tablist shows)" : "")")
+        let ownerKind = owned.map { "the app's \(type(of: $0))" } ?? (holder is DrawnTabContainer ? "a drawn tab container" : "a UITabBarController")
+        presenter.session?.log("navigation: \(navs.count) tabs in \(ownerKind)\(ExactEnv.authoredChrome ? " (the authored tablist shows)" : "")")
     }
 
     private func mount(_ holder: UIViewController, in parent: UIViewController, at root: NodeView) {
@@ -199,7 +221,7 @@ extension NavigationHost {
         guard !tabContainerAsked, presenter.modalHost.routes.isEmpty, !presenter.modalHost.inTransition, presentedNavigations.isEmpty,
               let root = self.container, let tabs = NavigationTabs.of(root, presenter), let parent = container.parent else { return }
         tabContainerAsked = true
-        // The stacks go without Exact's clearance for the rows on its bar (LLP 1083.000 D4), and get none until
+        // The stacks go without Exact's clearance for the rows above the tablist's room (LLP 1083.000 D4), and get none until
         // they have moved; when Exact's container keeps them, the next pass gives it back
         releaseRowStacks()
         // Offer the stacks in place: a container the hook returns takes them from Exact's, as UIKit moves any
@@ -266,12 +288,12 @@ extension NavigationHost {
     /// `URL(string:)` does not parse (such as one with a malformed host), a
     /// full queue. Its refusals name a URL as `urlName` does.
     func tabIntent(_ kind: UInt32, _ text: String) -> Bool {
-        guard tabController == nil, tabOwner != nil else { return false }
+        guard hasAppTabContainer else { return false }
         let term = tabOwnerTerm
         switch kind {
         case 0:
-            return presenter.elements.later("tabs", "back()") { [weak self] in
-                guard let self, inTerm(term) else { return }
+            return presenter.elements.later("tabs", "back()") { [weak self, weak presenter = livePresenter] in
+                guard let self, let presenter, inTerm(term) else { return }
                 if inTransition || presenter.modalHost.inTransition { return backRefused("a transition is running") }
                 switch agentBack() {
                 case nil: backRefused("nothing is beneath the top of the stack in front")
@@ -283,14 +305,14 @@ extension NavigationHost {
             let call = "open(\(Self.urlName(text)))", bytes = text.utf8.count
             if presenter.elements.refusedOverBound("tabs", call, bytes: bytes) { return false }
             guard !text.isEmpty, let url = URL(string: text) else { return false }
-            return presenter.elements.later("tabs", call, bytes: bytes) { [weak self] in
-                guard let self, inTerm(term), let session = presenter.session else { return }
+            return presenter.elements.later("tabs", call, bytes: bytes) { [weak self, weak presenter = livePresenter] in
+                guard let self, let presenter, inTerm(term), let session = presenter.session else { return }
                 if !session.openURL(url) { session.log("hatch tabs: \(call) refused: the session did not take it") }
             }
         case 2:
             guard let index = Int(text) else { return false }
-            return presenter.elements.later("tabs", "select(\(index))") { [weak self] in
-                guard let self, inTerm(term) else { return }
+            return presenter.elements.later("tabs", "select(\(index))") { [weak self, weak presenter = livePresenter] in
+                guard let self, let presenter, inTerm(term) else { return }
                 guard let tab = authoredTab(index), tab.handlers.contains("press"), !tab.disabled else {
                     presenter.session?.log("hatch tabs: select(\(index)) refused: the tab is gone, disabled or has no press")
                     return
@@ -329,17 +351,26 @@ extension NavigationHost {
     }
 
     /// Swap a replacement row's clearance with the native bar in one layout.
-    /// Showing the bar with the row's inset still installed makes UIKit retain both.
+    /// Showing the bar with the row's inset still installed makes UIKit retain both. On iOS 26.5 clearing the inset and
+    /// showing the bar in one layout leaves the stack on screen with both too, until its own view is marked and laid out
+    /// again (measured with a hand-built `UITabBarController`: the stack's safe area reads 133 for the bar's 83 and a
+    /// cleared 50, then 83; iOS 27.0 reads 83 at once), so the swap marks it. Laying the cleared inset out before the bar
+    /// shows reads 83 as well, and moves a scroller resting at its end by the inset.
+    /// The rows the tablist's room moves change places in one layout too, with what UIKit keeps under them.
     @available(iOS 18.0, tvOS 18.0, *)
     func setTabBarHidden(_ hidden: Bool, in tabs: UITabBarController, animated: Bool) {
         let before = besideOwner === tabs ? besideInsets.bottom : 0
+        let movesRows = adoptedTablist.flatMap({ presenter.views[$0] }).flatMap(rowsAbove) != nil
         clearBesideRoutes(tabBarHidden: hidden)
-        let replacesRow = before > 0 || (besideOwner === tabs && besideInsets.bottom > 0)
+        let replacesRow = before > 0 || (besideOwner === tabs && besideInsets.bottom > 0) || movesRows
         if replacesRow {
             UIView.performWithoutAnimation {
                 tabs.setTabBarHidden(hidden, animated: false)
                 tabs.view.layoutIfNeeded()
-                for stack in primaryStacks { stack.viewIfLoaded?.layoutIfNeeded() }
+                for stack in primaryStacks {
+                    if !hidden, stack.viewIfLoaded?.window != nil { stack.view.setNeedsLayout() }
+                    stack.viewIfLoaded?.layoutIfNeeded()
+                }
             }
         } else {
             tabs.setTabBarHidden(hidden, animated: animated)
@@ -350,7 +381,8 @@ extension NavigationHost {
     /// Before installing: a root that gains, loses or changes its tabs, or a
     /// stack that starts or stops splitting (its root route asks for the split
     /// or says `navigationSplit="none"` now, or, on an iPad outside a tab, the
-    /// rule finds or loses a list whose rows push; LLP 1127 D1, D2, D19), gets its
+    /// rule finds or loses a list whose rows push, or that list becomes or
+    /// stops being a grid of columns; LLP 1127 D1, D2, D19), gets its
     /// containers again (the router's stacks are untouched). While the
     /// runner cannot say whether the stack splits (a sync inside a callback
     /// it waits on), the containers stay, and the stack is asked again on
@@ -358,7 +390,8 @@ extension NavigationHost {
     func reshape(_ p: Projection) {
         let panels = p.tabs?.panels.map(\.id) ?? []
         guard primaryOwner != nil else { return }
-        let tabsChanged = panels != tabPanels || builtTabsChanged(p)
+        let drawnMismatch = p.tabs.map { !hasAppTabContainer && (tabOwner is DrawnTabContainer) != Self.needsDrawnTabContainer($0) } ?? false
+        let tabsChanged = panels != tabPanels || builtTabsChanged(p) || drawnMismatch
         var startsOrStops = false
         if !tabsChanged, p.tabs == nil {
             guard let rule = splitRule(p.chosen.first) else { return askSplitNextTurn() }
@@ -384,8 +417,8 @@ extension NavigationHost {
     func askSplitNextTurn() {
         guard !splitAskOwed else { return }
         splitAskOwed = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+        DispatchQueue.main.async { [weak self, weak presenter = livePresenter] in
+            guard let self, presenter != nil else { return }
             splitAskOwed = false
             resync()
         }
@@ -398,7 +431,7 @@ extension NavigationHost {
         if adoptedTablist != tabs.tablist.id {
             adoptedTablist = tabs.tablist.id
             measuredTablist = nil
-            if tabController == nil { presenter.session?.natives.tabNodesChanged(tabs.tabs.map(\.id)) }
+            if hasAppTabContainer { presenter.session?.natives.tabNodesChanged(tabs.tabs.map(\.id)) }
             presenter.segments.sync()
         }
         let authored = tabs.tablist.wrote("appearance") && tabs.tablist.style["appearance"]?.string == "none"
@@ -462,8 +495,10 @@ extension NavigationHost {
             if let container = tabController, container.selectedViewController !== navs[p.at], navs[p.at] !== tapping {
                 selectInUIKit(p.at, in: container)
                 refollowTabBarWish() // (no push or pop: the stack it shows keeps its wish)
+            } else if let drawn = tabOwner as? DrawnTabContainer {
+                drawn.select(p.at)
             }
-            if tabController == nil { presenter.session?.natives.tabsHatch(nil, event: 2, index: p.at) }
+            if hasAppTabContainer { presenter.session?.natives.tabsHatch(nil, event: 2, index: p.at) }
         }
         // Follow More's stack for a tab under More: selecting it moved its routes there
         primaryNavigation = split?.list ?? ((routesStack(p.at) ?? navs[p.at]) as? UINavigationController)
@@ -809,6 +844,23 @@ extension NavigationHost {
         if ScreenshotMode.uikitAnimationsOff { UIView.performWithoutAnimation(select) } else { select() }
     }
 
+    #if EXACT_AGENT
+    /// Whether UIKit is still showing a tab it selected, for the agent's settle. On iOS 26.5 an animated selection is a
+    /// transition, one made in code included: the tab's view is in no window when the selection returns, is in it
+    /// 0.1 s later, and the coordinator ends after that (measured with a hand-built `UITabBarController`; on iOS 27.0,
+    /// and inside `UIView.performWithoutAnimation`, the tab is in the window when the selection returns, with no
+    /// coordinator). It counts only in a scene the app connected that is not in the background now: a test process
+    /// with no app keeps the coordinator and never shows the tab, and in the background UIKit can leave a transition
+    /// unfinished, as it does a push (`canAnimate`).
+    var tabSelectionInFlight: Bool {
+        guard let tabs = tabController, let scene = tabs.viewIfLoaded?.window?.windowScene, scene.activationState != .background,
+              UIApplication.shared.connectedScenes.contains(scene),
+              let transition = tabs.transitionCoordinator, transition.presentationStyle == .none else { return false }
+        // Between two of the container's own tabs: a coordinator it inherits from an ancestor moves other controllers
+        return [UITransitionContextViewControllerKey.from, .to].allSatisfy { transition.viewController(forKey: $0)?.tabBarController === tabs }
+    }
+    #endif
+
     /// Whether a tap may let UIKit pop a stack to its root: only where Back
     /// goes (LLP 1035.001 D1); else the journal says why.
     private func backAllows(_ pop: String) -> Bool {
@@ -863,7 +915,7 @@ extension NavigationHost {
         // What the press left decides: it may have shown another tab or route, or answered the tap itself.
         let selected = tabController.map { tabs in sequence(first: c as UIViewController, next: \.parent).contains { $0 === tabs.selectedViewController } } ?? true
         guard selected, presentedNavigations.isEmpty, c.navigationController.map({ $0.topViewController === c }) ?? true,
-              let sv = contentScrollView(of: c) else { return }
+              let sv = contentScrollView(of: c), sv.allowsVerticalScroll else { return }
         let node = contentScroller(of: c)
         if let node, presenter.collections.owns(node.id), let requests, presenter.collections.lastRequest(node.id) != requests[node.id] ?? 0 { return }
         if let node, let asks, node.lastScrollAsk > asks { return }
@@ -876,12 +928,14 @@ extension NavigationHost {
         guard scrollsToTopAnimated else { return restAtTop(sv, in: c) }
         let top = openTop(sv, in: c)
         guard abs(top - sv.contentOffset.y) > 0.5 else { return }
+        if node?.scrollView === sv { node?.scrollsToTop() }
         let aim = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: top), in: sv, clamped: false)
         sv.setContentOffset(aim, animated: true)
-        // The bar can change in flight (a filter projected into it, a fold): where the scroll landed as aimed, it goes
-        // on to the top under the bar as it is then
+        // The bar can change in flight (a filter moving into or out of it, a fold), and the page's band moves the offset
+        // with it, which UIKit's animation carries to its end (iOS 27.1): it goes on to the top under the bar as it is
+        // then, wherever it landed, unless a finger holds the list (a drag that took it dropped this)
         node?.afterScrollAnimation = { [weak sv] in
-            guard let sv, abs(sv.contentOffset.y - aim.y) < 0.5, abs(sv.contentOffset.y + sv.adjustedContentInset.top) > 0.5 else { return nil }
+            guard let sv, !sv.isTracking, abs(sv.contentOffset.y + sv.adjustedContentInset.top) > 0.5 else { return nil }
             return PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: -sv.adjustedContentInset.top), in: sv)
         }
     }
@@ -951,7 +1005,7 @@ extension NavigationHost {
     /// tablist paints again.
     func retireTabs() {
         projectSidebarFooter(nil)
-        // The stacks leave without Exact's clearance for the rows on the bar, and get none back while they go
+        // The stacks leave without Exact's clearance for the rows above the tablist's room, and get none back while they go
         releaseRowStacks()
         #if os(iOS)
         // The retiring container shows no accessory again, whatever UIKit calls back during the release
@@ -974,7 +1028,7 @@ extension NavigationHost {
         }
         releaseMore()
         if tabsHatched, tabController != nil { presenter.session?.natives.tabsHatch(tabController, event: 1) }
-        if tabController == nil, tabOwner != nil { presenter.session?.natives.tabsHatch(nil, event: 3) }
+        if hasAppTabContainer { presenter.session?.natives.tabsHatch(nil, event: 3) }
         // Let the selected tab's stack, which `primaryNavigation` names while there are tabs, go with its container,
         // as the other tabs' stacks do: until a projection installs a new primary owner, `fitOwner` has none to take
         // out of the retired container
@@ -1019,12 +1073,17 @@ extension NavigationHost {
         presenter.modalHost.inheritFromAncestors()
         followAuthoredTablist()
         #if os(iOS)
-        barHosted.refreshOverflow()
+        barHosted.refreshNames()
         // A batch that projects nothing (a scroller's rows, a pane given back) can change the accessory's authored
         // ancestors or free a named element another host held, and no picture drawn for a batch outlives it: while
         // an accessory is claimed or named, unless the covers already owe a pass, one runs once the batch ends
         let named = container.flatMap { presenter.rootTabs[$0.id]?.accessory } != nil
-        if tabAccessory != nil || named, !tabAccessoryOwed { presenter.afterBatch { [weak self] in self?.projectTabAccessory() } }
+        if tabAccessory != nil || named, !tabAccessoryOwed {
+            presenter.afterBatch { [weak self, weak presenter = livePresenter] in
+                guard let self, presenter != nil else { return }
+                projectTabAccessory()
+            }
+        }
         #endif
     }
 
@@ -1089,7 +1148,9 @@ extension NavigationHost {
         var blocks: [(id: UInt32, block: HostBlock, placement: BlockPlacement?)] = []
         #if os(iOS)
         if let pane = sidebarFooterPane, let root = container, presenter.views[pane.node.id] === pane.node {
-            let rect = pane.window == nil ? CGRect.zero : pane.convert(pane.bounds, to: root.container)
+            // In the root's own box, as a route's block is (`OwnerBlocks.placement`): a root that scrolls holds the
+            // tab container in its content, which `root.container` names
+            let rect = pane.window == nil ? CGRect.zero : pane.convert(pane.bounds, to: root)
             blocks.append((pane.node.id, .size(pane.bounds.size), BlockPlacement(rect: rect, within: root.id)))
         }
         if let accessory = tabAccessoryBlock { blocks.append(accessory) }

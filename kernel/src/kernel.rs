@@ -28,10 +28,12 @@ pub(crate) mod block;
 mod cover;
 mod document;
 mod edge_bar;
+mod edge_scrollers;
 mod environment;
 mod geometry;
 mod height_targets;
 mod history;
+mod in_place;
 use history::RetainedReceipt;
 pub(crate) mod ignore;
 mod intrinsic;
@@ -46,12 +48,14 @@ mod provenance;
 pub(crate) mod readers;
 mod regions;
 mod replacement;
+mod reports;
 mod root_fit;
 mod segments;
 mod session_update;
 pub(crate) mod targets;
 mod window_map;
 pub(crate) use intrinsic::apply_projection;
+mod pinned_depth;
 mod row_memo;
 mod scroll_terms;
 mod sticky;
@@ -60,21 +64,26 @@ mod trim;
 mod wide;
 
 pub(crate) use block::{apply as apply_block, publication_start, Blocks};
-pub use block::{BlockAxis, BlockMeasure, BlockShown, HostBlock};
+pub use block::{
+    BlockAxis, BlockMeasure, BlockShown, BlockSpace, FitCandidate, FitCarry, FitLimits, FitResult,
+    FitState, FitStep, HostBlock,
+};
 pub(crate) use cover::{
     apply as apply_cover, chain_changed as cover_chain_changed,
     children_changed as cover_children_changed, contributed_padding as cover_padding, is_room,
-    restyle as restyle_cover, room_moves, style_changed as cover_style_changed,
+    layout_hidden, restyle as restyle_cover, room_moves, style_changed as cover_style_changed,
 };
 pub use cover::{credited_edges, HostCover};
 pub use edge_bar::BarEdgeEffect;
-pub use keyboard::{Keyboard, KeyboardFacts, KeyboardPolicy, KeyboardReport};
+pub use keyboard::{Keyboard, KeyboardFacts, KeyboardPolicy, KeyboardReport, PairedSearch};
 pub use margins::OwnerMargins;
 pub use owner_update::{
-    decode_registration, encode_registration, BarRegion, OwnerChrome, OwnerUpdate, VerticalBarEdge,
+    decode_registration, encode_registration, BarRegion, Overscan, OwnerChrome, OwnerUpdate,
+    VerticalBarEdge,
 };
 pub use provenance::{Contribution, Operation};
 pub use regions::{RegionKind, ReservedRegion};
+pub(crate) use scroll_terms::reach_sets;
 pub use scroll_terms::ScrollTerms;
 pub use session_update::SessionUpdate;
 pub use sticky::StickyConstraint;
@@ -159,6 +168,16 @@ impl<'a> NodeRef<'a> {
         crate::style::top_layer::layout_position(self.arena, self.slot)
     }
 
+    /// Containing block of a `position: fixed` node (LLP 1083.001 D2).
+    pub fn fixed_containing_block(&self) -> Option<crate::FixedContainingBlock> {
+        crate::style::fixed::containing_block(self.arena, self.slot)
+    }
+
+    /// Whether this node establishes a CSS containing block for `position: fixed` descendants.
+    pub fn is_fixed_containing_block(&self) -> bool {
+        crate::style::fixed::establishes_cb(self.arena, self.slot)
+    }
+
     /// The editor content box in this native field's local frame (LLP 1104 D5).
     pub fn field_content_rect(&self) -> Option<Frame> {
         self.arena.field_content_rect(self.slot)
@@ -185,12 +204,13 @@ impl<'a> NodeRef<'a> {
     /// The node whose own row supplies `id` here: this node when it sets the
     /// row; for a row the schema marks inherited, the nearest logical ancestor
     /// that does; `None` when the initial value applies (LLP 1035.000 D1).
+    /// For line height this also names a text style inherited through a clear.
     /// Which rows have own values stays in `style.mask`, and which declarations the
     /// author wrote in `style.written`; this is where a computed value came
     /// from.
     pub fn source_of(&self, id: StyleId) -> Option<ViewId> {
         self.arena
-            .inherited_source(self.slot, id)
+            .provenance_source(self.slot, id)
             .map(|s| self.arena.local_id(s))
     }
 
@@ -254,9 +274,20 @@ impl<'a> NodeRef<'a> {
     /// Empty means true; missing/invalid values inherit. None leaves the
     /// editor's platform/user default in charge, without changing authored props.
     pub fn spellcheck(&self) -> Option<bool> {
+        self.inherited_html_bool(PropId::Spellcheck)
+    }
+
+    /// The nearest explicit HTML `writingsuggestions` hint in the logical tree
+    /// (HTML Living Standard §6.10.2). Empty means true; missing/invalid values
+    /// inherit; None leaves the platform default in charge.
+    pub fn writing_suggestions(&self) -> Option<bool> {
+        self.inherited_html_bool(PropId::WritingSuggestions)
+    }
+
+    fn inherited_html_bool(&self, prop: PropId) -> Option<bool> {
         let mut slot = Some(self.slot);
         while let Some(current) = slot {
-            if let Some(value) = self.arena.props(current).str(PropId::Spellcheck) {
+            if let Some(value) = self.arena.props(current).str(prop) {
                 if value.is_empty() || value.eq_ignore_ascii_case("true") {
                     return Some(true);
                 }
@@ -303,44 +334,24 @@ impl<'a> NodeRef<'a> {
         runs
     }
 
-    /// Whether this is an image in a paragraph's text (LLP 1011.002): its
-    /// paragraph measures and places it.
-    pub fn is_inline_image(&self) -> bool {
-        self.arena.is_inline_image(self.slot)
-    }
-
-    /// The box an image in a paragraph's text reserves there, as its run
-    /// carries it (LLP 1011.002); `None` for any other node.
-    pub fn inline_box(&self) -> Option<crate::InlineBox> {
-        self.arena
-            .is_run_image(self.slot)
-            .then(|| crate::text::inline_box::inline_image(self.arena, self.slot).reserved)
-    }
-
-    /// [`Self::text_runs`]' text as it is read and copied (LLP 1011.002
-    /// D4): an image's `aria-label` in its run's place, nothing without one.
-    pub fn read_runs(&self) -> Vec<std::borrow::Cow<'a, str>> {
+    /// The node each of a paragraph's [`Self::text_runs`] is made from, in
+    /// their order: a text leaf, or an image in the text (LLP 1011.002).
+    /// Empty for a text input, whose runs are its own.
+    pub fn text_leaves(&self) -> Vec<ViewId> {
         let mut leaves = Vec::new();
         self.arena.text_leaves(self.slot, &mut leaves);
-        let arena = self.arena;
-        self.text_runs()
-            .into_iter()
-            .zip(leaves)
-            .map(|(run, leaf)| match run.inline {
-                Some(_)
-                    if arena.computed_source(leaf, StyleId::Visibility).visibility
-                        != crate::Visibility::Visible =>
-                {
-                    "".into()
-                }
-                Some(_) => arena
-                    .props(leaf)
-                    .str(PropId::AccessibilityLabel)
-                    .unwrap_or("")
-                    .into(),
-                None => run.text,
-            })
-            .collect()
+        for leaf in &mut leaves {
+            *leaf = self.arena.local_id(*leaf);
+        }
+        leaves
+    }
+
+    /// [`Self::text_runs`]' text as it is read and set in a title
+    /// (LLP 1011.002 D4): an image's `aria-label` in its run's place, and
+    /// nothing for an image that has none, is `aria-hidden` or is not
+    /// `visibility: visible`.
+    pub fn read_runs(&self) -> Vec<std::borrow::Cow<'a, str>> {
+        self.arena.read_runs(self.slot)
     }
 
     /// The scale this paragraph is drawn at, as its last layout chose it
@@ -384,6 +395,8 @@ pub struct Kernel {
     provisional_layouts: u64,
     /// The layouts made whose frames and observations stand.
     layouts: u64,
+    /// What hosts' reports changed of the geometry facts' inputs (LLP 1123 D6).
+    reports: reports::Reports,
     receipts: VecDeque<RetainedReceipt>,
     document_commit: Option<Box<txn::DocumentCommit>>,
     region: Option<crate::region::RegionState>,
@@ -400,6 +413,9 @@ pub struct Kernel {
     /// before this kernel's measurer measured any: a new one asks about
     /// every symbol again (`measure_symbols`).
     symbol_revision: Option<u64>,
+    /// The measurer's revision the kernel last measured UIKit's segmented controls under
+    /// (`Kernel::measure_segments`): a new one measures every group again.
+    segments_revision: Option<u64>,
     /// Paragraphs whose inline-image box changed outside a commit (`inline_image_resized`).
     pub(crate) inline_image_paragraphs: Vec<NodeKey>,
     /// This kernel as a holder of wide colours, for the table's sweep.
@@ -492,6 +508,7 @@ impl Kernel {
             incarnation: 1,
             provisional_layouts: 0,
             layouts: 0,
+            reports: Default::default(),
             receipts: VecDeque::new(),
             document_commit: None,
             region: None,
@@ -500,6 +517,7 @@ impl Kernel {
             detached: false,
             awaiting: Default::default(),
             symbol_revision: None,
+            segments_revision: None,
             inline_image_paragraphs: Vec::new(),
             wide: Default::default(),
         }
@@ -526,6 +544,7 @@ impl Kernel {
             self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
         }
         self.measure_symbols(true);
+        self.measure_segments();
         self.reopen_whole();
     }
 
@@ -641,6 +660,7 @@ impl Kernel {
         let mut result = self.region_pass(slot, offer, inputs)?;
         self.solve_region_observations(slot, offer, inputs, &withheld, &mut result)?;
         self.layouts += 1;
+        self.reports.laid_out(&self.arena);
         Ok(result)
     }
 
@@ -742,54 +762,57 @@ impl Kernel {
         offer: Offer,
         presented: &[PresentedHeight],
     ) -> Result<LayoutReceipt, KernelError> {
-        self.mirror();
-        engine(&mut self.layout).reset_size_cache_counts();
-        let slot = self.layout_root_slot(root, offer)?;
-        for (i, sample) in presented.iter().enumerate() {
-            self.validate_presented_height(slot, *sample)?;
-            if presented[..i].iter().any(|p| p.node == sample.node) {
-                return Err(LayoutError::DuplicatePresentedHeight(sample.node).into());
+        let out = (|| -> Result<LayoutReceipt, KernelError> {
+            self.mirror();
+            engine(&mut self.layout).reset_size_cache_counts();
+            let slot = self.layout_root_slot(root, offer)?;
+            for (i, sample) in presented.iter().enumerate() {
+                self.validate_presented_height(slot, *sample)?;
+                if presented[..i].iter().any(|p| p.node == sample.node) {
+                    return Err(LayoutError::DuplicatePresentedHeight(sample.node).into());
+                }
             }
-        }
-        self.replace_env(self.arena.env().with_viewport(offer))?;
-        self.imply_blocks();
-        engine(&mut self.layout).present_heights(&self.arena, presented);
-        // The root, then each subtree a host gave a block (LLP 1115.002 D8.2).
-        // The root in the window's aspect-fit guide, where a host fits it to one (LLP 1123 D16)
-        let offer = self.root_offer(slot, offer);
-        let first = self.lay_out_roots(slot, offer);
-        // Measure every observation again after a pass that failed, whose frames no receipt names
-        if first.is_err() {
-            self.arena.observations.invalidate();
-        }
-        let result = match first {
-            ok @ Ok(_) => ok,
-            Err(LayoutError::Engine(_)) => {
-                // The engine tree is derived state: rebuild it from the columns and retry once.
-                self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
-                engine(&mut self.layout).present_heights(&self.arena, presented);
-                self.lay_out_roots(slot, offer)
+            self.replace_env(self.arena.env().with_viewport(offer))?;
+            self.imply_blocks();
+            engine(&mut self.layout).present_heights(&self.arena, presented);
+            // The root, then each subtree a host gave a block (LLP 1115.002 D8.2) or aspect-fit guide (LLP 1123 D16)
+            let offer = self.root_offer(slot, offer);
+            let first = self.lay_out_roots(slot, offer);
+            // Measure every observation again after a pass that failed, whose frames no receipt names
+            if first.is_err() {
+                self.arena.observations.invalidate();
             }
-            Err(e) => Err(e),
-        };
-        let mut receipt = match result {
-            Ok(receipt) => receipt,
-            Err(e) => {
-                // Taffy may have cached the safe zero used to contain the bad
-                // callback result. Rebuild derived state so the next valid
-                // measurement retries instead of publishing that cache.
-                self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
-                return Err(e.into());
+            let result = match first {
+                ok @ Ok(_) => ok,
+                Err(LayoutError::Engine(_)) => {
+                    // The engine tree is derived state: rebuild it from the columns and retry once.
+                    self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
+                    engine(&mut self.layout).present_heights(&self.arena, presented);
+                    self.lay_out_roots(slot, offer)
+                }
+                Err(e) => Err(e),
+            };
+            let mut receipt = match result {
+                Ok(receipt) => receipt,
+                Err(e) => {
+                    // Rebuild derived state so the next valid measurement retries instead of publishing cached zeros.
+                    self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
+                    return Err(e.into());
+                }
+            };
+            let relayout = &mut |k: &mut Kernel| Ok(k.lay_out_roots(slot, offer)?);
+            self.solve_observations(slot, relayout, &[], &mut receipt)?;
+            self.layouts += 1;
+            self.reports.laid_out(&self.arena);
+            receipt.epoch = self.epoch;
+            if engine(&mut self.layout).provisional_chrome() {
+                self.provisional_layouts += 1;
             }
-        };
-        let relayout = &mut |k: &mut Kernel| Ok(k.lay_out_roots(slot, offer)?);
-        self.solve_observations(slot, relayout, &[], &mut receipt)?;
-        self.layouts += 1;
-        receipt.epoch = self.epoch;
-        if engine(&mut self.layout).provisional_chrome() {
-            self.provisional_layouts += 1;
-        }
-        Ok(receipt)
+            Ok(receipt)
+        })();
+        self.arena.observations.takings.adopted.clear();
+        self.arena.observations.starts.clear();
+        out
     }
 
     fn layout_root_slot(&self, root: ViewId, offer: Offer) -> Result<u32, KernelError> {
@@ -1099,6 +1122,8 @@ impl Kernel {
         // Public arena cloning itself creates a fresh paragraph namespace;
         // rehydration is not the only way callers can fork authored state.
         let mut arena = self.arena.clone();
+        // What this kernel's measurer answered is not the new one's to give
+        arena.segment_measures.clear();
         let layout: Option<Box<dyn LayoutMirror>> = Some(Box::new(LayoutTree::rebuild(&mut arena)));
         let mut selectors = SelectorIndex::new();
         for slot in arena.iter_live() {
@@ -1113,6 +1138,7 @@ impl Kernel {
             incarnation: self.incarnation,
             provisional_layouts: self.provisional_layouts,
             layouts: self.layouts,
+            reports: self.reports.clone(),
             receipts: VecDeque::new(),
             document_commit: None,
             region: None,
@@ -1121,6 +1147,7 @@ impl Kernel {
             detached: self.detached,
             awaiting: Default::default(),
             symbol_revision: None,
+            segments_revision: None,
             inline_image_paragraphs: Vec::new(),
             wide: Default::default(),
         }

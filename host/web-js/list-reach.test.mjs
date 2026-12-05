@@ -339,8 +339,8 @@ test('a list that opens at its end keeps its last visible row when rows land bef
       await run(['start', 'today', ...plain], r => [r[0], r[1], ...page, ...r.slice(2)], 0, true, () => {}),
       await run(plain, insert(5), 0, true, () => {}, c => asked.push(c.startAsked)),
       await run(plain, insert(5), 0, true, () => {}, c => c.rearm(0)),
-      await run(plain, insert(5), 0, true, () => {}, c => c.update(c.items.map(x => x), [c.idents, c.dups], true)),
-      await run(plain, insert(5), 0, true, () => {}, c => c.update(c.items.map(x => x === 0 ? -0 : x), [c.idents, c.dups])),
+      await run(plain, insert(5), 0, true, () => {}, c => c.update(c.items.map(x => x), [c.idents, c.keys, c.dups], true)),
+      await run(plain, insert(5), 0, true, () => {}, c => c.update(c.items.map(x => x === 0 ? -0 : x), [c.idents, c.keys, c.dups])),
       await run(plain, insert(5), 0, false, () => {}, c => asked.push(c.startAsked)),
       // What the start asked, kept only by the list that opens at its end (reach.rs \`disarm_edge\`).
       asked,
@@ -458,4 +458,29 @@ test('a held reader below a page is offered the next only where the band reaches
     return [await run(11, 29.8), await run(11, 32), await run(20, 32), await run(20, 32, '500%')];
   })()`);
   expect(result).toEqual([[1, 352, 330, 2], [1, 352, 352, 1], [1, 640, 640, 1], [1, 640, 640, 2]]);
+}, 60_000);
+
+// #2286: a tall scroll-start="end" list whose rows exceed the estimate must not fire reachstart during opening.
+test('scroll-start="end" suppresses reachstart while opening tall rows and fires once scrolled to start', async () => {
+  const result = await evaluate(`(async () => {
+    const el = document.createElement('div');
+    el.style.cssText = 'height:700px;width:400px;overflow:auto';
+    document.getElementById('exact-root').append(el);
+    let starts = 0;
+    const own = rt.scope(() => list.vl(el, () => Array.from({length:31}, (_, i) => i), i => i(), (w, i) => {
+      const row = document.createElement('div');
+      row.textContent = String(i());
+      row.style.height = (60 + (i() % 5) * 85) + 'px';
+      w.append(row);
+    }, {est:32, pw:[], ph:[700], atEnd: true, start: () => { starts++; }}));
+    rt.settled();
+    await exact.lists.pending(); await exact.lists.settle();
+    const atMount = starts;
+    await new Promise(resolve => { el.addEventListener('scroll', resolve, {once:true}); el.scrollTop = 0; });
+    await exact.lists.settle();
+    const afterScroll = starts;
+    rt.end(own); el.remove(); rt.settled();
+    return { atMount, afterScroll };
+  })()`);
+  expect(result).toEqual({ atMount: 0, afterScroll: 1 });
 }, 60_000);

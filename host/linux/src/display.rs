@@ -374,6 +374,7 @@ pub fn run<D: DataSource + Default>(config: &mut Config, started: Instant) -> i3
             }
         }
     }
+    config.mark_the_persons_acts();
     let boot = match ink {
         Some(device) => exact_painted::app::boot_scanout_presenter::<D>(config, viewport, device),
         None => exact_painted::app::boot_presenter::<D>(config, viewport),
@@ -516,14 +517,15 @@ impl<D: DataSource> event_loop::Events<D> for Events {
             }
         }
         for event in events {
-            if let Err(error) = pointer::dispatch(
-                p,
-                &mut self.pointer,
-                self.viewport,
-                self.scale,
-                crate::rotation::input(self.rotation, event),
-                now,
-            ) {
+            let event = crate::rotation::input(self.rotation, event);
+            let at = (self.viewport, self.scale);
+            // A coalesced touch batch has one sample time for fling velocity.
+            let at_ms = if self.pointer.scroll.is_some() {
+                now
+            } else {
+                wall()
+            };
+            if let Err(error) = pointer::dispatch(p, &mut self.pointer, at, event, at_ms) {
                 eprintln!("exact: {error}");
             }
         }

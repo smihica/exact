@@ -234,6 +234,50 @@ fn a_failed_export_retries_while_idle() {
 }
 
 #[test]
+fn each_startup_metric_is_placed_at_its_own_mark() {
+    let marks = json!({ "didFinishLaunching": 2.0, "present": 104.0, "interactive": 230.0, "reported": 210.0 });
+    let at = |name| startup_time(&marks, name, 100.0);
+    assert!((at("coldLaunchTime") - 99.792).abs() < 1e-9);
+    assert!((at("timeToFirstRender") - 99.894).abs() < 1e-9);
+    assert_eq!(
+        at("timeToInteractive"),
+        100.0,
+        "a mark after `reported` is placed at it"
+    );
+    assert_eq!(startup_time(&json!({}), "timeToFirstRender", 100.0), 100.0);
+}
+
+#[test]
+fn going_to_the_background_sends_without_the_debounce() {
+    let (posted, received) = mpsc::channel();
+    let (url, seen) = sink(move |_| {
+        posted.send(()).unwrap();
+        (200, "")
+    });
+    let (s, _dir) = service(&url, "background");
+    let (events, idle) = mpsc::channel();
+    for e in [
+        json!({ "kind": "app.event", "name": "before.background" }),
+        json!({ "kind": "background" }),
+        json!({ "kind": "app.event", "name": "queued.behind" }),
+    ] {
+        events.send(e).unwrap();
+    }
+    let worker = std::thread::spawn(move || s.run(idle));
+    received
+        .recv_timeout(DEBOUNCE / 2)
+        .expect("sent before the debounce");
+    let (path, rows, _) = seen.lock().unwrap()[0].clone();
+    assert!(path.ends_with("/v1/logs"), "{path}");
+    assert_eq!(
+        rows, 2,
+        "the send carries the event queued behind `background`"
+    );
+    drop(events);
+    worker.join().unwrap();
+}
+
+#[test]
 fn custom_events_follow_observes_rules() {
     let (url, seen) = sink(|_| (200, ""));
     let (mut s, _dir) = service(&url, "events");

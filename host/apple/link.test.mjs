@@ -356,7 +356,7 @@ public final class Member: ExactPackage, ExactCredentialMember {
     const main = write('Fixture.swift', `import Foundation
 import MachO
 private var answer: [String: Any] = [:]
-private var loadReports = 0
+private var loadReports = 0, said: UInt32 = 0
 @_cdecl("fixture_run") public func fixtureRun() {
 func loaded(_ name: String) -> Bool {
     (0..<_dyld_image_count()).contains { String(cString: _dyld_get_image_name($0)).hasSuffix("/lib\\(name).dylib") }
@@ -364,21 +364,21 @@ func loaded(_ name: String) -> Bool {
 func session() -> ExactModule {
     ExactComposedModule(context: ExactModuleContext(json: [:], host: nil, changed: { _, _, _ in }, now: { _ in 0 }))
 }
+func later(_ module: ExactModule, _ body: [String: Any]) -> UInt32 {
+    said = 0
+    precondition(ExactExtensions.later(module, body, reply: ExactReply(ctx: UnsafeMutableRawPointer(bitPattern: 1)) { _, status, bytes, count in
+        (said, answer) = (status, try! JSONSerialization.jsonObject(with: Data(bytes: bytes!, count: count)) as! [String: Any])
+    }))
+    return said
+}
 func ask(_ module: ExactModule, _ value: String) -> String {
-    let reply = ExactReply(ctx: UnsafeMutableRawPointer(bitPattern: 1)) { _, status, bytes, count in
-        precondition(status == 200)
-        answer = try! JSONSerialization.jsonObject(with: Data(bytes: bytes!, count: count)) as! [String: Any]
-    }
-    precondition(ExactExtensions.later(module, ["extension": "passkeys", "send": "get", "args": ["publicKey": [:], "identity": value]], reply: reply))
-    precondition(answer["identity"] as? String == value)
+    precondition(later(module, ["extension": "passkeys", "send": "get", "args": ["publicKey": [:], "identity": value]]) == 200 && answer["identity"] as? String == value)
     return answer["session"] as! String
 }
 let first = session(), second = session()
 ExactExtensions.created(first)
 precondition(!loaded("Owner") && !loaded("Member") && !loaded("Starting"))
-func tell(_ body: [String: Any]) {
-    precondition(ExactExtensions.later(first, body, reply: ExactReply(ctx: nil) { _, status, _, _ in precondition(status == 200) }))
-}
+func tell(_ body: [String: Any]) { precondition(later(first, body) == 200) }
 tell(["extension": "passkeys", "preferred": ["status": "old"], "permissions": ["access": "denied"]])
 tell(["extension": "passkeys", "preferred": ["status": "latest"], "permissions": ["access": "granted"]])
 tell(["extension": "passkeys", "foreground": false])
@@ -412,9 +412,9 @@ precondition((status["preferred"] as? [String: String])?["status"] == "latest")
 precondition((status["permissions"] as? [String: String])?["access"] == "granted")
 precondition(status["foreground"] as? Bool == false && status["initialForeground"] as? Bool == false)
 precondition(status["angle"] as? Double == 90)
-let failed = try! ExactExtensions.call(first, ["extension": "missing", "sync": "status"])!
-precondition(failed["error"] as? String == "NotSupportedError")
-precondition((failed["message"] as? String)?.contains("libMissing.dylib") == true)
+for name in ["absent", "passkeys"] { precondition(later(first, ["extension": name, "op": "ping"]) == 600 && answer as? [String: String] == ["error": "NotSupportedError"]) }
+let failures = [later(first, ["extension": "missing", "source": "status"]) == 600 ? answer : [:], try! ExactExtensions.call(first, ["extension": "missing", "sync": "status"])!]
+for failed in failures { precondition(failed["error"] as? String == "NotSupportedError" && (failed["message"] as? String)?.contains("libMissing.dylib") == true) }
 precondition(!loaded("Missing"))
 let a = ask(first, "first"), b = ask(second, "second")
 precondition(loaded("Owner") && loaded("Member"))
@@ -690,7 +690,7 @@ test.skipIf(process.platform !== 'darwin')('production share extensions keep sou
   const dir = mkdtempSync(join(tmpdir(), 'exact-share-symbols-'));
   const run = (command, args) => {
     const r = spawnSync(command, args, { encoding: 'utf8', maxBuffer: 32 << 20 });
-    assert.equal(r.status, 0, `${command}: ${r.stderr}`);
+    assert.equal(r.status, 0, `${command}: ${r.error ?? r.stderr}`);
     return r;
   };
   const uuid = path => /UUID: ([A-F0-9-]+)/.exec(run('dwarfdump', ['--uuid', path]).stdout)?.[1];
@@ -719,7 +719,7 @@ test.skipIf(process.platform !== 'darwin')('production share extensions keep sou
         const dsym = join(symbols, 'ExactShare.appex.dSYM');
         assert.ok(uuid(binary));
         assert.equal(uuid(dsym), uuid(binary));
-        assert.match(run('dwarfdump', ['--debug-info', dsym]).stdout, /ShareInbox.swift/);
+        assert.match(run('dwarfdump', ['--show-sources', dsym]).stdout, /(^|\/)ShareInbox\.swift$/m);
       } else {
         assert.match(names, /^[0-9a-f]+ [a-z] /m);
         assert.ok(!existsSync(symbols));
@@ -963,14 +963,14 @@ test('production links the baked set; development links costly frameworks by use
     ['ExactGroupedLists', 'ExactMarkdown', 'ExactCollections', 'ExactSurfaces', 'ExactDrag', 'ExactPickers', 'ExactAuthSession', 'ExactPresence', 'ExactEffects', 'ExactSvg', 'ExactImages', 'ExactNativeViews', 'ExactControls', 'ExactFlights', 'ExactSticky', 'ExactNotifications', 'ExactHostEventMailbox', 'ExactActivities', 'ExactWakeCarriers', 'ExactGradients', 'ExactTraces', 'ExactWakeLock', 'ExactContentRegions', 'ExactVideo', 'ExactWebViews', 'ExactSound', 'ExactMIDI', 'ExactAnimations', 'ExactNavigation', 'ExactTextSelection', 'ExactWidgetPublication', 'ExactToolDoor', 'ExactIndexMirror', 'ExactDialogs', 'ExactSharing', 'ExactDragOut', 'ExactDragIn']);
   assert.deepEqual(appleComposition({ uses: ['picker', 'media_picker'] }, false, [], auth).products,
     ['ExactGroupedLists', 'ExactMarkdown', 'ExactCollections', 'ExactSurfaces', 'ExactDrag', 'ExactPickers', 'ExactMediaPicker', 'ExactAuthSession', 'ExactPresence', 'ExactEffects', 'ExactSvg', 'ExactImages', 'ExactNativeViews', 'ExactControls', 'ExactFlights', 'ExactSticky', 'ExactNotifications', 'ExactHostEventMailbox', 'ExactActivities', 'ExactWakeCarriers', 'ExactGradients', 'ExactTraces', 'ExactWakeLock', 'ExactContentRegions', 'ExactVideo', 'ExactWebViews', 'ExactSound', 'ExactMIDI', 'ExactAnimations', 'ExactNavigation', 'ExactTextSelection', 'ExactWidgetPublication', 'ExactToolDoor', 'ExactIndexMirror', 'ExactDialogs', 'ExactSharing', 'ExactDragOut', 'ExactDragIn']);
-  assert.deepEqual(appleComposition(graph, false, ['auth_session']).products.includes('ExactAuthSession'), true);
-  assert.deepEqual(appleComposition({ uses: ['numerals'] }, false).products.includes('ExactNumerals'), true);
-  assert.ok(!appleComposition(graph, false).products.includes('ExactNumerals'));
-  // TipKit and SwiftUI cost every launch: a tip links them in development too only by use.
-  assert.deepEqual(appleComposition({ uses: ['tips'] }, false).products.includes('ExactTips'), true);
-  assert.ok(!appleComposition(graph, false).products.includes('ExactTips'));
-  assert.equal(appleComposition(undefined, false).link, 'all');
-  assert.equal(appleComposition(graph, true).link, 'all');
+  assert.equal(appleComposition(graph, false, ['auth_session']).products.includes('ExactAuthSession'), true);
+  // Numerals, TipKit, SwiftUI and QuickLook cost every launch: linked in development too only by use.
+  for (const [use, prod] of [['numerals', 'ExactNumerals'], ['tips', 'ExactTips'], ['show_file', 'ExactShowFile']]) {
+    assert.deepEqual([appleComposition({ uses: [use] }, false).products.includes(prod), appleComposition(graph, false).products.includes(prod)], [true, false]);
+  }
+  assert.deepEqual(appleComposition({ uses: ['share'] }, true, [], baked(['share'])).products, ['ExactSharing']);
+  assert.deepEqual(appleComposition({ uses: ['share', 'show_file'] }, true, [], baked(['share', 'show_file'])).products, ['ExactSharing', 'ExactShowFile']);
+  assert.deepEqual([appleComposition(undefined, false).link, appleComposition(graph, true).link], ['all', 'all']);
 });
 
 // The production hello bake that `metrics.mjs --long` measures (`IOS_HELLO_BYTES`), when one is on disk:
@@ -1088,7 +1088,7 @@ agentSymbolCheck('production omits the agent, hatch diagnostics, CSS filter, SVG
       assert.match(symbols, line('_exact_outstanding$'), `${bake.platform} positive control for the exports`);
       assert.doesNotMatch(symbols, line('_exact_agent$'), `${bake.platform} production agent dispatcher`);
       assert.doesNotMatch(symbols, line('exact_runner::agent::handle'), `${bake.platform} production agent dispatcher`);
-      assert.doesNotMatch(symbols, line('ExactSvg\\.SvgHost|exact_svg_islands|ExactImages\\.|ExactCollections\\.|ExactNativeViews\\.|ExactControls\\.|ExactFlights\\.|ExactSticky\\.|ExactNotifications\\.|ExactHostEventMailbox\\.|ExactActivities\\.|ExactWakeCarriers\\.|ExactPickers\\.|ExactTraces\\.|ExactWakeLock\\.|ExactGradients\\.|ExactContentRegions\\.|ExactMarkdown\\.|ExactKit\\.(?:AtomIcons|TextAtomIcon)(?:[ .(]|$)|ExactTextSelection\\.TextSelectionHost|ExactWidgetPublication\\.|HeadlessSession|ExactAnimations\\.|ExactNavigation\\.|ExactToolDoor\\.|ExactIndexMirror\\.|ExactDialogs\\.|ExactFormaBinding\\.|ExactKit\\.PlanURL|ExactKit\\.ExactApp\\.design\\(|ExactVideo\\.|ExactWebViews\\.|ExactSound\\.|ExactMIDI\\.|ExactHeavyLeaves\\.|ExactSharing\\.'), `${bake.platform} production SVG, images, lists, native module, form controls, flights, sticky, session families, the tool door, the content index, pickers, traces, wake lock, gradients, content regions, icons in text, Forma or the plan connection`);
+      assert.doesNotMatch(symbols, line('ExactSvg\\.SvgHost|exact_svg_islands|ExactImages\\.|ExactCollections\\.|ExactNativeViews\\.|ExactControls\\.|ExactFlights\\.|ExactSticky\\.|ExactNotifications\\.|ExactHostEventMailbox\\.|ExactActivities\\.|ExactWakeCarriers\\.|ExactPickers\\.|ExactTraces\\.|ExactWakeLock\\.|ExactGradients\\.|ExactContentRegions\\.|ExactMarkdown\\.|ExactKit\\.(?:AtomIcons|TextAtomIcon)(?:[ .(]|$)|ExactTextSelection\\.TextSelectionHost|ExactWidgetPublication\\.|HeadlessSession|ExactAnimations\\.|ExactNavigation\\.|ExactToolDoor\\.|ExactIndexMirror\\.|ExactDialogs\\.|ExactFormaBinding\\.|ExactKit\\.PlanURL|ExactKit\\.ExactApp\\.design\\(|ExactVideo\\.|ExactWebViews\\.|ExactSound\\.|ExactMIDI\\.|ExactHeavyLeaves\\.|ExactAudioHost\\.|ExactSharing\\.|ExactShowFile\\.'), `${bake.platform} production SVG, images, lists, native module, form controls, flights, sticky, session families, the tool door, the content index, pickers, traces, wake lock, gradients, content regions, icons in text, Forma or the plan connection`);
     } else {
       assert.match(symbols, line('_exact_agent$'), `${bake.platform} agent dispatcher`);
       assert.match(symbols, line(GRID_LAYOUT), `${bake.platform} grid layout`);

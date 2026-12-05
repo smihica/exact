@@ -5,11 +5,11 @@
 
 use alloc::{vec, vec::Vec};
 
-use super::FontContext;
 use super::builder::{RangedBuilder, StyleRunBuilder};
 use super::resolve::tree::TreeStyleBuilder;
 use super::resolve::{RangedStyleBuilder, ResolveContext, ResolvedStyle, StyleRun};
 use super::style::{Brush, TextStyle};
+use super::FontContext;
 
 use crate::analysis::{AnalysisDataSources, CharInfo};
 use crate::bidi::BidiResolver;
@@ -35,10 +35,13 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
 
     // u16: style index for character
     pub(crate) info: Vec<(CharInfo, u16)>,
+    pub(crate) line_boundaries: Vec<usize>,
     pub(crate) scx: ShapeContext,
 
     // Unicode analysis data sources (provided by icu)
     pub(crate) analysis_data_sources: AnalysisDataSources,
+    /// Host-supplied break byte offsets inside UAX #14 class SA runs.
+    pub(crate) complex_breaks: Option<alloc::sync::Arc<crate::ComplexLineBreaks>>,
 }
 
 impl<B: Brush> LayoutContext<B> {
@@ -53,7 +56,9 @@ impl<B: Brush> LayoutContext<B> {
             ranged_style_builder: RangedStyleBuilder::default(),
             tree_style_builder: TreeStyleBuilder::default(),
             info: vec![],
+            line_boundaries: vec![],
             analysis_data_sources: AnalysisDataSources::new(),
+            complex_breaks: None,
             scx: ShapeContext::default(),
         }
     }
@@ -64,6 +69,15 @@ impl<B: Brush> LayoutContext<B> {
         measure: Option<alloc::sync::Arc<crate::AdvanceMeasure>>,
     ) {
         self.scx.measure = measure;
+    }
+
+    /// Supply host word/line break byte offsets for text containing South-East
+    /// Asian (UAX #14 class SA: Thai, Lao, Khmer, Myanmar) characters.
+    pub fn set_complex_line_breaks(
+        &mut self,
+        breaks: Option<alloc::sync::Arc<crate::ComplexLineBreaks>>,
+    ) {
+        self.complex_breaks = breaks;
     }
 
     fn resolve_style_set(
@@ -204,6 +218,7 @@ impl<B: Brush> LayoutContext<B> {
         self.inline_boxes.clear();
         self.shaping_breaks.clear();
         self.info.clear();
+        self.line_boundaries.clear();
         self.bidi.clear();
     }
 }

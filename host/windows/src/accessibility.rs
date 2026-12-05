@@ -12,17 +12,22 @@ use winit::{
 };
 
 pub(super) enum Event {
-    DisplayChanged,
+    /// True on `WM_DISPLAYCHANGE`, false on style, visibility, DPI or monitor notices.
+    DisplayChanged(bool),
     Wake,
     Close,
     /// The app's bare `focus()`.
     Focus,
     /// The app's `hideWindow()`.
     Hide,
+    Fullscreen(bool),
+    Agent(String, std::sync::mpsc::SyncSender<String>),
+    AgentClosed,
     /// The session's end (`window::session_end`): the loop ends, whether or
     /// not it ended the App, which a nested loop may hold.
     Exit,
     ModalWake,
+    PasteWarning(String),
     Timer(std::sync::Arc<crate::timers::Fired>),
     Access(accesskit_winit::Event),
     TrayAccess(accesskit::ActionRequest),

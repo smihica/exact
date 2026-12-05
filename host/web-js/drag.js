@@ -6,12 +6,17 @@
 // by pair into `data-datatransferfiles` and `data-datatransfernames`, by D14's name rule (`plan/src/drag_name.rs`).
 // A prop left with nothing is removed. A refusal is journaled once while it stands, as the runner's is. `install`
 // takes the runtime's hooks and journal, as follow.js does, so the rules load without a page. The drag itself is the
-// browser's, its data `drag-out.js`'s.
+// browser's, its data `drag-out.js`'s. Its formatted text (D19) is read from `data-datatransfermarkup` against the
+// admitted files and pictures into `data-datatransferhtml` (drag-html.js), again whenever any of them changes.
 import { listen, writeDraggable } from '../web/drag-out.js';
+import { isValidCustomType, isWellFormedUnicode, MAX_CUSTOM_DATA_BYTES, utf8ByteLength } from '../web/drag-accept.js';
+import { canonicalHtml } from './drag-html.js';
 import { httpUrlRefusal } from './url.js';
 
 const FILES = 'data-datatransferfiles', URL_PROP = 'data-datatransferurl';
 const ENTRIES = 'data-datatransferentries', NAMES = 'data-datatransfernames';
+const MARKUP = 'data-datatransfermarkup', PICTURES = 'data-datatransferpictures', HTML = 'data-datatransferhtml';
+const CUSTOM_TYPE = 'data-datatransfertype', CUSTOM_DATA = 'data-datatransferdata';
 /** Separates the names from the files in the entries (`exact_plan::DRAG_NAMES_MARK`). */
 const NAMES_MARK = '\u001e';
 
@@ -101,7 +106,8 @@ export function admitUrl(url, refuse) {
   return '';
 }
 
-export function install({ PropHooks, say, document = globalThis.document, signal }) {
+export function install({ PropHooks, say, document = globalThis.document, signal, roles = {} }) {
+  const isRole = (name) => Object.hasOwn(roles, name);
   const last = new WeakMap(), standing = new WeakMap();
   const write = (e, name, kept) => (kept ? e.setAttribute(name, kept) : e.removeAttribute(name));
   // Each element's refusals by attribute, journaled once while they stand: matched one for one by what was refused
@@ -125,16 +131,93 @@ export function install({ PropHooks, say, document = globalThis.document, signal
     journaled(e, name, (refuse) => run(e, v, refuse));
     return true;
   });
-  hook(FILES, (e, v, refuse) => write(e, FILES, v == null ? '' : admit(v, refuse)));
+  // Each element's formatted text as bound, and what it is admitted against
+  const formatted = new WeakMap();
+  const lines = (joined) => joined.split('\n').filter(Boolean);
+  const reformat = (e, change) => {
+    const f = Object.assign(formatted.get(e) ?? formatted.set(e, { markup: '', files: [], pictures: [], bound: false, set: false }).get(e), change);
+    if (!f.markup && !f.set) return;
+    journaled(e, HTML, (refuse) => {
+      const { html, refused } = f.markup ? canonicalHtml(f.markup, f.files, f.pictures, !f.bound, isRole) : { html: '', refused: [] };
+      for (const line of refused) refuse(line, line);
+      write(e, HTML, html);
+      f.set = !!html;
+    });
+  };
+  hook(FILES, (e, v, refuse) => {
+    const kept = v == null ? '' : admit(v, refuse);
+    write(e, FILES, kept);
+    reformat(e, { files: lines(kept), bound: !!v });
+  });
   hook(URL_PROP, (e, v, refuse) => write(e, URL_PROP, v == null ? '' : admitUrl(v, refuse)));
   hook(ENTRIES, (e, v, refuse) => {
     const kept = v == null ? { files: '', names: '' } : admitEntries(v, refuse);
     write(e, FILES, kept.files);
     write(e, NAMES, kept.names);
+    reformat(e, { files: lines(kept.files), bound: !!v && !!decodeEntries(v)?.files.some(Boolean) });
   });
+  hook(PICTURES, (e, v, refuse) => {
+    const kept = v == null ? { files: '' } : admitEntries(v, refuse);
+    write(e, PICTURES, kept.files);
+    reformat(e, { pictures: lines(kept.files) });
+  });
+  hook(MARKUP, (e, v) => reformat(e, { markup: v ?? '' }));
+  // Raw `(type=, data=)` retained per element so atomic recomputation restores both
+  // admitted props when only one side changes (LLP 1094.002 D1), keeping `data=""`
+  // explicitly set as an attribute when admitted and clearing both on refusal.
+  const customPairs = new WeakMap();
+  const admitCustom = (e) => {
+    const pair = customPairs.get(e);
+    if (!pair) return;
+    journaled(e, CUSTOM_TYPE, (refuse) => {
+      const { rawType, rawData } = pair;
+      if (rawType == null && rawData == null) {
+        e.removeAttribute(CUSTOM_TYPE);
+        e.removeAttribute(CUSTOM_DATA);
+        return;
+      }
+      let ok = rawType != null && rawData != null;
+      if (rawType != null && !isValidCustomType(rawType)) {
+        refuse(`type ${JSON.stringify(rawType)}: custom drag type must match x-exact/<name> (at most 100 bytes)`, `type\0${rawType}`);
+        ok = false;
+      }
+      if (rawData != null) {
+        if (utf8ByteLength(rawData, MAX_CUSTOM_DATA_BYTES) > MAX_CUSTOM_DATA_BYTES) {
+          refuse(`data= exceeds ${MAX_CUSTOM_DATA_BYTES} bytes of UTF-8`, `data-len\0${rawData.length}`);
+          ok = false;
+        } else if (!isWellFormedUnicode(rawData)) {
+          refuse('data= is not valid Unicode', 'data-unicode');
+          ok = false;
+        }
+      }
+      if (ok) {
+        e.setAttribute(CUSTOM_TYPE, rawType);
+        e.setAttribute(CUSTOM_DATA, rawData);
+      } else {
+        e.removeAttribute(CUSTOM_TYPE);
+        e.removeAttribute(CUSTOM_DATA);
+      }
+    });
+  };
+  PropHooks[CUSTOM_TYPE] = (e, v) => {
+    const pair = customPairs.get(e) ?? customPairs.set(e, { rawType: null, rawData: null }).get(e);
+    const next = v == null ? null : String(v);
+    if (pair.rawType === next) return true;
+    pair.rawType = next;
+    admitCustom(e);
+    return true;
+  };
+  PropHooks[CUSTOM_DATA] = (e, v) => {
+    const pair = customPairs.get(e) ?? customPairs.set(e, { rawType: null, rawData: null }).get(e);
+    const next = v == null ? null : String(v);
+    if (pair.rawData === next) return true;
+    pair.rawData = next;
+    admitCustom(e);
+    return true;
+  };
   // A render on the server (main-server.js) admits the data and hears no drag.
   if (!document) return;
   // The listener keeps the app's `draggable` on the node, which a field's contact turns off for a time (drag-out.js).
   PropHooks.draggable = (e, v) => (writeDraggable(e, v), true);
-  listen(document, (e) => e.$exactTree === true, { signal });
+  listen(document, (e) => e.$exactTree === true, { signal, roles });
 }

@@ -45,9 +45,35 @@ impl<D: DataSource> Presenter<D> {
     }
     /// `{"revealed":id,"scrolled":…}`, with the observed middle before and after the request.
     pub fn reveal(&mut self, id: ViewId) -> Result<String, String> {
+        let select_open = self.live_select_list_owner();
+        if let Some(select) = select_open.filter(|&s| self.menu == Some(s)) {
+            if let Some(at) = self
+                .host
+                .kernel()
+                .select_choices(select)
+                .iter()
+                .position(|c| c.view == id)
+            {
+                return self.reveal_painted_menu_option(at, id);
+            }
+        }
         // The page under an open box is not scrolled: a tap there dismisses
-        // a light-dismiss box where it lands, and is refused under any other.
+        // a light-dismiss box or an open select list where it lands, and is
+        // refused under any other.
         if !self.alert_allows(id) {
+            if select_open.is_some() {
+                if !self.surface_row(id) && !self.bar_node(id) {
+                    if self.host.route_visibility(id).1
+                        || self.placement_hidden(id)
+                        || events::css_hidden(self.host.kernel(), id, &self.alert_roots())
+                    {
+                        return Err(format!("view {id} is hidden or inert"));
+                    }
+                    self.box_of(id)
+                        .ok_or_else(|| format!("no view {id} on screen"))?;
+                }
+                return Ok(format!("{{\"revealed\":{id},\"scrolled\":false}}"));
+            }
             return if self.alert_light_dismiss() {
                 Ok(format!("{{\"revealed\":{id},\"scrolled\":false}}"))
             } else {
@@ -112,7 +138,7 @@ impl<D: DataSource> Presenter<D> {
             )
         });
         let off = self.scroll.get(&id).copied().unwrap_or((0.0, 0.0));
-        let ny = (off.1 + dy).clamp(0.0, bounds.max.1.max(0.0));
+        let ny = (off.1 + dy).clamp(bounds.min.1.min(0.0), bounds.max.1.max(0.0));
         let moved = self.anchor_input(id, off, dy, (off.0, ny));
         if ny == off.1 && moved.is_none_or(|dy| dy == 0.) {
             return false;
@@ -121,6 +147,7 @@ impl<D: DataSource> Presenter<D> {
         self.scroll_end_input(id, off, Completion::Instant);
         self.dirty = true;
         self.collection_scroll_input(id, off);
+        self.scroll_timelines();
         if let Some(error) = self.refresh_transform_geometry() {
             self.host.log(error);
         }
@@ -194,8 +221,8 @@ impl<D: DataSource> Presenter<D> {
         true
     }
 
-    /// The sticky box a hit at `at` lands in, and its scroller, as the kernel's sticky constraint names it, holding
-    /// `id`; none for a hit on `id` itself, a box holding it, or one of the top layer (whose sticky is none).
+    /// The sticky or fixed box a hit at `at` lands in, and its scroller, holding
+    /// `id`; none for a hit on `id` itself, a box holding it, or one of the top layer.
     fn sticky_at(&mut self, id: ViewId, at: (f32, f32)) -> Option<(ViewId, ViewId)> {
         let hit = self.hit(at.0, at.1)?;
         if hit == id || self.is_inside(hit, id) {
@@ -203,16 +230,48 @@ impl<D: DataSource> Presenter<D> {
         }
         let kernel = self.host.kernel();
         let mut cover = Some(hit);
-        let constraint = loop {
+        let scroller = loop {
             let node = kernel.node(cover?)?;
             if node.layout_position() == exact_kernel::PositionType::Sticky {
-                break kernel.sticky_constraint(node.key)?;
+                break kernel.sticky_constraint(node.key)?.scroller;
+            }
+            if node.layout_position() == exact_kernel::PositionType::Fixed
+                && node.props.str(PropId::Popover).is_none()
+            {
+                let cb = match node.fixed_containing_block()? {
+                    exact_kernel::FixedContainingBlock::Viewport => None,
+                    exact_kernel::FixedContainingBlock::Block(b)
+                    | exact_kernel::FixedContainingBlock::Ancestor(b) => Some(b),
+                };
+                if cb.is_some_and(|b| !self.is_inside(id, b)) {
+                    return None;
+                }
+                let mut cur = kernel.node(id)?.parent;
+                let mut found = None;
+                let mut root = None;
+                while let Some(a) = cur {
+                    if cb == Some(a) {
+                        break;
+                    }
+                    let an = kernel.node(a)?;
+                    if an.parent.is_none() {
+                        root = Some(a);
+                    }
+                    let (ox, oy) = effective_overflow(&an);
+                    if matches!(ox, Overflow::Scroll | Overflow::Auto)
+                        || matches!(oy, Overflow::Scroll | Overflow::Auto)
+                    {
+                        found = Some(a);
+                        break;
+                    }
+                    cur = an.parent;
+                }
+                break found.or(root)?;
             }
             cover = node.parent;
         };
         let cover = cover?;
-        (!self.is_inside(id, cover) && self.is_inside(id, constraint.scroller))
-            .then_some((cover, constraint.scroller))
+        (!self.is_inside(id, cover) && self.is_inside(id, scroller)).then_some((cover, scroller))
     }
 
     /// An app's `scrollIntoView("element-id", block=, inline=, behavior=)`:
@@ -310,7 +369,7 @@ impl<D: DataSource> Presenter<D> {
             self.scroll_into(target, true, true, at_start);
             self.fragment_anchor = self
                 .images
-                .pending()
+                .pending_shown()
                 .then_some((target, self.person_scrolls));
             // HTML moves the sequential focus navigation starting point to
             // the target; a focus elsewhere would take the next Tab instead.
@@ -368,7 +427,7 @@ impl<D: DataSource> Presenter<D> {
                     self.host.scaled_presented(),
                 )
             });
-            let (min_x, rx, ry) = (bounds.min.0, bounds.max.0, bounds.max.1);
+            let (min_x, min_y, rx, ry) = (bounds.min.0, bounds.min.1, bounds.max.0, bounds.max.1);
             let authored = |p| {
                 (node.props.get(p))
                     .and_then(exact_kernel::PropValue::as_float)
@@ -380,7 +439,7 @@ impl<D: DataSource> Presenter<D> {
             } else {
                 (
                     authored(PropId::ScrollLeft).clamp(min_x, rx),
-                    authored(PropId::ScrollTop).clamp(0., ry),
+                    authored(PropId::ScrollTop).clamp(min_y, ry),
                 )
             };
             Some((id, at))
@@ -412,7 +471,7 @@ impl<D: DataSource> Presenter<D> {
         }
         let (page, scroll) = (self.page, self.scroll.clone());
         self.scroll_into(target, true, true, at_start);
-        if !self.images.pending() {
+        if !self.images.pending_shown() {
             self.fragment_anchor = None;
         }
         self.page != page || self.scroll != scroll
@@ -596,7 +655,7 @@ impl<D: DataSource> Presenter<D> {
                     node.style.border_widths(),
                 ));
             }
-            if self.alert_root() == Some(a) {
+            if self.is_alert_root(a) {
                 break;
             }
             at = self.reveal_parent(a, geometry);

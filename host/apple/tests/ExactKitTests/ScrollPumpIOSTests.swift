@@ -305,7 +305,7 @@ final class ScrollPumpIOSTests: XCTestCase {
         XCTAssertNotNil(member.boxGradient)
         XCTAssertTrue(p.gradientsMove(in: a))
         XCTAssertFalse(p.gradientsMove(in: b))
-        b.addSubview(parent)
+        b.content?.addSubview(parent)
         XCTAssertFalse(p.gradientsMove(in: a))
         XCTAssertTrue(p.gradientsMove(in: b))
         parent.applyStyle(["overflow_y": .string("scroll")])
@@ -431,16 +431,26 @@ final class ScrollPumpIOSTests: XCTestCase {
         p.scrollPump.sampleScroll(node)
         time += 1.0 / 60
         scroll.contentOffset.y = 360
+        let expectedTravelLimit = RasterWorkers.decodeLimit(
+            cores: ProcessInfo.processInfo.activeProcessorCount,
+            thermal: ProcessInfo.processInfo.thermalState,
+            travelling: true)
+        let expectedIdleLimit = RasterWorkers.decodeLimit(
+            cores: ProcessInfo.processInfo.activeProcessorCount,
+            thermal: ProcessInfo.processInfo.thermalState,
+            travelling: false)
         XCTAssertGreaterThan(p.scrollPump.velocity(1), ScrollPump.fastTravel)
         XCTAssertFalse(p.scrollPump.asksForFrames)
-        XCTAssertTrue(RasterWorkers.shared.single, "quiet frames still keep the second decoder idle")
+        XCTAssertTrue(RasterWorkers.shared.isTravelling, "quiet frames still hold the fast-travel cap")
+        XCTAssertEqual(RasterWorkers.shared.activeDecodeLimit, expectedTravelLimit)
         p.scrollPump.pump()
         XCTAssertFalse(p.scrollPump.asksForFrames)
-        XCTAssertTrue(RasterWorkers.shared.single, "giving up the display link does not end travel")
+        XCTAssertTrue(RasterWorkers.shared.isTravelling, "giving up the display link does not end travel")
         let fills = p.scrollPump.fillPasses, flushes = p.listHost.flushes
         time += 0.16
         XCTAssertEqual(p.scrollPump.velocity(1), 0)
-        waitFor("the fast sample expires while the finger stays still") { !RasterWorkers.shared.single }
+        waitFor("the fast sample expires while the finger stays still") { !RasterWorkers.shared.isTravelling }
+        XCTAssertEqual(RasterWorkers.shared.activeDecodeLimit, expectedIdleLimit)
         XCTAssertFalse(p.scrollPump.asksForFrames)
         XCTAssertEqual(p.scrollPump.fillPasses, fills, "expiry needs no pump")
         XCTAssertEqual(p.listHost.flushes, flushes, "expiry sends no report")
@@ -448,26 +458,84 @@ final class ScrollPumpIOSTests: XCTestCase {
             time += 1.0 / 60
             scroll.contentOffset.y += 360
         }
-        XCTAssertTrue(RasterWorkers.shared.single, "fresh travel limits decodes again")
+        XCTAssertTrue(RasterWorkers.shared.isTravelling, "fresh travel limits decodes again")
         time += 1.0 / 60
         scroll.contentOffset.y += 1
         XCTAssertLessThan(p.scrollPump.velocity(1), ScrollPump.fastTravel)
-        XCTAssertFalse(RasterWorkers.shared.single)
+        XCTAssertFalse(RasterWorkers.shared.isTravelling)
         for _ in 0..<3 {
             time += 1.0 / 60
             scroll.contentOffset.y += 360
         }
         XCTAssertGreaterThan(p.scrollPump.velocity(1), ScrollPump.fastTravel)
-        XCTAssertTrue(RasterWorkers.shared.single)
+        XCTAssertTrue(RasterWorkers.shared.isTravelling)
         p.listHost.rested(1)
-        XCTAssertFalse(RasterWorkers.shared.single, "rest clears the latch without another pump")
+        XCTAssertFalse(RasterWorkers.shared.isTravelling, "rest clears the latch without another pump")
         time += 1.0 / 60
         scroll.contentOffset.y += 360
         time += 1.0 / 60
         scroll.contentOffset.y += 360
-        XCTAssertTrue(RasterWorkers.shared.single)
+        XCTAssertTrue(RasterWorkers.shared.isTravelling)
         p.scrollPump.reset()
-        XCTAssertFalse(RasterWorkers.shared.single)
+        XCTAssertFalse(RasterWorkers.shared.isTravelling)
+    }
+
+    func testRubberBandBounceKeepsZeroVelocityAtBothEndsAndResumesInRange() throws {
+        let p = Presenter()
+        mount(p)
+        defer { p.reset(); window.isHidden = true }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
+            ["op": "collections", "items": [["view": 1, "revision": 1, "scrollSequence": 0,
+                "count": 100, "totalExtent": 2000, "pending": false, "rows": []]]],
+            ["op": "roots", "ids": [1]], ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 400],
+            ["op": "content", "id": 1, "w": 400, "h": 2000],
+        ]))
+        let node = try XCTUnwrap(p.views[1]), scroll = try XCTUnwrap(node.scrollView)
+        p.scrollPump.reset()
+        var time = CACurrentMediaTime()
+        p.scrollPump.clock = { time }
+
+        // Top bounce: overscroll out, turn, spring return, and landing frame at 0.
+        p.scrollPump.sampleScroll(node)
+        for offset: CGFloat in [-80, -240, -160, -40, 0] {
+            time += 1.0 / 120
+            scroll.contentOffset.y = offset
+            XCTAssertEqual(p.scrollPump.velocity(1), 0, "top bounce at \(offset) must not lead fill")
+        }
+        // In-range scrolling immediately after landing resumes velocity.
+        time += 1.0 / 120
+        scroll.contentOffset.y = 20
+        XCTAssertGreaterThan(p.scrollPump.velocity(1), 0)
+
+        // End bounce (max offset = 2000 - 400 = 1600): overscroll and landing frame.
+        scroll.contentOffset.y = 1600
+        p.scrollPump.reset()
+        p.scrollPump.clock = { time }
+        p.scrollPump.sampleScroll(node)
+        for offset: CGFloat in [1700, 1840, 1720, 1630, 1600] {
+            time += 1.0 / 120
+            scroll.contentOffset.y = offset
+            XCTAssertEqual(p.scrollPump.velocity(1), 0, "end bounce at \(offset) must not lead fill")
+        }
+        time += 1.0 / 120
+        scroll.contentOffset.y = 1580
+        XCTAssertLessThan(p.scrollPump.velocity(1), 0)
+
+        // Adjusted content insets shift both ends of the scrollable range.
+        scroll.contentInset = UIEdgeInsets(top: 60, left: 0, bottom: 40, right: 0)
+        scroll.contentOffset.y = -60
+        p.scrollPump.reset()
+        p.scrollPump.clock = { time }
+        p.scrollPump.sampleScroll(node)
+        for offset: CGFloat in [-120, -90, -60] {
+            time += 1.0 / 120
+            scroll.contentOffset.y = offset
+            XCTAssertEqual(p.scrollPump.velocity(1), 0, "inset top bounce at \(offset) must not lead fill")
+        }
+        time += 1.0 / 120
+        scroll.contentOffset.y = -40
+        XCTAssertGreaterThan(p.scrollPump.velocity(1), 0, "in-range travel inside top inset keeps velocity")
     }
 
     func testAScrollOverTextWithoutItsPixelsAsksForAPass() throws {

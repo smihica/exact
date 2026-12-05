@@ -11,6 +11,71 @@ Read [KIOSK.md](../KIOSK.md) for runtime switches, prototype limits and checks.
 This memo maps the changes to their code and assesses what is worth sharing
 upstream. The assessments are the fork's, not acceptance decisions by Exact's maintainers.
 
+## Upstream renderer integration (2026-12-05)
+
+The fork now integrates upstream
+[`3bc74bf31`](https://github.com/expo/exact/tree/3bc74bf31).
+Its shadow material specialization, exterior scissor strips and closed-form
+integration replace the fork's three separate shadow optimizations. The renderer
+uses upstream source, including the closed-form shader in
+[`9ab5b0349`](https://github.com/expo/exact/commit/9ab5b0349) and the later
+binding, shader and glyph cache changes in
+[`93e92007e`](https://github.com/expo/exact/commit/93e92007e).
+The fork's dedicated `fs_fast_shadow` pipeline and duplicate tests are removed.
+Kiosk touch scrolling, visual overscroll, dialog fading, camera capture and
+measurement switches remain.
+
+### Pi 4 photo-list scroll
+
+The panel ran at 60 Hz, rotated 90°, using direct Vulkan with VNC disconnected.
+Each release build opened the same list of shadowed photo cards, scrolled down
+3,680 px to warm it, then received the same 16-second oscillating wheel input.
+The table pools two runs per build. FPS counts completed DRM page flips between
+the input markers. GPU time is the process's V3D render time divided by those flips.
+
+| Build | Completed flips per run | FPS | GPU ms/flip |
+| --- | ---: | ---: | ---: |
+| Stock parent `3c68649ea` | 414, 414 | 25.87 | 38.24 |
+| Stock analytic shadow `9ab5b0349` | 810, 806 | 50.49 | 18.20 |
+| Stock main at test start `3bc74bf31` | 813, 808 | 50.65 | 18.62 |
+| Same main with kiosk input, camera and UI hooks | 816, 798 | 50.43 | 18.59 |
+| Previously deployed fork `f9500fc6c` | 959, 955 | 59.81 | 13.14 |
+
+The first two rows ran in A–B–B–A order, with identical embedded app plans and
+assets. After the shadow change, 1,314 of 1,614 display intervals were one
+refresh and the other 300 were two. Before it, every interval took two or three
+refreshes. On the settled 800 × 1280 history screen, 1,480 pixels differed
+between these two builds, by at most 2/255 per channel. All differences were
+outside the rounded card edges.
+
+The two `3bc74bf31` builds also shared their app plan and assets with each other.
+Their renderer sources matched. On the settled history screen the only pixel
+differences between those builds were within the cursor rectangle.
+The last row reuses the November release binary, its original embedded app
+plan and its dedicated `fs_fast_shadow` pipeline. It reproduces the earlier
+frame rate on the same panel and input trace. Several upstream changes separate
+that release from the December builds, so the remaining gap cannot be
+attributed to the dedicated shader alone.
+
+### V3D fragment statistics
+
+Separate cold runs used `V3D_DEBUG=shaderdb`. The fixed `Shadow/Solid/CLIP1`
+program was identified by its SPIR-V selector and the pipeline actually bound
+for the card-shadow draws.
+
+| Build and fragment | Instructions | Threads | Loops | Uniforms | Max temps | Spills:fills | SFU stalls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Parent `3c68649ea` | 727 | 4 | 1 | 97 | 37 | 0:0 | 51 |
+| Analytic shadow `9ab5b0349` | 880 | 2 | 1 | 110 | 45 | 0:0 | 53 |
+| This integration, upstream `fs_main` | 712 | 2 | 1 | 87 | 47 | 0:0 | 7 |
+| Previous fork, dedicated `fs_fast_shadow` | 347 | 4 | 0 | 43 | 30 | 0:0 | 2 |
+
+These are static figures for the entire compiled fragment. On the newer
+revision it contains both the closed-form path for eligible shadows and the
+eight-tap fallback. The compiled program grew while measured GPU time per
+displayed frame fell by 52%. Neither revision spilled registers in the fixed
+program used for these card shadows.
+
 ## Zero-cache analytic outer shadows on upstream main (2026-11-28)
 
 The fork merged [`c9c306905`](https://github.com/expo/exact/tree/c9c306905)
@@ -242,6 +307,7 @@ used a different app scene and additional renderer changes.
 ## Fork implementations and earlier assessments
 
 This table describes the fork before the November 27–28 integrations. The
+[December 5 upstream integration](#upstream-renderer-integration-2026-12-05),
 [November 28 zero-cache results](#zero-cache-analytic-outer-shadows-on-upstream-main-2026-11-28)
 and [November 27 results](#blurred-shadows-on-upstream-main-2026-11-27) identify
 the implementations the fork now takes from upstream or has since retired.
@@ -254,8 +320,8 @@ the implementations the fork now takes from upstream or has since retired.
 | [GPU rotation](../host/linux/src/rotation.rs) | The integrated build uses upstream's GPU rotation and absolute input mapping. The earlier fork fused rotation into its final presentation copy. | GPU rotation landed in `b2a7e278c` and works with upstream direct presentation. | Measure any future fused-copy candidate against the upstream host on the same workload. |
 | [GPU limits](../host/ink/src/device/wgpu.rs) | Use upstream `requested_limits` in Ink and [Vello](../host/painted/src/gpu.rs); clamp defaults to adapter capacities and validate renderer requirements. | Already incorporated upstream in `44395c82`. | Confirmed on Pi 4 with Ink/Vulkan, Ink/GLES and Vello/Vulkan; the fork uses the upstream implementation. |
 | [Split render/display devices](../vendor/wgpu-hal/src/vulkan/drm.rs) | Match the Pi's display connector to a different rendering device. | Integrated in Exact’s vendored wgpu in `c75288253`; also relevant to gfx-rs/wgpu. | The integrated fork uses the upstream [vendor changes 18 and 19](../vendor/wgpu-hal/EXACT-PATCHES.md). |
-| [Shadow cache (retired 2026-11-28)](https://github.com/smihica/exact/blob/6dbd46170/host/painted/src/ink/shadows.rs) | Raster eligible fixed geometry once, then reuse alpha with live position, color and opacity. | Superseded by zero-cache analytic outer shadows (`fs_fast_shadow`). | Retired from the fork on 2026-11-28; analytic shadows now reach 60 fps with zero cache VRAM. |
-| [Outer shadow bands (retired 2026-11-28)](https://github.com/smihica/exact/blob/6dbd46170/host/painted/src/ink/shadows.rs) | Draw the visible bands around the excluded border box. | Superseded by `solid::draw` scissor interior skip on analytic shadows. | Retired from the fork on 2026-11-28 alongside the shadow cache. |
+| [Shadow cache (retired 2026-11-28)](https://github.com/smihica/exact/blob/6dbd46170/host/painted/src/ink/shadows.rs) | Raster eligible fixed geometry once, then reuse alpha with live position, color and opacity. | Replaced on November 28 by the fork's `fs_fast_shadow`; December 5 adopts upstream's closed-form shader. | The November 28 analytic-shadow fixture reached 60 fps with zero cache VRAM. |
+| [Outer shadow bands (retired 2026-11-28)](https://github.com/smihica/exact/blob/6dbd46170/host/painted/src/ink/shadows.rs) | Draw the visible bands around the excluded border box. | Replaced on November 28 by the fork's `solid::draw` scissor skip; December 5 adopts upstream's `solid::draw_shadow`. | Retired from the fork on 2026-11-28 alongside the shadow cache. |
 | [Display hatch activation](../host/painted/src/presenter/display_frame.rs) | Connect hatches when a successful display receipt activates the session, including when newer input is dirty. | Correctness fix: real display sessions can otherwise omit hatches that work under the headless agent. | Regression tests cover first display, one-time connection and a stale receipt after reload; the Pi direct-display QR fixture also reaches its next screen. |
 | [Camera preview](../host/painted/src/image/kiosk_camera.rs) | Read and convert each fixed-size frame from `rpicam-vid`; publish only the latest through the Linux image path. Bounded luminance subscribers let apps analyze that same capture. | Useful as a working Pi reference and evidence for Linux camera support. | Fit the capture/preview lifecycle into `@exact/media-capture` and `@exact/camera`, including grants and agent substitutes. Linux camera support remains deferred in the [pinned upstream rules](../rules/DEFERRED.md); widening that scope needs a maintainer decision. |
 | [Touch drag and inertia](../host/linux/src/display/kiosk_scroll.rs) | Single-finger vertical drag, fling, cancellation of a pending tap and catching an active fling. | High for a usable Linux touchscreen host. | Connect to the existing reader drag lifecycle and completion/events; define nested-scroller behavior and device classification. |

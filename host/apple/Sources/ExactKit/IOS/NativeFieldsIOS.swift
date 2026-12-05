@@ -34,7 +34,7 @@ extension NodeView {
         fieldWaits = false
         makeField()
         applyFieldStyle()
-        if let field { applyField(field, set: props, clear: []) }
+        if let field { applyField(field, value: props["value"]) }
         layoutField()
     }
     /// HTML's `enterkeyhint` as UIKit's return key, for an `input` and a
@@ -50,27 +50,33 @@ extension NodeView {
         default: unsaid
         }
     }
-    /// The props an `input`'s field shows: `set` and `clear` are what changed.
-    func applyField(_ f: UITextField, set: [String: String], clear: [String]) {
+    func applyField(_ f: UITextField, value: String?, emojiPickerChanged: Bool = false) {
         #if os(iOS)
         f.pasteDelegate = FieldSelections.tracks(self) ? self : nil
         #endif
         f.tintColor = fieldTint
-        if (set["emojiPicker"] != nil || clear.contains("emojiPicker")), f.isFirstResponder { f.reloadInputViews() }
-        if let v = props["value"] { writeValue(v, into: f) }
+        if emojiPickerChanged, f.isFirstResponder { f.reloadInputViews() }
+        if let value { writeValue(value, into: f) }
         applyPlaceholder(f); applyFieldName(f)
         // The web's `type` and `inputmode`, as UIKit spells them.
         let type = props["type"] ?? "text"
         f.isSecureTextEntry = type == "password"
         // `autocomplete` names the field to AutoFill over what `type` implies (LLP 1102 §3.6).
         let content = Autofill.contentType(props["autocomplete"], fallback: type == "password" ? .password : type == "email" ? .emailAddress : nil)
-        let traitsChanged = f.autocapitalizationType != inputCapitalization || f.autocorrectionType != inputCorrection || f.spellCheckingType != inputSpellChecking || f.smartQuotesType != inputSmartQuotes || f.smartDashesType != inputSmartDashes || f.textContentType != content
+        var traitsChanged = f.autocapitalizationType != inputCapitalization || f.autocorrectionType != inputCorrection || f.spellCheckingType != inputSpellChecking || f.smartQuotesType != inputSmartQuotes || f.smartDashesType != inputSmartDashes || f.inlinePredictionType != inputInlinePrediction || f.textContentType != content
         f.textContentType = content
         f.autocapitalizationType = inputCapitalization
         f.autocorrectionType = inputCorrection
         f.spellCheckingType = inputSpellChecking
         f.smartQuotesType = inputSmartQuotes
         f.smartDashesType = inputSmartDashes
+        f.inlinePredictionType = inputInlinePrediction
+        #if os(iOS)
+        if #available(iOS 18.0, *) {
+            if f.writingToolsBehavior != inputWritingTools { traitsChanged = true }
+            f.writingToolsBehavior = inputWritingTools
+        }
+        #endif
         let keyboard: UIKeyboardType = switch props["inputMode"] ?? type {
         case "email": .emailAddress
         case "numeric": .numberPad
@@ -95,7 +101,7 @@ extension NodeView {
         // the web's keyboard stays its own.
         f.returnKeyType = NodeView.returnKey(props["enterKeyHint"], unsaid: type == "search" ? .search : .done)
         f.isEnabled = !disabled
-        if headerField != nil { presenter?.menus.promptInputChanged(self) } // a prompt's field stands in for it (PromptFieldIOS.swift)
+        if headerField != nil { presenter?.menus.promptInputChanged(self, value: value) }
         if isNativeTextControl { styleNativeField() }
         updateNumberStepper() // the platform's stepping control for `type="number"` (LLP 1116.007 D4)
     }
@@ -115,7 +121,6 @@ extension NodeView {
     }
     /// The style an `input`'s field shows.
     func applyFieldStyle() {
-    if focusRing != nil, outlineNone { showFocusRing(false) } // its ring goes with a restyle to `outline: none`
     field?.textAlignment = NSTextAlignment(rawValue: textAlignmentCode) ?? .left
     if let f = field, let t = text {
         f.font = t.font(size: number("font_size", PageFacts.defaultRootFontSize), weight: Int(number("font_weight", 400)), family: Int(number("font_family")), italic: (style["font_style"]?.string) == "italic", numeric: Int(number("font_variant_numeric")),
@@ -227,7 +232,8 @@ extension NodeView {
         field.adjustsFontForContentSizeCategory = isNativeTextControl
         field.clearButtonMode = search ? .whileEditing : .never
         if search, searchChrome == nil {
-            (clipBox ?? self).insertSubview(SearchChrome(), belowSubview: field)
+            let chrome = presenter?.session?.fieldChrome.takeSpareSearchChrome() ?? SearchChrome()
+            (clipBox ?? self).insertSubview(chrome, belowSubview: field)
         } else if !search, let chrome = searchChrome {
             chrome.removeFromSuperview()
         }

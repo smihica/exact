@@ -44,6 +44,7 @@ use value::{grows, sized};
 use crate::{err, swipe_rows, tags, LowerError};
 use contract_syntax::{Attr, Expr, Node, Span, TemplatePart};
 use exact_kernel::StyleId;
+use std::collections::HashSet;
 
 /// The colours the sheet writes that are one role on every platform (LLP
 /// 1095 D2, LLP 1115 §3, LLP 1115.000 D3.1): its labels. The ones a
@@ -184,6 +185,7 @@ pub(crate) fn sections(
     style: &'static str,
     children: &[Node],
     class: ClassRows<'_>,
+    declaration_arms: &HashSet<(u32, u8)>,
 ) -> Result<Vec<Node>, LowerError> {
     children
         .iter()
@@ -192,7 +194,9 @@ pub(crate) fn sections(
             // Only a section written first: one under control flow may
             // share its body with others, or come after nothing.
             let first = i == 0 && matches!(child, Node::Element { .. });
-            over(child, &mut |node| section(style, node, first, class))
+            over(child, &mut |node| {
+                section(style, node, first, class, declaration_arms)
+            })
         })
         .collect()
 }
@@ -313,6 +317,7 @@ fn section(
     node: &Node,
     first: bool,
     class: ClassRows<'_>,
+    declaration_arms: &HashSet<(u32, u8)>,
 ) -> Result<Node, LowerError> {
     let Node::Element {
         tag,
@@ -322,6 +327,7 @@ fn section(
         span,
         instance,
         place,
+        panel,
     } = node
     else {
         unreachable!("`over` passes elements")
@@ -342,12 +348,23 @@ fn section(
     if let Some(a) = dragged {
         return Err(crate::transfer::grouped(a));
     }
+    // @ref LLP 1094.000 D4 — the platform's cell lifts a grouped row, so nothing
+    // written in it shapes a lift: an attribute, or a class that sets one.
+    for n in Node::walk(std::slice::from_ref(node)) {
+        let Node::Element { attrs, .. } = n else {
+            continue;
+        };
+        if let Some(a) = attrs.iter().find(|a| crate::transfer::shapes_lift(&a.name)) {
+            return Err(crate::transfer::lift_grouped(a));
+        }
+        let classed = class(attrs)?
+            .is_some_and(|(_, rows)| rows.iter().any(|r| crate::transfer::shapes_lift(&r.name)));
+        if let Some(a) = attrs.iter().find(|a| a.name == "class").filter(|_| classed) {
+            return Err(crate::transfer::lift_grouped(a));
+        }
+    }
     // LLP 1116.017 D3, before the label's check: copied only when one folds.
-    let fold = |c: &Node| {
-        (is(c, "header") || is(c, "footer"))
-            .then(|| messages::fold_label(c))
-            .flatten()
-    };
+    let fold = |c: &Node| messages::fold_label(c, declaration_arms);
     let folded: Option<Vec<Node>> = children.iter().any(|c| fold(c).is_some()).then(|| {
         children
             .iter()
@@ -513,6 +530,7 @@ fn section(
             span,
             instance,
             place,
+            panel,
         } = node
         else {
             unreachable!("a header or footer is an element")
@@ -549,7 +567,7 @@ fn section(
         // UIKit's header view spans the card, and a hand-built header pins
         // its content inside it: an inset a custom header's author writes is
         // from the card's edge, so that side stands in by the card's inset.
-        let custom = !matches!(&children[..], [Node::Element { tag, .. }] if tag == "text");
+        let custom = !messages::text_label(children);
         let card = match style {
             "inset-grouped" => Some("card-inset"),
             "grouped" => Some("edge-inset"),
@@ -578,6 +596,7 @@ fn section(
             span,
             instance: *instance,
             place: *place,
+            panel: *panel,
         }
     };
     // Plain rows use the list's ground, as UIKit's plain cells and AppKit's table rows do.
@@ -655,6 +674,7 @@ fn section(
         span,
         instance: *instance,
         place: None,
+        panel: None,
     });
     out.extend(
         children[children.len() - tail..]
@@ -669,6 +689,7 @@ fn section(
         span,
         instance: *instance,
         place: *place,
+        panel: *panel,
     })
 }
 
@@ -812,6 +833,7 @@ fn styled(node: &Node, separated: bool, swiped: bool, class: ClassRows<'_>) -> N
         attrs,
         children,
         span,
+        panel,
         ..
     } = node
     else {
@@ -888,7 +910,9 @@ fn styled(node: &Node, separated: bool, swiped: bool, class: ClassRows<'_>) -> N
     // line). One or two texts are the subtitle cell's lines, which the kernel
     // reads as one; anything else is the author's own layout.
     let column = column_row(tag, attrs);
-    let subtitle = cell::has_subtitle(attrs, children, column, class);
+    // A row that is a tab panel is no subtitle cell: its padding would be
+    // read from its child, which is in the panel's arm (`panels`).
+    let subtitle = panel.is_none() && cell::has_subtitle(attrs, children, column, class);
     let row_minimum = if subtitle {
         "stack-min-height"
     } else {
@@ -918,6 +942,7 @@ fn styled(node: &Node, separated: bool, swiped: bool, class: ClassRows<'_>) -> N
             positional,
             instance,
             place,
+            panel,
             ..
         } = node
         else {
@@ -935,20 +960,22 @@ fn styled(node: &Node, separated: bool, swiped: bool, class: ClassRows<'_>) -> N
             span,
             instance: *instance,
             place: *place,
+            panel: *panel,
         };
     }
     let content = cell::texts(children.iter().filter(|c| !hidden(c)).collect(), false);
-    let stack = matches!(content.as_slice(), [Node::Element { tag, children, .. }]
-        if tag == "column" && standard_text_lines(children));
-    // A stack of lines in the row (an author's `column` that is not the
-    // subtitle cell) keeps the cell's margins, as a hand-built cell pins its
-    // content to its content view's: the subtitle cell's space above and
-    // below (15 on iOS), as a `column` row has it. On the stack, not the row,
-    // so a taller part beside it (an avatar with its own margins) sets the
-    // height as before; a row whose author wrote its vertical padding has
-    // said the space. Without them its first line touched the card and its
-    // last the separator. Where the row itself is padded (the Mac's), the
-    // stack's share is nothing.
+    let subtitle_column = match content.as_slice() {
+        [Node::Element {
+            tag,
+            attrs,
+            children,
+            ..
+        }] if panel.is_none() && tag == "column" && standard_text_lines(children) => {
+            Some(attrs.as_slice())
+        }
+        _ => None,
+    };
+    let stack = subtitle_column.is_some();
     let lines = !stack
         && !attrs.iter().any(|a| {
             matches!(
@@ -956,9 +983,8 @@ fn styled(node: &Node, separated: bool, swiped: bool, class: ClassRows<'_>) -> N
                 "padding" | "padding-top" | "padding-bottom"
             )
         });
-    // A label beside a field: the row wraps, so where both do not fit (the
-    // accessibility text sizes) the field goes under the label, as in a
-    // SwiftUI `Form`, rather than squeezing the label to nothing.
+    // Wrap the field below its label at accessibility text sizes, as SwiftUI's `Form` does.
+    let row_padding = cell::row_padding(attrs, subtitle_column, class, span);
     let field = field_beside_label(children);
     let mut sheet = vec![
         s("display", "flex", span),
@@ -979,8 +1005,8 @@ fn styled(node: &Node, separated: bool, swiped: bool, class: ClassRows<'_>) -> N
         } else {
             m("min-height", row_minimum, span)
         },
-        m("padding-top", "row-padding-block", span),
-        m("padding-bottom", "row-padding-block", span),
+        attr("padding-top", row_padding.clone(), span),
+        attr("padding-bottom", row_padding, span),
         s("font-size", BODY, span),
         attr("color", tint(ink), span),
         s("text-align", "start", span),
@@ -988,6 +1014,7 @@ fn styled(node: &Node, separated: bool, swiped: bool, class: ClassRows<'_>) -> N
         // value beside it, as a UILabel's does.
         s("overflow-wrap", "break-word", span),
     ];
+    sheet.retain(|a| !matches!(a.value, Expr::None(_)));
     // The standard cell's labels hyphenate (UIListContentConfiguration's
     // text has a hyphenationFactor of 1, iOS 27: "Alice Ander-son"). An
     // author's own content is a custom cell's, whose UILabel's factor is 0,
@@ -1093,6 +1120,7 @@ fn styled(node: &Node, separated: bool, swiped: bool, class: ClassRows<'_>) -> N
         span,
         instance,
         place,
+        panel,
         ..
     } = node
     else {
@@ -1109,6 +1137,7 @@ fn styled(node: &Node, separated: bool, swiped: bool, class: ClassRows<'_>) -> N
         span: *span,
         instance: *instance,
         place: *place,
+        panel: *panel,
     }
 }
 

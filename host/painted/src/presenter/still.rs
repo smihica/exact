@@ -24,16 +24,43 @@ pub(crate) struct Still {
     held_press: Option<ViewId>,
     /// The executors' safe-area state, which no epoch moves (LLP 1123 D13).
     safe_area: u64,
+    /// Presented-value generation (`paint_motion.rs`: scroll/view timelines, flights).
+    presented: u64,
 }
 
 impl Still {
     /// The same but for the kernel's epoch, which is `epoch`.
     pub(crate) fn same_at(&self, other: &Still, epoch: u64) -> bool {
+        let Self {
+            epoch: _,
+            images,
+            focus,
+            pointer,
+            menu,
+            page,
+            viewport,
+            safe,
+            dark,
+            controls,
+            feedback,
+            held_press,
+            safe_area,
+            presented,
+        } = self;
         other.epoch == epoch
-            && Still {
-                epoch,
-                ..self.clone()
-            } == *other
+            && *images == other.images
+            && *focus == other.focus
+            && *pointer == other.pointer
+            && *menu == other.menu
+            && *page == other.page
+            && *viewport == other.viewport
+            && *safe == other.safe
+            && *dark == other.dark
+            && *controls == other.controls
+            && *feedback == other.feedback
+            && *held_press == other.held_press
+            && *safe_area == other.safe_area
+            && *presented == other.presented
     }
 }
 
@@ -73,12 +100,28 @@ impl<D: DataSource> Presenter<D> {
             menu: (self.menu).map(|id| (id, self.menu_row, self.menu_scroll.to_bits())),
             page: bits(self.page),
             viewport: bits(self.viewport),
-            safe: [env.top, env.right, env.bottom, env.left],
+            // A navigation root covering the window under `auto` keeps `env()` at 0.
+            safe: env
+                .root_local
+                .unwrap_or([env.top, env.right, env.bottom, env.left]),
             dark: self.brush.dark,
             controls: self.controls.clone(),
             feedback: self.brush.feedback,
             held_press: self.brush.held_press,
             safe_area: self.host.safe_area.generation(),
+            presented: self.host.presented_generation,
+        })
+    }
+
+    /// [`Self::still`] with the presented values the acknowledged picture
+    /// painted: acknowledging it can commit data that moves them (the first
+    /// picture activates its data module).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn painted_still(&self) -> Option<Still> {
+        let still = self.still()?;
+        Some(Still {
+            presented: self.display.presented().unwrap_or(still.presented),
+            ..still
         })
     }
 

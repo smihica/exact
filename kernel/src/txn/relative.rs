@@ -14,7 +14,7 @@
 use super::*;
 use crate::generated::StyleProps;
 use crate::style::env::root_font_readers;
-use crate::style::relative::MEDIUM;
+use crate::style::relative::{LengthSpec, MEDIUM};
 use crate::StyleId;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -25,6 +25,9 @@ pub(crate) struct Slots {
     pending: IdSet<u32>,
     // A sparse queue avoids scanning arena-sized bitsets for a small edit.
     queue: Vec<u32>,
+    /// Live nodes whose `Translate` or `PressTranslate` px changed outside a
+    /// commit, paired with the rows that changed (LLP 1001 §1).
+    pub(crate) restated: IdMap<NodeKey, StyleMask>,
 }
 
 impl Slots {
@@ -33,13 +36,16 @@ impl Slots {
             self.all.insert(slot);
             self.invalidate(slot);
         } else {
-            self.forget(slot);
+            self.forget(slot, None);
         }
     }
 
-    pub(crate) fn forget(&mut self, slot: u32) {
+    pub(crate) fn forget(&mut self, slot: u32, key: Option<NodeKey>) {
         self.all.remove(slot);
         self.pending.remove(&slot);
+        if let Some(key) = key {
+            self.restated.remove(&key);
+        }
     }
 
     pub(crate) fn invalidate(&mut self, slot: u32) {
@@ -59,7 +65,7 @@ impl Slots {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn before_prop(arena: &NodeArena, slot: u32) -> Option<f32> {
@@ -118,10 +124,33 @@ pub(crate) fn resolve(
     touched: &mut Vec<NodeKey>,
     receipt: &mut CommitReceipt,
 ) {
+    host_facts(arena, layout, touched, receipt);
+    queued(arena, layout, touched, receipt, false);
+}
+
+/// Resolves the queued rows between commits, after the host changes a block,
+/// a bar item or the environment they read, and returns whether layout is
+/// owed. The root font size, display scale and Bold Text the host set wait
+/// for the next commit, whose receipt names the nodes they change.
+pub(crate) fn resolve_queued(arena: &mut NodeArena, layout: &mut dyn LayoutMirror) -> bool {
+    let mut receipt = CommitReceipt::default();
+    queued(arena, layout, &mut Vec::new(), &mut receipt, true);
+    receipt.layout_invalidated
+}
+
+/// Applies the root font size, display scale and Bold Text the host set
+/// since the last commit.
+fn host_facts(
+    arena: &mut NodeArena,
+    layout: &mut dyn LayoutMirror,
+    touched: &mut Vec<NodeKey>,
+    receipt: &mut CommitReceipt,
+) {
     if let Some(px) = arena.root_font_size_next.take() {
         if px != arena.document_style.font_size {
             arena.relative.invalidate_all();
             arena.document_style.font_size = px;
+            arena.ios_text_styles = Default::default();
             if px == MEDIUM {
                 arena.document_style.mask = arena
                     .document_style
@@ -143,12 +172,23 @@ pub(crate) fn resolve(
                     receipt.layout_invalidated = true;
                     touched.push(arena.key(slot));
                 }
-                if arena.inherited_source(slot, StyleId::FontSize).is_none()
+                let follows_root_size = arena.inherited_source(slot, StyleId::FontSize).is_none()
                     && !arena
                         .control_text_start(slot)
-                        .is_some_and(|s| s.mask.has(StyleId::FontSize))
+                        .is_some_and(|s| s.mask.has(StyleId::FontSize));
+                let changed = if follows_root_size {
+                    rows
+                } else if crate::style::metrics::column() == crate::style::metrics::Column::Ios
+                    && matches!(arena.node_type(slot), NodeType::Text | NodeType::TextInput)
+                    && arena.text_style_source(slot, StyleId::LineHeight).is_some()
                 {
-                    inherited_changed(arena, layout, slot, rows, touched, receipt);
+                    // A fixed-size run can still inherit a text style's changing ratio.
+                    StyleMask::of(StyleId::LineHeight)
+                } else {
+                    StyleMask::EMPTY
+                };
+                if !changed.is_empty() {
+                    inherited_changed(arena, layout, slot, changed, touched, receipt);
                     touched.push(arena.key(slot));
                 }
             }
@@ -221,6 +261,15 @@ pub(crate) fn resolve(
             touched.push(arena.key(slot));
         }
     }
+}
+
+fn queued(
+    arena: &mut NodeArena,
+    layout: &mut dyn LayoutMirror,
+    touched: &mut Vec<NodeKey>,
+    receipt: &mut CommitReceipt,
+    record_restated: bool,
+) {
     if arena.relative.queue.is_empty() {
         return;
     }
@@ -288,8 +337,17 @@ pub(crate) fn resolve(
             if id == StyleId::FontSize {
                 continue;
             }
-            let px = spec.px(id, root, font, device, &env);
-            if next.set_resolved(id, px) {
+            let row_changed = match spec {
+                LengthSpec::Translate(_) => {
+                    let v = spec.vec2(&env).expect("Translate resolves to Vec2");
+                    next.set_resolved_vec2(id, v)
+                }
+                _ => {
+                    let px = spec.px(id, root, font, device, &env);
+                    next.set_resolved(id, px)
+                }
+            };
+            if row_changed {
                 changed.set(id);
             }
         }
@@ -301,6 +359,24 @@ pub(crate) fn resolve(
         let before = crate::kernel::owner::before_style(arena, slot, changed);
         arena.set_style(slot, next);
         arena.update_exclusion_count(slot, excluded);
+        if record_restated {
+            let translate_rows = changed.intersect(
+                StyleMask::of(StyleId::Translate).union(StyleMask::of(StyleId::PressTranslate)),
+            );
+            if !translate_rows.is_empty() {
+                let key = arena.key(slot);
+                arena
+                    .relative
+                    .restated
+                    .entry(key)
+                    .and_modify(|m| *m = m.union(translate_rows))
+                    .or_insert(translate_rows);
+                debug_assert!(
+                    arena.relative.restated.len() <= arena.live_count(),
+                    "restated map must stay bounded by live nodes"
+                );
+            }
+        }
         style_changed(arena, layout, slot, changed, receipt);
         touched.push(arena.key(slot));
         propagate_inherited(arena, layout, slot, changed, touched, receipt);

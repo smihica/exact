@@ -86,15 +86,7 @@ impl Kernel {
             .map(|slot| self.arena.measure_owner(slot))
             .collect();
         for &owner in &owners {
-            self.arena.revise_text(owner, true);
-            self.arena
-                .flags_mut(owner)
-                .insert(crate::NodeFlags::TEXT_DIRTY);
-            if let (Some(node), Some(layout)) =
-                (self.arena.taffy(owner), self.layout.as_deref_mut())
-            {
-                layout.mark_dirty(node);
-            }
+            self.remeasure_paragraph(owner);
         }
         !owners.is_empty()
     }
@@ -173,6 +165,22 @@ impl Kernel {
             default_padding: env.default_padding,
             titlebar_area: env.titlebar_area,
             ..next
+        };
+        self.replace_env(next)
+    }
+
+    /// Update the layout viewport basis (`viewport_width`, `viewport_height`)
+    /// before a resize commit, leaving `env.screen` untouched. Returns whether
+    /// layout is owed; `Translate` and `PressTranslate` changes are recorded
+    /// for [`Kernel::take_restated`] without invalidating layout.
+    pub fn set_viewport_basis(&mut self, width: f32, height: f32) -> Result<bool, KernelError> {
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return Err(LayoutError::InvalidEnv.into());
+        }
+        let next = Env {
+            viewport_width: width,
+            viewport_height: height,
+            ..self.arena.env().clone()
         };
         self.replace_env(next)
     }
@@ -306,6 +314,10 @@ impl Kernel {
             }
             self.arena.flags_mut(*slot).insert(NodeFlags::STYLE_DIRTY);
             self.inline_image_resized(*slot);
+            // A run's padding, border and margin are its paragraph's measurement.
+            if self.arena.is_inline_run(*slot) {
+                self.remeasure_paragraph(*slot);
+            }
         }
         // A replayed row checks its styles, which a handle leaves as they
         // were, not what the handle now resolves to
@@ -332,18 +344,27 @@ impl Kernel {
                 controls_dirty = true;
             }
         }
-        let mut relative_receipt = CommitReceipt::default();
         for &slot in &viewport_users {
             self.arena.relative.invalidate(slot);
         }
-        if control_changed || !viewport_users.is_empty() {
-            txn::relative::resolve(
-                &mut self.arena,
-                layout,
-                &mut Vec::new(),
-                &mut relative_receipt,
-            );
+        let resolved = (control_changed || !viewport_users.is_empty())
+            && txn::relative::resolve_queued(&mut self.arena, layout);
+        #[cfg(debug_assertions)]
+        for &slot in &viewport_users {
+            if self.arena.is_live(slot) {
+                let s = self.arena.style(slot);
+                for (id, spec) in s.relative.iter_specs() {
+                    if let Some(expected) = spec.vec2(self.arena.env()) {
+                        let actual = match id {
+                            StyleId::Translate => s.translate,
+                            StyleId::PressTranslate => s.press_translate,
+                            _ => unreachable!(),
+                        };
+                        debug_assert_eq!(actual, expected, "viewport translate row out of sync");
+                    }
+                }
+            }
         }
-        Ok(!users.is_empty() || controls_dirty || relative_receipt.layout_invalidated)
+        Ok(!users.is_empty() || controls_dirty || resolved)
     }
 }

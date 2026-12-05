@@ -22,7 +22,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// The development APK's baked bytes, mapped by Android's linker.
+/// The APK's baked bytes, mapped by Android's linker.
 ///
 /// # Safety
 /// The library must be the data image built for this APK and export only
@@ -32,8 +32,8 @@ pub unsafe fn baked(library: &'static str, symbol: &CStr) -> &'static [u8] {
     static IMAGE: std::sync::OnceLock<libloading::Library> = std::sync::OnceLock::new();
     let image = IMAGE.get_or_init(|| {
         // SAFETY: The APK build links this read-only image without code or constructors.
-        let image = unsafe { libloading::Library::new(library) }
-            .expect("the development APK carries its bake image");
+        let image =
+            unsafe { libloading::Library::new(library) }.expect("the APK carries its bake image");
         // SAFETY: The requested symbol names data inside the image, which stays loaded.
         let at = unsafe { image.get::<*const c_void>(symbol.to_bytes_with_nul()) }
             .expect("the baked image carries the requested blob");
@@ -50,13 +50,33 @@ pub unsafe fn baked(library: &'static str, symbol: &CStr) -> &'static [u8] {
     }
 }
 
-/// The TypeScript grants from the development APK's module receipt.
+/// The app id from the signed image's compatibility receipt.
+#[doc(hidden)]
+pub fn baked_app(compat: &[u8]) -> &'static str {
+    #[derive(serde::Deserialize)]
+    struct Receipt {
+        inputs: Inputs,
+    }
+    #[derive(serde::Deserialize)]
+    struct Inputs {
+        app: String,
+    }
+    static APP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    APP.get_or_init(|| {
+        serde_json::from_slice::<Receipt>(compat)
+            .expect("invalid baked compatibility receipt")
+            .inputs
+            .app
+    })
+}
+
+/// The TypeScript grants from the APK's module receipt.
 #[doc(hidden)]
 pub fn baked_grants(receipt: &'static [u8]) -> &'static str {
     &baked_module(receipt).grants
 }
 
-/// The TypeScript Canvas 2D roster from the development APK's module receipt.
+/// The TypeScript Canvas 2D roster from the APK's module receipt.
 #[doc(hidden)]
 pub fn baked_canvas_surfaces(receipt: &'static [u8]) -> &'static [(&'static str, usize)] {
     static SURFACES: std::sync::OnceLock<Vec<(&'static str, usize)>> = std::sync::OnceLock::new();
@@ -80,7 +100,7 @@ fn baked_module(receipt: &[u8]) -> &'static BakedModule {
     MODULE.get_or_init(|| serde_json::from_slice(receipt).expect("invalid baked module receipt"))
 }
 
-/// Read a blob from the development APK's data image.
+/// Read a blob from the APK's data image.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! android_baked {
@@ -120,8 +140,145 @@ extern "C" {
         callback: extern "C" fn(i64, *mut c_void),
         data: *mut c_void,
     );
+    fn ATrace_isEnabled() -> bool;
     fn ATrace_beginSection(name: *const c_char);
     fn ATrace_endSection();
+    fn AAssetManager_fromJava(env: *mut c_void, asset_manager: *mut c_void) -> *mut c_void;
+    fn AAssetManager_open(mgr: *mut c_void, filename: *const c_char, mode: c_int) -> *mut c_void;
+    fn AAsset_getLength64(asset: *mut c_void) -> i64;
+    fn AAsset_read(asset: *mut c_void, buf: *mut c_void, count: usize) -> c_int;
+    fn AAsset_close(asset: *mut c_void);
+}
+
+struct ApkAssets {
+    // Keep a global ref so GC never collects the Java AssetManager backing `manager`.
+    _global: jni_sys::jobject,
+    manager: *mut c_void,
+}
+// SAFETY: A JNI global reference and its native `AAssetManager*` are valid
+// across threads; each `AAsset*` opened from it is owned by one call.
+unsafe impl Send for ApkAssets {}
+unsafe impl Sync for ApkAssets {}
+
+static APK_ASSETS: std::sync::OnceLock<ApkAssets> = std::sync::OnceLock::new();
+
+/// Keep a global reference to the APK's `AssetManager` and its native
+/// `AAssetManager*` so entry-zero assets read directly from the APK without
+/// eagerly copying `assets/app/` to disk at launch.
+///
+/// # Safety
+/// `env` and `manager` must belong to the calling JNI entry and thread.
+pub unsafe fn bind_assets(env: *mut jni_sys::JNIEnv, manager: jni_sys::jobject) {
+    if APK_ASSETS.get().is_some() || manager.is_null() {
+        return;
+    }
+    if (**env).ExceptionCheck.is_some_and(|check| check(env) != 0) {
+        return;
+    }
+    let Some(new_global) = (**env).NewGlobalRef else {
+        return;
+    };
+    let global = new_global(env, manager);
+    if global.is_null() {
+        return;
+    }
+    let native = AAssetManager_fromJava(env.cast(), global.cast());
+    if native.is_null() {
+        if let Some(delete) = (**env).DeleteGlobalRef {
+            delete(env, global);
+        }
+        return;
+    }
+    if let Err(unused) = APK_ASSETS.set(ApkAssets {
+        _global: global,
+        manager: native,
+    }) {
+        if let Some(delete) = (**env).DeleteGlobalRef {
+            delete(env, unused._global);
+        }
+    }
+}
+
+/// Whether the APK's `AssetManager` has been bound via JNI.
+pub(crate) fn assets_bound() -> bool {
+    APK_ASSETS.get().is_some()
+}
+
+/// Whether `app/<name>` exists in the bound APK `AssetManager`.
+pub(crate) fn has_asset(name: &str) -> bool {
+    let Some(apk) = APK_ASSETS.get() else {
+        return false;
+    };
+    let Ok(path) = CString::new(format!("app/{name}")) else {
+        return false;
+    };
+    // SAFETY: `apk.manager` lives for the process; `path` is NUL-terminated.
+    // `AASSET_MODE_UNKNOWN` = 0.
+    let asset = unsafe { AAssetManager_open(apk.manager, path.as_ptr(), 0) };
+    if asset.is_null() {
+        return false;
+    }
+    // SAFETY: closes the `AAsset*` opened above.
+    unsafe { AAsset_close(asset) };
+    true
+}
+
+/// Read `app/<name>` from the bound APK `AssetManager`, bounded to `limit`
+/// bytes. Returns `Ok(None)` when no manager is bound or the asset is absent.
+pub(crate) fn read_asset(
+    name: &str,
+    limit: usize,
+    over_limit: &str,
+) -> Result<Option<Arc<[u8]>>, String> {
+    let Some(apk) = APK_ASSETS.get() else {
+        return Ok(None);
+    };
+    let path = CString::new(format!("app/{name}")).map_err(|_| "invalid asset name".to_string())?;
+    // SAFETY: `apk.manager` lives for the process; `path` is NUL-terminated.
+    // `AASSET_MODE_STREAMING` = 2.
+    let asset = unsafe { AAssetManager_open(apk.manager, path.as_ptr(), 2) };
+    if asset.is_null() {
+        return Ok(None);
+    }
+    struct Guard(*mut c_void);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: closes the `AAsset*` opened above exactly once.
+            unsafe { AAsset_close(self.0) };
+        }
+    }
+    let _guard = Guard(asset);
+    // SAFETY: `asset` stays open until `_guard` drops.
+    let len = unsafe { AAsset_getLength64(asset) };
+    if len < 0 {
+        return Err("could not determine APK asset size".into());
+    }
+    let len = usize::try_from(len).map_err(|_| over_limit.to_string())?;
+    if len > limit {
+        return Err(over_limit.into());
+    }
+    let mut bytes = Vec::with_capacity(len.min(1024 * 1024));
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let want = limit
+            .saturating_sub(bytes.len())
+            .saturating_add(1)
+            .min(buf.len());
+        // SAFETY: `asset` is open and `buf` has at least `want` writable bytes.
+        let n = unsafe { AAsset_read(asset, buf.as_mut_ptr().cast(), want) };
+        if n < 0 {
+            return Err("could not read APK asset".into());
+        }
+        if n == 0 {
+            break;
+        }
+        let n = n as usize;
+        if bytes.len().checked_add(n).is_none_or(|total| total > limit) {
+            return Err(over_limit.into());
+        }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    Ok(Some(Arc::from(bytes)))
 }
 
 #[link(name = "log")]
@@ -407,6 +564,7 @@ pub fn start<D: DataSource + Default + 'static>(launch: Launch) -> Handle {
     let insets = launch.insets;
     let thread = std::thread::Builder::new()
         .name("exact-render".into())
+        .stack_size(crate::OWNER_STACK_BYTES)
         .spawn(move || {
             let window = window;
             // A display thread (Android's THREAD_PRIORITY_DISPLAY and below):
@@ -537,11 +695,17 @@ pub fn section_end() {
 
 /// Run `f` inside an atrace section (Perfetto shows it on this thread).
 pub fn trace<T>(name: &core::ffi::CStr, f: impl FnOnce() -> T) -> T {
-    // SAFETY: a NUL-terminated name; begin and end pair on this thread.
-    unsafe { ATrace_beginSection(name.as_ptr()) };
+    // SAFETY: `ATrace_isEnabled` is thread-safe; begin and end pair on this thread.
+    let enabled = unsafe { ATrace_isEnabled() };
+    if enabled {
+        // SAFETY: a NUL-terminated name.
+        unsafe { ATrace_beginSection(name.as_ptr()) };
+    }
     let r = f();
-    // SAFETY: closes the section begun above.
-    unsafe { ATrace_endSection() };
+    if enabled {
+        // SAFETY: closes the section begun above.
+        unsafe { ATrace_endSection() };
+    }
     r
 }
 

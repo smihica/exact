@@ -62,11 +62,22 @@ extension ExactSession {
         runtime.later(calls) { [weak self] batch in self?.publish(.notice, batch) }
     }
 
+    private var postsViewReports: Bool {
+        guard ExactEnv.postsLiveWork, clock == nil, !Owner.shared.isServingMain else { return false }
+        #if os(macOS)
+        // A sheet is begun at the size its layout answers, and the runner reads its place from that layout
+        // (LLP 1115.002 D7.5): the reports its making sends are answered in order before its block's, which waits
+        // for the owner as every block's report does.
+        if presenter.dialogs.preparingSheet { return false }
+        #endif
+        return ownerInFlight || dataPreparing
+    }
+
     /// Report native bar or tab covers without blocking main while owner work
     /// or startup data activation is in flight (#1375).
     func tellCovers(_ covers: [(UInt32, HostCover?)]) {
         whenIdle(bound: true) { [unowned self] in
-            if ExactEnv.postsLiveWork, clock == nil, ownerInFlight || dataPreparing, !Owner.shared.isServingMain {
+            if postsViewReports {
                 guard !runtime.holds("coversAsync(_:done:)") else { return }
                 let cause = coversCause
                 coversInFlight += 1
@@ -81,7 +92,7 @@ extension ExactSession {
     /// work or startup data activation is in flight (#1375).
     func tellLocalInsets(_ changes: [(UInt32?, [CGFloat]?)]) {
         whenIdle(bound: true) { [unowned self] in
-            if ExactEnv.postsLiveWork, clock == nil, ownerInFlight || dataPreparing, !Owner.shared.isServingMain {
+            if postsViewReports {
                 guard !runtime.holds("localInsetsAsync(_:done:)") else { return }
                 let cause = coversCause
                 coversInFlight += 1
@@ -118,6 +129,18 @@ extension ExactSession {
     /// paints nor measures with stale fonts or line breaks.
     func tellPreferences() {
         guard booted, state != .destroyed else { return }
+        // A callback main serves for the owner can tell the owner nothing (LLP 1072 T5): the preferences wait for the
+        // main queue's next turn, and are told as they are then
+        if Owner.shared.isServingMain {
+            guard !preferencesOwed else { return }
+            preferencesOwed = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                preferencesOwed = false
+                tellPreferences()
+            }
+            return
+        }
         text.invalidatePreferences()
         if let measurer = text.measurer { Owner.shared.sync { measurer.invalidatePreferences() } }
         apply(runtime.setPreferences(preferenceBits()))
@@ -195,7 +218,36 @@ extension ExactSession {
         unreported.remove(id)
         guard dark != viewDark[id] ?? session else { return }
         viewDark[id] = dark == session ? nil : dark
-        pendingViewDark.append((id, dark))
+        if let index = pendingViewDark.firstIndex(where: { $0.0 == id }) {
+            pendingViewDark[index] = (id, dark)
+        } else {
+            pendingViewDark.append((id, dark))
+        }
+    }
+
+    /// What changed of the view (`Runtime.ViewChange`); the window's size is what every viewport unit resolves against everywhere (LLP 1075.003 §9.11).
+    /// `fold`: a fold on the kernel's grid whose rects go with the change (a keyboard's), kept as `segments` keeps one. True where the runtime refused the change whole (`Batch.refused`).
+    @discardableResult func view(_ change: Runtime.ViewChange, fold: ViewportFold? = nil) -> Bool {
+        var change = change; change.segments = fold?.rects
+        guard booted, state != .destroyed, !change.isEmpty else { return false }
+        if let screen = change.screen { screenSize = screen }
+        let batch = runtime.view(change)
+        let refused = batch.refused || batch.held || batch.busy
+        let kbRefused = refused || batch.error != nil
+        if let fold, batch.error == nil { presenter.fold = fold }
+        #if os(iOS) || os(tvOS)
+        let blocksOnly = change.screen == nil && change.insets == nil && change.regions == nil
+            && change.size == nil && change.segments == nil && change.keyboard == nil && change.aspectFit == nil
+        if blocksOnly {
+            presenter.owners.applyFromOwners { applyUnlessEmpty(batch, scrolled: true, resized: false) }
+        } else {
+            applyUnlessEmpty(batch, scrolled: true, resized: change.size != nil)
+        }
+        #else
+        applyUnlessEmpty(batch, scrolled: true, resized: change.size != nil)
+        #endif
+        if let kb = change.keyboard { recordKeyboardCommit(Double(kb), refused: kbRefused) }
+        return refused
     }
 
     #if os(iOS) || os(tvOS)

@@ -10,39 +10,42 @@ pub(crate) struct Picture {
 }
 impl Painter {
     pub(super) fn paint_alert(&mut self, walk: &mut Walk<'_, '_>) {
-        let Some(alert) = self.alert.clone() else {
+        if self.alerts.is_empty() {
             return;
-        };
-        let Some(node) = walk.scene.kernel.node_by_key(alert.key) else {
-            return;
-        };
-        self.damage.unsupported = true;
-        if let Some(mut scrim) = alert.scrim {
-            if self.kiosk_dialog_fade {
-                // The comparison uses a black 72% scrim tied to dialog opacity,
-                // without another full-screen opacity layer.
-                let progress = (walk.scene.presented)(node.id).opacity.clamp(0., 1.);
-                scrim = [0, 0, 0, (255. * 0.72 * progress) as u8];
-            }
-            self.backend.fill(
-                &Shape::rect((0., 0., self.viewport.0, self.viewport.1)),
-                scrim,
-                Transform::identity(),
-            );
         }
-        walk.dialog = Some(node.id);
-        // Lifted out of its ancestors, it keeps their scheme.
-        let previous = self.dark;
-        self.dark = scheme_of(walk.scene.kernel, walk.scene.presented, node.id).unwrap_or(previous);
-        self.node(
-            walk,
-            node.id,
-            Transform::identity(),
-            (alert.offset.0.into(), alert.offset.1.into()),
-            Some((0., 0., self.viewport.0, self.viewport.1)),
-        );
-        self.dark = previous;
-        walk.dialog = None;
+        self.damage.unsupported = true;
+        for alert in self.alerts.clone() {
+            let Some(node) = walk.scene.kernel.node_by_key(alert.key) else {
+                continue;
+            };
+            if let Some(mut scrim) = alert.scrim {
+                if self.kiosk_dialog_fade {
+                    // The comparison uses a black 72% scrim tied to dialog opacity,
+                    // without another full-screen opacity layer.
+                    let progress = (walk.scene.presented)(node.id).opacity.clamp(0., 1.);
+                    scrim = [0, 0, 0, (255. * 0.72 * progress) as u8];
+                }
+                self.backend.fill(
+                    &Shape::rect((0., 0., self.viewport.0, self.viewport.1)),
+                    scrim,
+                    Transform::identity(),
+                );
+            }
+            walk.dialog = Some(node.id);
+            // Lifted out of its ancestors, it keeps their scheme.
+            let previous = self.dark;
+            self.dark =
+                scheme_of(walk.scene.kernel, walk.scene.presented, node.id).unwrap_or(previous);
+            self.node(
+                walk,
+                node.id,
+                Transform::identity(),
+                (alert.offset.0.into(), alert.offset.1.into()),
+                Some((0., 0., self.viewport.0, self.viewport.1)),
+            );
+            self.dark = previous;
+            walk.dialog = None;
+        }
     }
     pub(super) fn alert_title(
         &mut self,
@@ -51,7 +54,7 @@ impl Painter {
         ts: Transform,
         offset: PaintOffset,
     ) {
-        let Some(alert) = self.alert.as_ref().filter(|a| a.key == node.key).cloned() else {
+        let Some(alert) = self.alerts.iter().find(|a| a.key == node.key).cloned() else {
             return;
         };
         if let Some((paragraph, rect, ink)) = alert.title {

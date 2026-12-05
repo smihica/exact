@@ -1,10 +1,11 @@
-import { symbolSize, symbolPlaceholder, symbolMask, syncSymbolPlaceholder, symbolFit, tintFit } from "../symbol-geometry.js";
+import { symbolSize, symbolPlaceholder, symbolMask, syncSymbolPlaceholder, symbolFit, tintFits } from "../symbol-geometry.js";
 import { downForDrag, dragPathFrom, elementOf, observeDragInput, pressedAt } from "../drag-input.js";
-import { picker, track, iframeLoading, localAssetURL, host, agentMode, pageFacts, pageNative, loadAfterPaint, moduleReady, views, writeIn, now, afterNativePaint, log, retiredViews, lists, root, encoder, readOut, imageProbes, inflight, IMAGE_ERROR, CORS_ERROR, heldValues, composing, loadDecorations, markupPending, scrollDocs, followScroll, pendingScrolls, DATA_LIMIT, authoredDisabled, holdWake, holdOrientation } from "../glue.js";
-import { resolveShortcuts, pageGivenFiles, commitGuestOrigin, frameURL, refuseURL, fieldText, replaceFieldText, valuedControl, renderMarkup, editMenu, inertAncestor, contextAt, liveById, navigates, navigableURL, dataURL, settleValue, fitVisualViewport } from "../navigation.js";
+import { picker, documentsGlue, track, iframeLoading, localAssetURL, host, agentMode, pageFacts, pageNative, loadAfterPaint, moduleReady, views, writeIn, now, afterNativePaint, log, retiredViews, lists, root, encoder, readOut, imageProbes, inflight, IMAGE_ERROR, CORS_ERROR, heldValues, composing, loadDecorations, markupPending, scrollDocs, followScroll, pendingScrolls, DATA_LIMIT, authoredDisabled, holdWake, holdOrientation } from "../glue.js";
+import { resolveShortcuts, pageGivenFiles, commitGuestOrigin, frameURL, refuseURL, fieldText, replaceFieldText, valuedControl, renderMarkup, editMenu, inertAncestor, contextAt, liveById, navigates, navigableURL, linkHref, dataURL, settleValue, fitVisualViewport } from "../navigation.js";
 import { send } from "./commit.js";
 import { attach } from "./input.js";
 import { loadOnce } from '../load-once.js';
+import { openPopover } from '../navigation.js';
 
 export function appSource(el, name, value, then) {
   const p = picker().then((m) => m.appURL(value)).then((url) => {
@@ -165,32 +166,34 @@ export function forgetList(el) {
   lists.delete(el);
 }
 export function imageEvents(el, fire) {
-  const probe = (src) => {
-    if (!imageProbes.has(src)) {
+  const probe = (src, cors) => {
+    const key = `${cors}\0${src}`;
+    if (!imageProbes.has(key)) {
       const p = new Promise((ok) => {
-        Object.assign(new Image(), {
-          crossOrigin: "anonymous",
+        Object.assign(new Image(), cors ? { crossOrigin: "anonymous" } : {}, {
           onload: () => ok(true),
           onerror: () => ok(false)
         }).src = src;
       });
       inflight.add(p);
       p.finally(() => inflight.delete(p));
-      imageProbes.set(src, p);
+      imageProbes.set(key, p);
     }
-    return imageProbes.get(src);
+    return imageProbes.get(key);
   };
   const settle = (failed) => {
     const src = el.currentSrc;
     if (el.hasAttribute("data-symbol-path") || el.exactSettled === src) {
       return;
     }
-    (failed || !getComputedStyle(el).maskImage?.includes("url(") || /^(data|blob):/.test(src) || new URL(src, location.href).origin === location.origin ? Promise.resolve(!failed) : probe(src)).then((ok) => {
+    const cors = el.crossOrigin === "anonymous";
+    const away = el.hasAttribute("data-exact-tinted") && !/^(data|blob):/.test(src) && new URL(src, location.href).origin !== location.origin;
+    (away && failed === cors ? probe(src, !cors) : Promise.resolve(null)).then((probed) => {
       if (el.currentSrc !== src || el.exactSettled === src) {
         return;
       }
       el.exactSettled = src;
-      fire(ok ? null : failed ? IMAGE_ERROR : CORS_ERROR);
+      fire(!failed && probed !== false ? null : failed && !probed ? IMAGE_ERROR : CORS_ERROR);
     });
   };
   el.addEventListener("load", () => settle(false));
@@ -234,6 +237,7 @@ export function refreshSymbols() {
       point: parseFloat(cs.fontSize) * (parseFloat(cs.getPropertyValue("--exact-symbol-scale")) || 1),
       weight: Number(cs.fontWeight),
       objectFit: cs.objectFit,
+      position: cs.objectPosition || "50% 50%",
       rtl: cs.direction === "rtl"
     };
   });
@@ -253,15 +257,13 @@ export function refreshSymbols() {
     el.style.setProperty("--exact-symbol-mask", el.symbolMask);
   }
   // Sources can set intrinsic size synchronously; percentage padding must resolve against the resulting layout.
-  const fits = configs.map(({ el, point, objectFit }) => [el, ...symbolFit(el,
-    ...symbolSize(el.getAttribute("data-symbol-viewbox") || "0 0 24 24", point, el.getAttribute("data-symbol-source")), objectFit)]);
+  const fits = configs.map(({ el, point, objectFit, position }) => [el, symbolFit(el,
+    ...symbolSize(el.getAttribute("data-symbol-viewbox") || "0 0 24 24", point, el.getAttribute("data-symbol-source")), objectFit), position]);
   for (const [el, fit, position] of fits) {
     el.style.setProperty("--exact-symbol-fit", fit);
     el.style.setProperty("--exact-symbol-position", position);
   }
-  for (const el of rasters) {
-    tintFit(el);
-  }
+  for (const [el, writes] of rasters.map((el) => [el, tintFits(el)[1]])) for (const [name, value] of writes) el.style.setProperty(name, value);
 }
 export function writeValue(el, value, filtered = host.inputField === el) {
   // An option's value getter falls back to its label, so a bound value equal to the label is written still: the
@@ -437,6 +439,11 @@ export function writeDraggable(el, value) {
 
 export function applyProps(el, set, clear, adopting = false) {
   syncMedia(el, set, clear);
+  const row = set?.["data-listitemkey"] !== undefined || el.$listPosition !== undefined;
+  if (row && (!el.$listPosition || set?.["aria-posinset"] !== undefined || set?.["aria-setsize"] !== undefined)) {
+    const [position, count] = el.$listPosition ?? [];
+    el.$listPosition = [set?.["aria-posinset"] ?? position, set?.["aria-setsize"] ?? count];
+  }
   if (set && "data-scrolldocument" in set) {
     scrollDocs.add(el);
   }
@@ -495,7 +502,19 @@ export function applyProps(el, set, clear, adopting = false) {
       el.removeAttribute(name);
     }
   }
+  // Set `decoding` and `loading` before `src` on an `<img>` (LLP 1145 D6).
+  if (el instanceof HTMLImageElement && set) {
+    for (const hint of ["decoding", "loading"]) {
+      if (hint in set && set[hint] !== null && el.getAttribute(hint) !== set[hint]) {
+        el.setAttribute(hint, set[hint]);
+      }
+    }
+  }
   for (const [name, value] of Object.entries(set || {})) {
+    if (row && (name === "role" || name === "aria-posinset" || name === "aria-setsize")) continue;
+    if (el instanceof HTMLImageElement && (name === "decoding" || name === "loading")) {
+      continue;
+    }
     if (name === "draggable") {
       writeDraggable(el, value);
       continue;
@@ -552,7 +571,7 @@ export function applyProps(el, set, clear, adopting = false) {
               return;
             }
             const p = liveById(el.getAttribute(name) ?? "");
-            if (p && !p.matches(":popover-open")) {
+            if (p && !openPopover(p)) {
               return [p, el];
             }
           });
@@ -560,7 +579,7 @@ export function applyProps(el, set, clear, adopting = false) {
       }
     } else if (name === "aria-keyshortcuts") {
       const chord = resolveShortcuts(value);
-      if (chord == null) el.removeAttribute(name);
+      if (!chord) el.removeAttribute(name);
       else el.setAttribute(name, chord);
     } else if (name === "data-action") {
       el.setAttribute(name, value);
@@ -599,7 +618,13 @@ export function applyProps(el, set, clear, adopting = false) {
         el.removeAttribute(name);
       }
     } else if (el instanceof HTMLIFrameElement && (name === "src" && appFrameSource(el, value) || /^(partition|appleAllowsBackForwardNavigationGestures|appleAllowsMagnification|appleInactiveSchedulingPolicy)$/i.test(name) && (el["$" + name] = value, true))) {} else {
-      const app = (name === "src" || name === "poster") && (el[`exactApp-${name}`] = value.startsWith("app:/") ? value : null), v = app ? appSource(el, name, value) : name === "src" && !(el instanceof HTMLIFrameElement) && value.startsWith("data:") && value.length > DATA_LIMIT ? (log(`image refused: a data: source is over ${DATA_LIMIT} bytes`), "") : name === "src" || name === "href" || name === "poster" ? localAssetURL(value) : value, same = el.getAttribute(name) === v;
+      const app = (name === "src" || name === "poster") && (el[`exactApp-${name}`] = value.startsWith("app:/") ? value : null);
+      const href = name === "href" ? linkHref(value) : value;
+      const v = href !== value ? href : app ? appSource(el, name, value)
+        : name === "src" && !(el instanceof HTMLIFrameElement) && value.startsWith("data:") && value.length > DATA_LIMIT
+          ? (log(`image refused: a data: source is over ${DATA_LIMIT} bytes`), "")
+          : name === "src" || name === "href" || name === "poster" ? localAssetURL(value) : value;
+      const same = el.getAttribute(name) === v;
       // setting what is there reloads an adopted iframe or video
       if (el instanceof HTMLIFrameElement && name === "src") {
         el.exactSource = value;
@@ -640,6 +665,14 @@ export function applyProps(el, set, clear, adopting = false) {
   if (set && ("viewportFit" in set || "interactiveWidget" in set) || clear?.some((n) => n === "viewportFit" || n === "interactiveWidget")) {
     syncViewportFit();
   }
+  if (set && ("data-dropaccept" in set || "data-dropreject" in set || "data-springload" in set)
+    || clear?.some((n) => n === "data-dropaccept" || n === "data-dropreject" || n === "data-springload")) {
+    if (globalThis.exact?.documents?.refreshDrag) globalThis.exact.documents.refreshDrag(el);
+    else {
+      (el.ownerDocument ?? globalThis.document)?.[Symbol.for("exact.earlyDragState")]?.owe?.(true);
+      if (set && set["data-springload"] && set["data-springload"] !== "false") documentsGlue().then(() => globalThis.exact.documents.refreshDrag(el));
+    }
+  }
   if (set && "data-exact-wakelock" in set && !host.wakeLock) {
     holdWake();
   }
@@ -649,10 +682,11 @@ export function applyProps(el, set, clear, adopting = false) {
 }
 export function syncViewportFit() {
   const first = root.firstElementChild;
-  const cover = first?.getAttribute("viewportFit") === "cover";
+  // Any fit but the default, `cover` or `contain`, as the JS shell writes it
+  const fit = first?.getAttribute("viewportFit");
   const widget = first?.getAttribute("interactiveWidget");
   const meta = document.querySelector("meta[name=\"viewport\"]");
-  const want = "width=device-width, initial-scale=1" + (cover ? ", viewport-fit=cover" : "") + (widget ? `, interactive-widget=${widget}` : "");
+  const want = "width=device-width, initial-scale=1" + (fit && fit !== "auto" ? `, viewport-fit=${fit}` : "") + (widget ? `, interactive-widget=${widget}` : "");
   if (meta && meta.content !== want) {
     meta.content = want;
   }

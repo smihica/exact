@@ -7,6 +7,29 @@ use super::*;
 /// times the loop passes the host.
 pub type Wall = std::rc::Rc<dyn Fn() -> f64>;
 
+/// The presenter's live clock and optional arrival-time anchor for buffered
+/// wheel gestures (`snap.rs`, `zoom.rs`).
+#[derive(Default)]
+pub(super) struct LiveClock {
+    wall: Option<Wall>,
+    wheel_time: Option<f64>,
+}
+
+impl LiveClock {
+    pub(super) fn is_some(&self) -> bool {
+        self.wall.is_some()
+    }
+    pub(super) fn is_none(&self) -> bool {
+        self.wall.is_none()
+    }
+    pub(super) fn as_ref(&self) -> Option<&Wall> {
+        self.wall.as_ref()
+    }
+    pub(super) fn wheel_time(&self) -> Option<f64> {
+        self.wheel_time
+    }
+}
+
 /// The live clock of a loop that started at `started`.
 pub fn wall_since(started: std::time::Instant) -> Wall {
     std::rc::Rc::new(move || started.elapsed().as_secs_f64() * 1000.0)
@@ -15,6 +38,13 @@ pub fn wall_since(started: std::time::Instant) -> Wall {
 impl<D: DataSource> Presenter<D> {
     /// A motion frame.
     pub fn tick(&mut self, now_ms: f64) {
+        self.tick_turn(now_ms, true);
+    }
+
+    /// A motion step on a turn that is a display frame or not (the Canvas
+    /// reader ticks on input turns too): a drag's `dragover` goes out at a
+    /// display frame only (LLP 1094.000 D18).
+    fn tick_turn(&mut self, now_ms: f64, display: bool) {
         let animating = self.arrange.is_some()
             || self.group.is_some()
             || self.focus.is_some()
@@ -34,15 +64,21 @@ impl<D: DataSource> Presenter<D> {
             }
         }
         self.tick_arrange(self.host.now());
-        self.tick_drag_edge(self.host.now());
+        self.tick_drag_edge(self.host.now(), display);
+        // Motion moved what a drag may be over, its layout or its transforms: it is found again once the picture
+        // shows it
+        if layout || paint || animating {
+            self.drag_moved();
+        }
         self.tick_field_drag(self.host.now());
         self.settle_wheel_snaps();
+        self.settle_wheel_zooms();
         self.step_glides(now_ms);
         self.step_zooms(now_ms);
         if let Some(error) = self.deliver_scroll_ends() {
             self.host.log(error);
         }
-        self.dirty |= paint || animating;
+        self.dirty |= paint || animating || (display && self.host.canvas_wants_frame());
     }
 
     /// Android's painted loop: defer an ordinary timer behind a waiting paint,
@@ -94,7 +130,7 @@ impl<D: DataSource> Presenter<D> {
             None
         };
         if !self.timers_hidden && self.needs_animation_frame() {
-            self.tick(now);
+            self.tick_turn(now, vsync);
         }
         self.release_overdue();
         // Asked on every turn: a replaced reader ends flights with no tick after.
@@ -116,13 +152,55 @@ impl<D: DataSource> Presenter<D> {
 
     /// The runner's clock (timers), from the presenter's loop.
     pub fn advance(&mut self, now_ms: f64) -> Option<String> {
-        let (e, paint) = self.host.advance_effects(now_ms);
-        self.dirty |= paint;
+        self.advance_yielding(now_ms).0
+    }
+
+    /// [`Self::advance`], and whether the runner yielded with work still due by `now_ms`: a
+    /// receipt it returned before a change action, which a later turn runs.
+    pub(super) fn advance_yielding(&mut self, now_ms: f64) -> (Option<String>, bool) {
+        let advanced = self.host.runner_mut().advance_timed(now_ms);
+        let yielded = advanced.needs_apply;
+        (self.apply_advance(now_ms, advanced), yielded)
+    }
+
+    /// Land what is due at the runner's clock, change actions and held inputs, firing no timer
+    /// that elapsed since ([`exact_runner::Runner::land_then`]), and whether it yielded with more.
+    /// Its batch applies as at `at_ms`, the input's time, so applying it admits no timer's wait
+    /// that came due later either (`admit_timer_waits`, which fires what is due).
+    pub(super) fn land_yielding(&mut self, at_ms: f64) -> (Option<String>, bool) {
+        let advanced = self.host.runner_mut().land_then();
+        let yielded = advanced.needs_apply;
+        (self.apply_advance(at_ms, advanced), yielded)
+    }
+
+    /// Land due queue turns and their required `then` actions during exit
+    /// without advancing the clock or firing unrelated actions.
+    pub(crate) fn land_due_queues(&mut self) -> Option<String> {
+        let advanced = self
+            .host
+            .runner_mut()
+            .land_due(exact_runner::DueMode::Queues);
+        let (e, _) = self.host.advanced(advanced);
+        let after = self.finish_commit();
+        e.or(after)
+    }
+
+    /// Apply what an advance of the runner's clock to `now_ms` returned, through the
+    /// presenter's receipt path.
+    pub(super) fn apply_advance(
+        &mut self,
+        now_ms: f64,
+        advanced: exact_runner::Advanced,
+    ) -> Option<String> {
+        let stage_was_moving = self.stage_moving();
+        let (e, paint) = self.host.advanced(advanced);
+        self.dirty |= paint || stage_was_moving;
         self.release_overdue();
         let after = self.finish_commit();
         self.hatch_timers(now_ms);
         let held = self.release_held_tap(false);
         self.settle_wheel_snaps();
+        self.settle_wheel_zooms();
         let ends = self.deliver_scroll_ends();
         e.or(after)
             .or(held)
@@ -133,6 +211,7 @@ impl<D: DataSource> Presenter<D> {
     /// A display frame for the frame tasks (LLP 1073 D5): timers due by
     /// `now_ms`, then every frame task once at it.
     pub fn animation_frame(&mut self, now_ms: f64) -> Option<String> {
+        let stage_was_moving = self.stage_moving();
         let admission = self.admit_timer_waits(now_ms, true);
         let (e, paint) = if self.live_clock.is_some()
             && self
@@ -148,10 +227,11 @@ impl<D: DataSource> Presenter<D> {
         } else {
             self.host.frame(now_ms)
         };
-        self.dirty |= paint;
+        self.dirty |= paint || stage_was_moving;
         let after = self.finish_commit();
         self.hatch_presented(now_ms);
         self.settle_wheel_snaps();
+        self.settle_wheel_zooms();
         let ends = self.deliver_scroll_ends();
         admission.or(e).or(after).or(ends)
     }
@@ -182,12 +262,22 @@ impl<D: DataSource> Presenter<D> {
         if wall.is_none() && self.live_clock.is_some() {
             self.driven_presented();
         }
-        self.live_clock = wall;
+        self.live_clock.wall = wall;
         self.give_clock();
     }
 
     pub(crate) fn live_time(&self) -> Option<f64> {
         self.live_clock.as_ref().map(|wall| wall())
+    }
+
+    /// Run `f` with wheel snap and zoom quiet deadlines anchored at `at_ms`
+    /// while the runner's live clock keeps advancing.
+    pub fn with_wheel_time<T>(&mut self, at_ms: f64, f: impl FnOnce(&mut Self) -> T) -> T {
+        debug_assert!(at_ms.is_finite());
+        let previous = self.live_clock.wheel_time.replace(at_ms);
+        let out = f(self);
+        self.live_clock.wheel_time = previous;
+        out
     }
 
     /// Delegate ordinary live timers to per-task OS timers.
@@ -237,7 +327,7 @@ impl<D: DataSource> Presenter<D> {
         }
         self.refresh_presentable();
         self.host.runner_mut().use_native_timers(self.native_timers);
-        let wall = self.live_clock.clone();
+        let wall = self.live_clock.wall.clone();
         let sample = wall.map(|wall| Box::new(move || wall()) as Box<dyn FnMut() -> f64>);
         self.host
             .runner_mut()
@@ -311,15 +401,22 @@ impl<D: DataSource> Presenter<D> {
 
     /// Sample idle after applying ordinary and admitted batches, before the loop sleeps.
     pub fn admit_idle_timer(&mut self, now: f64) -> Option<String> {
+        self.admit_idle_timer_yielding(now).0
+    }
+
+    /// Sample idle and report whether this batch yielded with more runner work to apply.
+    pub(super) fn admit_idle_timer_yielding(&mut self, now: f64) -> (Option<String>, bool) {
         self.idle_timer_retry = false;
-        self.live_clock.as_ref()?;
+        if self.live_clock.is_none() {
+            return (None, false);
+        }
         let pending = self.host.runner().waits();
         if pending.frame.held || pending.update.held || pending.scrollend.held {
             self.admit_timer_waits(now, false);
         }
         let waits = self.host.runner().waits();
         if !waits.idle.held {
-            return None;
+            return (None, false);
         }
         let idle = exact_runner::IdleObservation {
             scrolling: !self.timers_hidden && self.scroll_activity(),
@@ -354,17 +451,23 @@ impl<D: DataSource> Presenter<D> {
                 .reduce(f64::min),
         };
         if !idle.allows(now) {
-            return None;
+            return (None, false);
         }
         let batch = self
             .host
             .runner_mut()
             .release_waits(exact_runner::WaitKinds::IDLE, now);
+        let needs_apply = batch.advanced.needs_apply;
         let (e, paint) = self.host.advanced(batch.advanced);
         self.dirty |= paint;
         let result = e.or(self.finish_commit());
         self.idle_timer_retry = result.is_none() && self.host.runner().waits().idle.held;
-        result
+        (result, needs_apply)
+    }
+
+    /// Schedule another turn without waiting for a deadline or reply.
+    pub fn request_turn(&self) {
+        self.executor.notify();
     }
 
     fn clocked(&mut self, e: Option<String>) -> (f64, Option<String>) {
@@ -376,6 +479,7 @@ impl<D: DataSource> Presenter<D> {
         let after = self.after_commit();
         let held = self.release_held_tap(false);
         self.settle_wheel_snaps();
+        self.settle_wheel_zooms();
         let ends = self.deliver_scroll_ends();
         (landed, e.or(after).or(held).or(ends))
     }

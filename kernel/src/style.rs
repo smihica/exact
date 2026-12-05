@@ -33,7 +33,9 @@ pub use symbols::link as link_symbol_palette;
 pub mod calc;
 mod floor;
 mod keyword;
+mod placement;
 pub use keyword::SizeKeyword;
+pub(crate) use placement::{placement_rows, Placing};
 mod handles;
 pub(crate) use handles::less;
 mod intern;
@@ -52,7 +54,9 @@ pub use exact_motion::color::css::link_wide as link_wide_colors;
 
 mod link;
 pub use link::link_all;
+mod row_value;
 mod viewport;
+pub use row_value::RowValue;
 pub use viewport::ViewportUnit;
 pub mod cells;
 mod color_parse;
@@ -72,6 +76,7 @@ pub(crate) mod table;
 pub mod theme;
 mod variations;
 pub mod wide;
+pub use decoration::TextDecorationThickness;
 pub use features::FontFeatures;
 pub use shadow::{BoxShadow, BoxShadows, GlyphShadow, TextShadow};
 pub use variations::FontVariations;
@@ -85,7 +90,7 @@ pub const MAX_GRID_TRACKS: usize = 10_000;
 /// viewport plus points — `env(safe-area-inset-<edge>)` and
 /// `calc(env(safe-area-inset-<edge>) + <n>px)`, resolved against the
 /// kernel's [`Env`] at layout.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, PartialEq, Default)]
 pub enum Dimension {
     /// Let the engine decide.
     #[default]
@@ -194,10 +199,15 @@ impl Dimension {
     /// padding) reads.
     pub fn at_basis(&self, env: &Env, basis: f32) -> f32 {
         let basis = f64::from(basis);
-        match self.resolve(env) {
-            Dimension::Points(v) => v,
-            Dimension::Percent(p) => calc::narrow(basis * f64::from(p) / 100.0),
-            Dimension::Calc(p, x) => calc::narrow(basis * f64::from(p) / 100.0 + f64::from(x)),
+        // A length that reads no environment is resolved already: a painted radius, each frame.
+        let resolved = match self {
+            Dimension::Points(_) | Dimension::Percent(_) | Dimension::Calc(..) => None,
+            _ => Some(self.resolve(env)),
+        };
+        match resolved.as_ref().unwrap_or(self) {
+            Dimension::Points(v) => *v,
+            Dimension::Percent(p) => calc::narrow(basis * f64::from(*p) / 100.0),
+            Dimension::Calc(p, x) => calc::narrow(basis * f64::from(*p) / 100.0 + f64::from(*x)),
             Dimension::Compare(c) => calc::narrow(c.wide(env, Some(basis)).unwrap_or(0.0)),
             _ => 0.0,
         }
@@ -245,8 +255,10 @@ impl Dimension {
 pub enum LineHeight {
     /// The receiving font's natural metrics.
     Normal,
-    /// A unitless multiple of the receiving font size.
-    Number(f32),
+    /// A unitless multiple of the receiving font size. Authored ratios are
+    /// exactly representable as f32, the binary wire format. Computed
+    /// platform ratios can need f64 and are not encoded on that wire.
+    Number(f64),
     /// An absolute length in logical pixels.
     Length(f32),
 }
@@ -256,7 +268,7 @@ impl LineHeight {
     pub fn resolve(self, font_size: f32) -> Option<f32> {
         match self {
             Self::Normal => None,
-            Self::Number(n) => Some(n * font_size),
+            Self::Number(n) => Some((n * f64::from(font_size)) as f32),
             Self::Length(n) => Some(n),
         }
     }
@@ -264,22 +276,27 @@ impl LineHeight {
     pub fn is_finite(self) -> bool {
         match self {
             Self::Normal => true,
-            Self::Number(n) | Self::Length(n) => n.is_finite(),
+            Self::Number(n) => n.is_finite(),
+            Self::Length(n) => n.is_finite(),
         }
     }
-    /// CSS refuses negative line heights.
+    /// A stored line height is nonnegative and must fit its wire representation.
     pub fn is_valid(self) -> bool {
         self.is_finite()
             && match self {
                 Self::Normal => true,
-                Self::Number(n) | Self::Length(n) => n >= 0.0,
+                Self::Number(n) => n >= 0.0 && n == f64::from(n as f32),
+                Self::Length(n) => n >= 0.0,
             }
     }
     /// The CSS spelling. Percentages and font-relative lengths are unsupported.
     pub fn css(self) -> String {
         match self {
             Self::Normal => "normal".into(),
-            Self::Number(n) => exact_num::text!("{}", exact_num::Shortest32(n)),
+            Self::Number(n) if n == f64::from(n as f32) => {
+                exact_num::text!("{}", exact_num::Shortest32(n as f32))
+            }
+            Self::Number(n) => exact_num::text!("{}", exact_num::Shortest(n)),
             Self::Length(n) => exact_num::text!("{}px", exact_num::Shortest32(n)),
         }
     }
@@ -377,14 +394,17 @@ impl StyleValue<'_> {
 
     pub(crate) fn line_height(&self, style: StyleId) -> Result<LineHeight, StyleValueError> {
         let value = match self {
-            Self::Number(n) if *n >= 0.0 => Some(LineHeight::Number(*n as f32)),
+            Self::Number(n) if *n >= 0.0 => Some(LineHeight::Number(f64::from(*n as f32))),
             Self::Text(t) if t.trim().eq_ignore_ascii_case("normal") => Some(LineHeight::Normal),
-            Self::Text(t) => t
-                .trim()
-                .strip_suffix("px")
-                .and_then(|n| exact_num::parse_f64(n).ok())
+            // The CSS number grammar and case-insensitive unit every px row reads
+            Self::Text(t) => Some(t.trim())
+                .filter(|t| {
+                    let unit = t.get(t.len().saturating_sub(2)..);
+                    t.len() > 2 && unit.is_some_and(|u| u.eq_ignore_ascii_case("px"))
+                })
+                .and_then(parse_pixel_length)
                 .filter(|n| *n >= 0.0)
-                .map(|n| LineHeight::Length(n as f32)),
+                .map(LineHeight::Length),
             _ => None,
         };
         value
@@ -497,6 +517,10 @@ impl StyleValue<'_> {
         style: StyleId,
         admits_auto: bool,
     ) -> Result<Dimension, StyleValueError> {
+        if matches!(self, StyleValue::Text(text) if crate::position_try::anchor::refuses_bound(style, text))
+        {
+            return Err(StyleValueError::BadAnchorInset { style });
+        }
         let value = match self {
             StyleValue::Number(n) if (*n as f32).is_finite() => Ok(Dimension::Points(*n as f32)),
             StyleValue::Percent(p) if (*p as f32).is_finite() => Ok(Dimension::Percent(*p as f32)),
@@ -562,6 +586,13 @@ impl StyleValue<'_> {
                 expected: "number, percent, auto, env(safe-area-inset-*), env(viewport-segment-* x y), a calc() of these (+ and - between lengths, * and / by a number), or min()/max()/clamp()",
             }),
         }?;
+        let value = match style {
+            StyleId::MarginTop
+            | StyleId::MarginRight
+            | StyleId::MarginBottom
+            | StyleId::MarginLeft => calc::point_margin(value),
+            _ => value,
+        };
         // A row CSS gives no percentage refuses one inside a math function
         // too: there is no basis to resolve it against (CSS Values 4 §10.9)
         if style.refuses_percent() && value.has_percent() {
@@ -686,6 +717,48 @@ fn absolute_length(token: &str) -> Option<Dimension> {
         _ => return None,
     };
     number(n).map(|v| Dimension::Points(v * scale))
+}
+
+/// A fixed margin, in layout points or device pixels.
+#[derive(Clone, Copy, PartialEq)]
+pub enum WindowMargin {
+    /// An absolute length in layout points.
+    Points(f32),
+    /// The display's one-device-pixel hairline.
+    Hairline,
+}
+
+/// A fixed nonnegative margin that can be measured in every windowed row's
+/// wrapper. A device pixel has one size across the display.
+pub fn window_margin(value: &StyleValue) -> Result<WindowMargin, &'static str> {
+    let nonnegative = |points: f64| {
+        if points < 0.0 {
+            Err("is negative")
+        } else if !(points as f32).is_finite() {
+            Err("is outside the range of layout lengths")
+        } else {
+            Ok(WindowMargin::Points(points as f32))
+        }
+    };
+    if let StyleValue::Number(n) = value {
+        return nonnegative(*n);
+    }
+    let row = StyleId::MarginTop;
+    let mut style = StyleProps::default();
+    let (set, _) = theme::recorded(|| style.set_dynamic(row, value));
+    set.map_err(|_| "does not resolve to a length")?;
+    match (&style.margin_top, style.relative.get_spec(row)) {
+        (_, Some(relative::LengthSpec::Scaled(relative::Unit::Hairline, n))) => {
+            debug_assert!(*n == 1.0);
+            if *n < 0.0 {
+                Err("is negative")
+            } else {
+                Ok(WindowMargin::Hairline)
+            }
+        }
+        (Dimension::Points(n), None) => nonnegative(f64::from(*n)),
+        _ => Err("depends on layout"),
+    }
 }
 
 pub(crate) fn parse_pixel_length(token: &str) -> Option<f32> {
@@ -862,120 +935,18 @@ impl ColorValue {
     /// `light-dark()` of two legacy colours; a reference is not valid inside
     /// one (LLP 1095 D1).
     pub(crate) fn parse_pair(text: &str) -> Option<ColorValue> {
-        let inner = text.trim().strip_prefix("light-dark(")?.strip_suffix(')')?;
-        let comma = top_level_comma(inner)?;
+        let (light, dark) = exact_color::light_dark(text.trim())?;
         Some(ColorValue::LightDark(
-            Color::parse(&inner[..comma])?,
-            Color::parse(&inner[comma + 1..])?,
+            Color::parse(light)?,
+            Color::parse(dark)?,
         ))
     }
-}
-
-/// The comma between two colours, not one inside an `rgb()`.
-pub(crate) fn top_level_comma(inner: &str) -> Option<usize> {
-    let mut depth = 0;
-    inner.find(|c| {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => return true,
-            _ => {}
-        }
-        false
-    })
 }
 
 impl From<Color> for ColorValue {
     fn from(c: Color) -> ColorValue {
         ColorValue::Fixed(c)
     }
-}
-
-/// One style row's value, read by id — the read-side twin of [`StyleValue`]
-/// for consumers that lower rows generically (a web host emitting CSS).
-#[derive(Debug, Clone, PartialEq)]
-pub enum RowValue<'a> {
-    /// CSS line-height, retaining its kind.
-    LineHeight(LineHeight),
-    /// A validated CSS clipping path.
-    ClipPath(&'a crate::clip::ClipPath),
-    /// CSS shape-outside, resolved after layout (LLP 1043.000 D1).
-    ShapeOutside(&'a exact_textflow::ShapeOutside),
-    /// CSS `aspect-ratio` as authored (LLP 1053 G1).
-    AspectRatio(&'a crate::ratio::AspectRatio),
-    /// `-exact-safe-area-aspect-fit` (LLP 1123 D16).
-    AspectFit(&'a crate::ratio::AspectFit),
-    /// Ordered invoker-popover flip attempts (LLP 1021 D2).
-    PositionTryFallbacks(&'a crate::position_try::PositionTryFallbacks),
-    /// `-exact-drag-timeline` (LLP 1057.003).
-    DragTimeline(&'a crate::timeline::DragTimeline),
-    /// CSS `animation-timeline` (LLP 1057.003).
-    AnimationTimeline(&'a crate::timeline::AnimationTimeline),
-    /// CSS `animation-range` (LLP 1057.003).
-    AnimationRange(&'a crate::timeline::AnimationRange),
-    /// CSS `timeline-scope` (LLP 1057.003 D4).
-    TimelineScope(&'a crate::timeline::TimelineScope),
-    /// A node's runtime custom properties (LLP 1123 D5).
-    SafeAreaProperties(&'a crate::style::safe_area_properties::SafeAreaProperties),
-    /// CSS `scroll-timeline-name` or `view-timeline-name` (LLP 1057.003 D5).
-    TimelineName(&'a crate::timeline::TimelineName),
-    /// CSS `view-timeline-inset` (LLP 1057.003 D5).
-    ViewTimelineInset(&'a crate::timeline::ViewTimelineInset),
-    /// SVG paint (LLP 1055 D2).
-    Paint(&'a crate::svg::Paint),
-    /// SVG `stroke-dasharray` (LLP 1055 D2).
-    DashArray(&'a crate::svg::DashArray),
-    /// CSS `transform` on an SVG element (LLP 1055.000 D5).
-    Transform(&'a crate::svg::TransformList),
-    /// CSS `transform-origin` (LLP 1055.000 D5).
-    TransformOrigin(&'a crate::svg::TransformOrigin),
-    /// CSS `object-position`, relative to the space left by the object.
-    ObjectPosition(&'a crate::object::Position),
-    /// SVG `paint-order` (LLP 1055.000 D7).
-    PaintOrder(&'a crate::svg::PaintOrder),
-    /// SVG `marker-start`, `marker-mid`, `marker-end` (LLP 1055.000 D9).
-    Marker(&'a crate::svg::MarkerRef),
-    /// CSS `filter` on SVG elements (LLP 1055.000 D14).
-    Filter(&'a crate::svg::filter::FilterList),
-    /// CSS `background-image`: `none` or one gradient (LLP 1066).
-    BackgroundImage(&'a crate::gradient::BackgroundImage),
-    /// CSS `box-shadow`: `none` or a list (LLP 1077 D4).
-    BoxShadow(&'a BoxShadows),
-    /// CSS `backdrop-filter`, in authored order (LLP 1053.000 D1).
-    BackdropFilter(&'a BackdropFilter),
-    /// CSS `text-shadow` (LLP 1077 D3).
-    TextShadow(&'a TextShadow),
-    /// CSS `font-variation-settings` (LLP 1019 D9).
-    FontVariations(&'a FontVariations),
-    /// CSS `font-feature-settings` (CSS Fonts 4 §6.12).
-    FontFeatures(&'a FontFeatures),
-    /// CSS `mask-image`: `none` or one gradient (LLP 1077 D2).
-    MaskImage(&'a crate::gradient::BackgroundImage),
-    /// CSS `corner-shape` (LLP 1077 D1).
-    CornerShape(&'a crate::corner::CornerShape),
-    /// CSS `rotate`'s axis (LLP 1077 D8).
-    RotateAxis(&'a space::RotateAxis),
-    /// A symbol's palette (LLP 1077 D10).
-    SymbolPalette(&'a symbols::SymbolPalette),
-    /// A dimension.
-    Dimension(Dimension),
-    /// A number (`f32`, `u8`, `u16`, `u32`, `i32` rows).
-    Number(f64),
-    /// A colour a row holds: fixed, or a `light-dark()` pair a host resolves
-    /// (LLP 1034 D1).
-    ColorValue(ColorValue),
-    /// Two numbers.
-    Vec2(Vec2),
-    /// An enum value, by its declared (CSS) name.
-    Enum(&'static str),
-    /// Grid tracks.
-    Tracks(&'a GridTracks),
-    /// A grid placement.
-    Placement(&'a GridPlacement),
-    /// The `transition` row.
-    Transitions(&'a Transitions),
-    /// The `animation` row (LLP 1055 D5).
-    Animations(&'a Animations),
 }
 
 /// Two floats.
@@ -1251,10 +1222,9 @@ impl StyleProps {
             PositionType::Static => taffy::style::Position::Static,
             PositionType::Relative => taffy::style::Position::Relative,
             PositionType::Absolute => taffy::style::Position::Absolute,
-            // @ref LLP 1083 D1 — a sticky box lays out as a relative one
-            // whose insets are not offsets: the host moves it as its
-            // scroller scrolls (`sticky.rs`).
+            // @ref LLP 1083 D1 — sticky lays out relative; insets are thresholds.
             PositionType::Sticky => taffy::style::Position::Relative,
+            PositionType::Fixed => taffy::style::Position::Fixed,
         };
         let y = if !self.mask.has(StyleId::OverflowY) && node_type.scrolls_by_default() {
             Overflow::Auto
@@ -1342,6 +1312,7 @@ impl StyleProps {
     }
 }
 
+pub(crate) use engine::measured_by_width;
 pub use engine::taffy_style;
 
 pub(crate) fn style_in_block(
@@ -1355,6 +1326,14 @@ pub(crate) fn style_in_block(
     let mut s = style.to_taffy(arena.node_type(slot), &env);
     arena.alert_layout(slot, &mut s);
     arena.bar_symbol_layout(slot, &mut s);
+    // Safe bottom alignment on a vertical virtualized list is realized by the
+    // collection engine's underflow slack spacer, never raw Taffy align-content
+    // (which is unsafe and shifts overflowing children into negative y).
+    if arena.node_type(slot) == crate::NodeType::List
+        && arena.props(slot).bool(crate::PropId::Virtualized) == Some(true)
+    {
+        s.align_content = taffy::style::AlignContent::NORMAL;
+    }
     // HTML buttons shrink to fit. A block button safely centres its anonymous
     // flow-root on the block axis regardless of align-content (LLP 1001 §1).
     if arena.is_button(slot) {
@@ -1441,6 +1420,7 @@ pub(crate) fn style_in_block(
     // A grouped list's cell margins, as the platform's list has them.
     crate::grouped::apply_margins(arena, slot, &mut s);
     crate::rows::apply_margins(arena, slot, &mut s);
+    arena.mac_menu_layout(slot, &style, &env, &mut s);
     crate::segmented::apply(arena, slot, &mut s);
     crate::replaced::apply_zoom(arena, slot, &mut s);
     if direction == Direction::Rtl {
@@ -1454,14 +1434,14 @@ pub(crate) fn style_in_block(
     let reserved = crate::kernel::block::reservation::lay_out(arena, slot, &style, &env, &mut s);
     crate::kernel::bar::lay_out(arena, slot, reserved, &mut s);
     crate::kernel::ignore::lay_out(arena, slot, &mut s);
-    // @ref LLP 1115.002 D8.2 — the containing block a host gave the subtree.
     crate::kernel::apply_block(arena, slot, block, &mut s);
-    // @ref LLP 1074 T1 — a root is the containing block of every absolutely
-    // positioned box no positioned ancestor holds, on every host: a static
-    // root is `relative` (its insets apply, as on the web's root element).
+    fixed::apply(arena, slot, block, &mut s);
+    // @ref LLP 1074 T1 — a static root is the fallback containing block.
     if arena.is_root(slot) && s.position == taffy::style::Position::Static {
         s.position = taffy::style::Position::Relative;
     }
+    // Last: the control's size in the box every pass above has set
+    crate::segmented::apply_size(arena, slot, &mut s);
     lowering.finish(&mut s);
     s
 }
@@ -1486,10 +1466,10 @@ pub(crate) fn plus(
 }
 
 mod decoration;
-// Whether a row's numbers are finite.
 mod finite;
 #[cfg(test)]
 mod finite_tests;
+pub(crate) mod fixed;
 pub mod snap;
 #[cfg(test)]
 mod tests;

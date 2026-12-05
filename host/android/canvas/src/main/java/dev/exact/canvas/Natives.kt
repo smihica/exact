@@ -156,6 +156,7 @@ class Natives internal constructor(
             val drew = ArrayList<Element>()
             for (e in elements.values.toList()) {
                 if (e.kind == 3) {
+                    if (e.presentation.taped) continue
                     val status = Native.canvasReady(e.id)
                     if (status == 3 && !e.presentation.awaitingFrame) {
                         e.presentation.discard()
@@ -213,11 +214,9 @@ class Natives internal constructor(
             }
             // Recorded now that every canvas with a new frame is known: a capped one's vote counts them all ([vote]).
             for (e in drew) {
-                val bmp = e.last!!
                 e.node.setPosition(0, 0, e.w, e.h)
                 val c = e.node.beginRecording(e.w, e.h)
-                src.set(0, 0, bmp.width, bmp.height); dst.set(0, 0, e.w, e.h)
-                c.drawBitmap(bmp, src, dst, bitmapPaint)
+                drawBitmapFit(c, e.last, e.w, e.h, src, dst, bitmapPaint)
                 if (votes(e)) { vote(e, c, now); capped = true } else any = true
                 e.node.endRecording()
                 if (e.fullWindow && windowCanvas && !e.presentation.failed) presentation(e, true)
@@ -277,6 +276,7 @@ class Natives internal constructor(
     internal val lifecycle get() = hosted.lifecycle
     private val elements = HashMap<Int, Element>()
     private val byView = HashMap<View, Element>()
+    private val liveCanvases = HashSet<Int>(); private val tapedCanvases = HashSet<Int>()
     private val pool = HashMap<String, ArrayList<View>>()
     /** A released row's WebView, kept for the next (as a RecyclerView keeps its holders' views): it shows its last page
      * until the new one paints, where a new WebView is white for that long and costs its construction on this thread
@@ -327,6 +327,9 @@ class Natives internal constructor(
     private val placeMatrix = android.graphics.Matrix()
     private val placePoint = FloatArray(2)
     private val bounds = NativeBounds(this, { byView[it]?.hidden == true }) { v -> byView[v]?.takeIf { it.kind == 2 || it.kind == 5 }?.node }
+    private val hostedInsets = HostedInsetsDispatcher(this)
+    private fun syncHostedInsets() = hostedInsets.sync(origins) { f -> for (e in elements.values) if (!e.parked && !e.hidden && e.kind != 3 && e.w > 0 && e.h > 0) f(e.view, e.node, e.w, e.h) }
+    override fun dispatchApplyWindowInsets(insets: android.view.WindowInsets) = insets.also { hostedInsets.apply(it); syncHostedInsets() }
     internal fun accessible(on: Boolean) { bounds.enabled = on; bounds.place(origins) }
     private val placer = android.view.ViewTreeObserver.OnPreDrawListener { HostFacts.onScreen(display); placeControls(); placeFrames(); true }
 
@@ -336,7 +339,7 @@ class Natives internal constructor(
     }
 
     override fun onDetachedFromWindow() {
-        bounds.clear()
+        bounds.clear(); hostedInsets.clear()
         viewTreeObserver.removeOnPreDrawListener(placer)
         super.onDetachedFromWindow()
     }
@@ -383,6 +386,7 @@ class Natives internal constructor(
     private fun record(e: Element) {
         e.dirty = false
         if (e.w <= 0 || e.h <= 0) return
+        if (e.kind == 3 && e.presentation.taped) { drawCanvasSnapshot(e.node, e.w, e.h, e.last, src, dst, bitmapPaint); return }
         e.node.setPosition(0, 0, e.w, e.h)
         val c = e.node.beginRecording(e.w, e.h)
         if (e.kind == 3 && !e.presentation.ready && (e.presentation.awaitingFrame || e.last != null)) {
@@ -392,23 +396,18 @@ class Natives internal constructor(
                 e.view.draw(c)
                 c.restoreToCount(save)
             }
-            val bmp = e.last
-            if (bmp == null) c.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
-            else {
-                src.set(0, 0, bmp.width, bmp.height); dst.set(0, 0, e.w, e.h)
-                c.drawBitmap(bmp, src, dst, bitmapPaint)
-            }
+            drawBitmapFit(c, e.last, e.w, e.h, src, dst, bitmapPaint)
         } else if (e.view is SurfaceView && e.presentation.ready) c.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
         else if (e.kind == 1 && !e.stale) {
             // WebView records its hardware drawing through its own display list. The page supplies the placement.
             e.frameWindow!!.draw(c, e.view) { local -> drawChild(local, e.view, drawingTime) }
         } else if (!e.stale) {
-            // What a parent's drawing does (`View.updateDisplayListIfDirty`): a WebView's fling and a scroller's move
-            // on in computeScroll, and ask to be drawn again while they last; the view's scroll offset (a WebView keeps
-            // its page's there) is taken off the canvas before it draws.
-            e.view.computeScroll()
-            c.translate(-e.view.scrollX.toFloat(), -e.view.scrollY.toFloat())
-            e.view.draw(c)
+            // Draw through ViewGroup.drawChild when untranslated (except TextureView, which latches via draw(c))
+            // so View.updateDisplayListIfDirty clears PFLAG_INVALIDATED for subsequent invalidations.
+            if (e.view !is TextureView && e.view.parent === this && e.view.translationX == 0f && e.view.translationY == 0f) {
+                if (e.view.left != 0 || e.view.top != 0) c.translate(-e.view.left.toFloat(), -e.view.top.toFloat())
+                drawChild(c, e.view, drawingTime)
+            } else { e.view.computeScroll(); c.translate(-e.view.scrollX.toFloat(), -e.view.scrollY.toFloat()); e.view.draw(c) }
         }
         e.node.endRecording()
     }
@@ -520,7 +519,7 @@ class Natives internal constructor(
 
     /** Publish hosted accessibility bounds and position each WebView at its visible window between touches. */
     internal fun placeFrames() {
-        bounds.place(origins)
+        bounds.place(origins); syncHostedInsets()
         if (frameElements.isEmpty()) return
         val graph = origins ?: return
         val version = graph.version
@@ -568,6 +567,14 @@ class Natives internal constructor(
     /** Op 28 seen while ingesting a stream: make or update the element; [row] draws it (0: not in a row). */
     fun ensure(id: Int, kind: Int, w: Int, h: Int, props: String, row: Int, fullWindow: Boolean = false, layer: Int? = null,
                hidden: Boolean = false) {
+        if (kind == 3 && props.contains("\"taped\":true")) {
+            val taped = elements[id] ?: return
+            tapedCanvases.add(id)
+            if (layer == null) taped.directRows.add(row) else inLayer(layer, taped, row)
+            taped.rows.add(row)
+            return
+        }
+        if (kind == 3) liveCanvases.add(id)
         val json = if (kind in 0..2) JSONObject(props) else null
         // A top-level WebView cannot enforce an iframe's sandbox (LLP 1020 D2); a partitioned one is refused by [Partitions].
         if (kind == 1 && json?.isNull("sandbox") == false && json.partition() == null) {
@@ -581,7 +588,7 @@ class Natives internal constructor(
         val slot = json?.optInt("slot") ?: 0
         val session = json?.optLong("session") ?: 0L
         var e = elements[id]
-        if (e == null || e.kind != kind || e.audio != audio || (json != null &&
+        if (e == null || e.kind != kind || e.audio != audio || e.presentation.taped || (json != null &&
                 (e.generation != generation || e.slot != slot || e.module != module || e.session != session ||
                     kind == 1 && (e.partition != json.partition() || e.profile != Partitions.profile(json))))) {
             // A changed partition keeps the frame's preload scripts (D9).
@@ -683,18 +690,18 @@ class Natives internal constructor(
     var lazy = false
     /** What a parked element holds for a view: never attached, never drawn. */
     private val standIn = View(context)
-    /** Parked elements, and those that can be: whether [near] has anything to do. */
+    private var keepRows: Set<Int> = emptySet()
     private var waiting = 0
     private var held = 0
     val nearing: Boolean get() = waiting > 0 || held > 0
 
     /**
      * Where the rows are: [show] within the margin that gives a row's element its view, [keep] within the wider one
-     * that lets it keep one, [known] every row the reader placed. An element none of whose rows it ever placed (a
-     * nested list's) has its view; one whose rows it placed and no longer does has left. A view let go is lent on,
-     * first to an element arriving in this call. [seen]: the rows in the view itself.
+     * that lets it keep one, [known] every row the reader placed, and [seen] the visible rows.
+     * A nested list keeps its view until one of its rows has been placed. Freed views go to arriving elements first.
      */
     fun near(show: Set<Int>, keep: Set<Int>, known: Set<Int>, seen: Set<Int> = show) {
+        keepRows = keep
         for (e in elements.values) if (!e.placed && e.rows.any { known.contains(it) }) e.placed = true
         if (held > 0) for (e in elements.values) {
             if (far(e, keep)) park(e)
@@ -909,6 +916,8 @@ class Natives internal constructor(
 
     /** The unrowed stream was replaced: drop its references to elements [seen] does not name. */
     fun unrowed(seen: Set<Int>) {
+        for (id in tapedCanvases) if (!liveCanvases.contains(id)) elements[id]?.let(::freezeCanvas)
+        tapedCanvases.clear(); liveCanvases.clear()
         val gone = elements.values.filter { it.rows.isEmpty() || it.directRows.contains(0) && !seen.contains(it.id) }
         for (e in gone) {
             e.directRows.remove(0); e.updateRows()
@@ -1030,7 +1039,7 @@ class Natives internal constructor(
     private fun rendererGone(web: WebView, crashed: Boolean) {
         removeView(web)
         val e = byView.remove(web)?.takeIf { elements[it.id] === it && it.view === web }
-        webPool.remove(web)
+        webPool.remove(web); hostedInsets.forget(web)
         retiring?.invoke(web)
         if (e != null && e === focusedFrame) frameFocused(e, false)
         web.destroy()
@@ -1100,24 +1109,28 @@ class Natives internal constructor(
         return false
     }
 
+    private fun freezeCanvas(e: Element) {
+        if (e.presentation.taped) return
+        if (e.view is TextureView && e.last == null) e.last = (e.view as TextureView).bitmap
+        if (e.buffers) detachBuffers(e) else unwindow(e)
+        finishRedraws(e)
+        e.presentation.freeze()
+        e.copying = false; e.snapshotReady = false; e.buffers = false; e.wrapped.clear(); e.asked = 0L; e.drawn = -1L
+        byView.remove(e.view); removeView(e.view)
+        val view = View(context)
+        e.view = view; byView[view] = e; addView(view, LayoutParams(1, 1))
+        drawCanvasSnapshot(e.node, e.w, e.h, e.last, src, dst, bitmapPaint); e.dirty = false
+    }
+
     private fun copy(e: Element, done: () -> Unit) {
         val view = e.view as? SurfaceView ?: return
-        val bitmap = android.graphics.Bitmap.createBitmap(e.w.coerceAtLeast(1), e.h.coerceAtLeast(1), android.graphics.Bitmap.Config.ARGB_8888)
         e.copying = true
-        val copied: (Int) -> Unit = { result ->
+        copySurface(e.id, view, e.w, e.h, handler ?: android.os.Handler(context.mainLooper)) { bitmap ->
             e.copying = false
-            if (elements[e.id] === e && e.view === view) {
-                if (result == android.view.PixelCopy.SUCCESS) e.last = bitmap else {
-                    bitmap.recycle()
-                    e.last = null
-                    android.util.Log.w("exact", "canvas ${e.id} snapshot failed: $result; waiting for a fresh buffer")
-                }
-                e.snapshotReady = true
-            } else bitmap.recycle()
+            if (elements[e.id] === e && e.view === view) { if (bitmap != null) e.last = bitmap; e.snapshotReady = true }
+            else bitmap?.recycle()
             done()
         }
-        try { android.view.PixelCopy.request(view, bitmap, copied, handler) }
-        catch (_: IllegalArgumentException) { copied(android.view.PixelCopy.ERROR_SOURCE_INVALID) }
     }
 
     private fun replacePresentation(e: Element, surface: Boolean) {
@@ -1241,7 +1254,7 @@ class Natives internal constructor(
 
     private fun loadFrame(e: Element, src: String, silently: Boolean = false) {
         val web = e.view as WebView
-        val source = Sources.frame(src, assets)
+        val source = Sources.frame(src, assets, context)
         val client = web.webViewClient as FrameClient
         client.requestLoad(silently)
         fun load(url: String) = web.loadUrl(url, Sources.frameHeaders(url))
@@ -1272,11 +1285,12 @@ class Natives internal constructor(
                 if (!e.started) {
                     val loan = previous ?: AudioLoan(record, p).also { audioLoans[view] = it; p.bind(it) }
                     loan.redraw = { mediaFrame(e) }
+                    loan.recheckRetention = { if (lazy && far(e, keepRows)) park(e) }
                 }
                 // A lent view holds the last source's frame until this one's first.
                 if (sources.containsKey(view) && sources[view] != src) e.stale = true
                 sources[view] = src
-                resolveMediaSource(json, assets)
+                resolveMediaSource(json, assets, context)
                 p.update(json, e.w, e.h, from)
                 e.started = true
                 // exact2's focus left the controller: the reader's view takes the window's focus back (D4).
@@ -1295,7 +1309,7 @@ class Natives internal constructor(
             }
             5 -> if (old != null && old.optInt("gen") != json.optInt("gen")) {
                 val view = obtain(5, json, e.id) ?: return
-                byView.remove(e.view); removeView(e.view)
+                byView.remove(e.view); removeView(e.view); hostedInsets.forget(e.view)
                 e.view = view
                 if (view.parent == null) addView(view, LayoutParams(1, 1))
                 byView[view] = e
@@ -1345,18 +1359,7 @@ class Natives internal constructor(
         if (fps > 0) frameRate(e, fps.toFloat())
     }
 
-    private fun frameRate(e: Element, fps: Float) {
-        val surface = e.surface
-        if (e.view is SurfaceView && surface != null && surface.isValid && android.os.Build.VERSION.SDK_INT >= 30) {
-            try {
-                // AOSP's RefreshRateSelector suppresses touch boost for Default votes. FIXED_SOURCE permits a
-                // higher multiple on touch; a canvas cap asks to keep its rate during interaction (#574).
-                surface.setFrameRate(fps, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
-            } catch (x: IllegalArgumentException) {}
-        } else if (android.os.Build.VERSION.SDK_INT >= 35) {
-            e.view.requestedFrameRate = if (fps > 0f) fps else android.view.View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
-        }
-    }
+    private fun frameRate(e: Element, fps: Float) = applyCanvasFrameRate(e.view, e.surface, fps)
 
     private fun detachBuffers(e: Element) {
         if (e.asked == 0L) return
@@ -1396,6 +1399,7 @@ class Natives internal constructor(
     }
 
     private fun retire(e: Element, reuse: Boolean = true) {
+        hostedInsets.forget(e.view)
         if (e.kind == 1 || e.kind == 2) retiring?.invoke(e.view)
         if (e === focusedFrame) frameFocused(e, false)
         e.sizing?.retire(); e.sizing = null
@@ -1446,7 +1450,7 @@ class Natives internal constructor(
         for (e in from.elements.values.filter { it.kind == 2 && !it.parked }) {
             from.retiring?.invoke(e.view)
             from.elements.remove(e.id)
-            from.byView.remove(e.view)
+            from.byView.remove(e.view); from.hostedInsets.forget(e.view)
             from.held--
             e.rows.clear()
             e.directRows.clear()
@@ -1484,16 +1488,11 @@ class Natives internal constructor(
     }
 }
 
-/** A module's views kept for reuse: what a row leaving lends the row arriving. A kept view holds all a shown one does
- * (a MapLibre map ~135 MB on a Pixel 10 Pro XL), so a feed of them must not keep one for every row that ever left. */
+/** Module views kept for reuse (MapLibre maps hold ~135 MB each, so cap reuse tightly). */
 private const val MODULE_POOL = 2
-/** How long `ViewRootImpl` keeps a voted frame rate after the last vote for it (`FRAME_RATE_SETTING_REEVALUATE_TIME`,
- * Android 15 and 16). */
+/** How long `ViewRootImpl` keeps a voted frame rate after the last vote (Android 15+). */
 private const val VOTE_HOLD_MS = 100
-
-/** Video views kept with their players for reuse: the one a row leaving lends the row arriving, and one more for
- * two video rows near at once (a Media3 player holds a decoder and its threads; making one costs ~40 ms here). */
+/** Video views kept with their players for reuse (~40 ms to build a Media3 player). */
 private const val VIDEO_POOL = 2
-
 /** WebViews kept for reuse: a screen and a half of webview rows. */
 private const val WEB_POOL = 3

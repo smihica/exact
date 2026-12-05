@@ -113,6 +113,192 @@ try {
 }
 "#;
 
+/// A data module formats in the locale it names, on every host but Android, which links English alone: a currency,
+/// a date and a compact number in two languages other than English, with each kind of space read as a plain one.
+/// Linux has no operating-system Intl and links ICU 74's full locale data for this (`js/Cargo.toml`); the forms are
+/// ones ICU 74 and the browsers' ICU 78 both write (Spanish compact currency and German two-digit month and year are
+/// not).
+#[cfg(not(target_os = "android"))]
+#[test]
+fn a_module_formats_in_locales_other_than_english() {
+    let mut module = Module::loaded(
+        include_bytes!(concat!(env!("OUT_DIR"), "/pure.hbc")).to_vec(),
+        "test.pure",
+        "",
+    )
+    .unwrap();
+    module.bind(
+        &contract::compile(
+            "component App\n  resource value = locales() as shape string\n  view\n    text value\n",
+        )
+        .unwrap(),
+    );
+    // A host's first formatter loads its locale data, which is not this test's.
+    module.set_budget_ms(f64::INFINITY);
+    assert_eq!(
+        module.query("locales", &[]).unwrap().as_str().unwrap(),
+        r#"["1.234,50 $","1 234,50 €","6. Oktober 2026","6 octobre 2026","1,2 Mio.","1.2万"]"#
+    );
+}
+
+/// A currency formatter may ask for fewer fraction digits than the currency's
+/// own: the minimum then follows the maximum down (ECMA-402
+/// SetNumberFormatDigitOptions, as Chrome, Safari and Firefox do), and only an
+/// explicit minimum above the maximum is a RangeError.
+#[test]
+fn a_currency_formats_with_fewer_fraction_digits_than_its_own() {
+    let mut module = Module::loaded(
+        include_bytes!(concat!(env!("OUT_DIR"), "/pure.hbc")).to_vec(),
+        "test.pure",
+        "",
+    )
+    .unwrap();
+    module.bind(
+        &contract::compile(
+            "component App\n  resource value = currencyDigits() as shape string\n  view\n    text value\n",
+        )
+        .unwrap(),
+    );
+    module.set_budget_ms(f64::INFINITY);
+    assert_eq!(
+        module
+            .query("currencyDigits", &[])
+            .unwrap()
+            .as_str()
+            .unwrap(),
+        r#"["$1,235","$1,234.5","RangeError"]"#
+    );
+}
+
+/// A currency's own fraction digits are the defaults only in standard notation
+/// (ECMA-402 InitializeNumberFormat): scientific, engineering and compact
+/// notation take a decimal number's, at most three, as Chrome does. Where Ibex
+/// supplies Intl only: Hermes's own Intl on Apple formats a currency in standard notation.
+#[cfg(exact_js_intl)]
+#[test]
+fn a_currency_takes_its_own_fraction_digits_only_in_standard_notation() {
+    let mut module = Module::loaded(
+        include_bytes!(concat!(env!("OUT_DIR"), "/pure.hbc")).to_vec(),
+        "test.pure",
+        "",
+    )
+    .unwrap();
+    module.bind(
+        &contract::compile(
+            "component App\n  resource value = currencyNotation() as shape string\n  view\n    text value\n",
+        )
+        .unwrap(),
+    );
+    module.set_budget_ms(f64::INFINITY);
+    assert_eq!(
+        module
+            .query("currencyNotation", &[])
+            .unwrap()
+            .as_str()
+            .unwrap(),
+        r#"["$1.235E3","$12.346E3","$1.235K","$1K"]"#
+    );
+}
+
+/// A formatter that names no locale, or an empty list of them, formats in the page's language in a render: the
+/// plan's base strings table, or en-US with no table. So does one a module builds as it loads, in the order a
+/// render binds and loads its module. `localeCompare` collates so on a Mac; on Linux, where one collator serves the
+/// process, as en-US for every page, which orders these two letters as German does. In any other module a formatter
+/// is the platform's, the machine's locale. The assertions run in a child of this test whose machine is Swedish, by
+/// `LANG` on Linux and by the argument Foundation reads on a Mac. The module that renders nothing answers first:
+/// Linux's ICU has one default locale for the process, which the first render sets.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_render_formats_in_the_pages_language_on_any_machine() {
+    const TEST: &str = "pure::a_render_formats_in_the_pages_language_on_any_machine";
+    const SWEDISH: &str = "EXACT_JS_SWEDISH_MACHINE";
+    if std::env::var_os(SWEDISH).is_none() {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                TEST,
+                "--exact",
+                "--nocapture",
+                "--",
+                "-AppleLocale",
+                "sv_SE",
+            ])
+            .env(SWEDISH, "1")
+            .env("LANG", "sv_SE.UTF-8")
+            .env_remove("LC_ALL")
+            .env_remove("LC_MESSAGES")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    const APP: &str = "component App\n  resource formats = unnamedFormats() as shape string\n  resource order = unnamedOrder() as shape string\n  view\n    column\n      text formats\n      text order\n";
+    let app = std::env::temp_dir().join(format!("exact-js-unnamed-locale-{}", std::process::id()));
+    std::fs::create_dir_all(app.join("strings")).unwrap();
+    std::fs::write(
+        app.join("app.json"),
+        r#"{"app":{"id":"test.pure","name":"Pure"},"strings":{"base":"de"}}"#,
+    )
+    .unwrap();
+    std::fs::write(app.join("app.contract"), APP).unwrap();
+    for table in ["de", "en"] {
+        std::fs::write(app.join(format!("strings/{table}.json")), "{}").unwrap();
+    }
+    let german = contract::compile_path(&app.join("app.contract"));
+    std::fs::remove_dir_all(&app).unwrap();
+    let (german, plain) = (german.unwrap(), contract::compile(APP).unwrap());
+    let module = |render: bool, plan: &exact_plan::Plan| {
+        let mut module = Module::new(
+            include_bytes!(concat!(env!("OUT_DIR"), "/pure.hbc")).to_vec(),
+            "test.pure",
+            "",
+        );
+        if render {
+            module.render_web();
+        }
+        // Bound, then loaded, as a runner's module is and a realm a render server makes ahead.
+        module.bind(plan);
+        module.load().unwrap();
+        // A host's first formatter loads its locale data, which is not this test's.
+        module.set_budget_ms(f64::INFINITY);
+        module
+    };
+    let asked = |module: &mut Module, source| {
+        module
+            .query(source, &[])
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut machine = module(false, &german);
+    assert_eq!(
+        asked(&mut machine, "unnamedFormats"),
+        r#"["sv-SE","1 234,5","50 %","1 234,5","6 oktober 2026","6 oktober 2026","1 234,50 €","1 234,5","1 234,5","0"]"#
+    );
+    // Linux's Hermes makes the process's one collator at the first `localeCompare`, which is a render's here.
+    #[cfg(target_os = "macos")]
+    assert_eq!(asked(&mut machine, "unnamedOrder"), "zä");
+    for (plan, formats) in [
+        (
+            &german,
+            r#"["de","1.234,5","50 %","1.234,5","6. Oktober 2026","6. Oktober 2026","1 234,50 €","1.234,5","1.234,5","0"]"#,
+        ),
+        (
+            &plain,
+            r#"["en-US","1,234.5","50%","1,234.5","October 6, 2026","October 6, 2026","1 234,50 €","1,234.5","1,234.5","0"]"#,
+        ),
+    ] {
+        let mut render = module(true, plan);
+        assert_eq!(asked(&mut render, "unnamedFormats"), formats);
+        assert_eq!(asked(&mut render, "unnamedOrder"), "äz");
+    }
+}
+
 #[test]
 fn readable_stream_bodies_are_collected_by_responses() {
     let mut module = Module::loaded(

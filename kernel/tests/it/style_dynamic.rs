@@ -6,6 +6,41 @@ use exact_kernel::{
 };
 
 #[test]
+fn a_ratio_the_wire_cannot_carry_refuses_the_entire_batch() {
+    use exact_kernel::{ApplyError, Kernel, KernelError, LineHeight, NodeType, Op};
+
+    let mut kernel = Kernel::with_monospace();
+    let before = kernel.export(None).unwrap();
+    for ratio in [1.2, 22.0 / 17.0] {
+        let result = kernel.apply(
+            0,
+            1,
+            &[
+                Op::CreateView {
+                    id: 1,
+                    node_type: NodeType::Text,
+                },
+                Op::SetStyle {
+                    id: 1,
+                    patch: Box::new(StyleProps::default().with_rows(|rows| {
+                        rows.mask.set(StyleId::LineHeight);
+                        rows.line_height = LineHeight::Number(ratio);
+                    })),
+                },
+            ],
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            KernelError::Apply(ApplyError::InvalidLineHeight { op_index: 1 })
+        );
+        assert_eq!(kernel.live_count(), 0);
+        assert_eq!(kernel.epoch(), 0);
+        assert_eq!(kernel.receipts().count(), 0);
+        assert_eq!(kernel.export(None).unwrap(), before);
+    }
+}
+
+#[test]
 fn auto_z_index_round_trips_separately_from_every_integer() {
     use exact_kernel::{export, wire, Kernel, NodeType, Op};
     let mut style = StyleProps::default();
@@ -970,6 +1005,7 @@ fn every_row_writes_its_own_field_and_no_other() {
         StyleValue::Text("y 30deg".into()),
         StyleValue::Text("blur(12px) saturate(1.14)".into()),
         StyleValue::Text("flip-block, flip-inline".into()),
+        StyleValue::Text("anchor(bottom)".into()),
         StyleValue::Text("\"wght\" 650".into()),
         StyleValue::Text("--gap: 8px".into()),
     ];
@@ -1049,4 +1085,25 @@ fn translate_velocity_takes_a_finite_pair_and_refuses_atomically() {
     assert_eq!(style.translate_velocity, exact_kernel::Vec2::default());
     style.clear(exact_kernel::StyleMask::of(row));
     assert!(!style.mask.has(row));
+}
+
+#[test]
+fn line_height_pixel_strings_use_css_numbers_and_case_insensitive_units() {
+    // As every other pixel row (`dimension_pixel_strings_use_css_numbers...`):
+    // CSS units are ASCII case-insensitive, and `1.` is no CSS number.
+    let mut style = StyleProps::default();
+    style
+        .set_dynamic(StyleId::LineHeight, &StyleValue::Text("24PX".into()))
+        .unwrap();
+    assert_eq!(style.line_height, exact_kernel::LineHeight::Length(24.0));
+    for text in ["1.px", "1.e1px", "infinitypx"] {
+        let before = style.clone();
+        assert!(
+            style
+                .set_dynamic(StyleId::LineHeight, &StyleValue::Text(text.into()))
+                .is_err(),
+            "{text}"
+        );
+        assert_eq!(style, before);
+    }
 }

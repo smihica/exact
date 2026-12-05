@@ -108,19 +108,20 @@ impl<D: DataSource> Host<D> {
         }
     }
 
-    /// A press on an inline run: its `press` handler, or else the link it
-    /// or its paragraph names. Whether anything took it.
+    /// A press on an inline run: the nearest `press` handler or link from it
+    /// up through its paragraph takes it, so a link with no `press` of its
+    /// own is followed and no `press` above it hears; else the nearest
+    /// `press` handler above. Whether anything took it.
     pub fn press_run(&mut self, id: ViewId) -> bool {
         if !self.input_eligible(id) {
             return false;
         }
-        if self.handler(id, exact_plan::EventKind::Press).is_some() {
-            self.press_with(id, false);
-            return true;
-        }
         let kernel = self.kernel();
         let mut at = Some(id);
         while let Some(n) = at.and_then(|a| kernel.node(a)) {
+            if (self.runner.handlers_of(n.id)).contains(&exact_plan::EventKind::Press) {
+                break;
+            }
             if let Some(href) = n.props.str(PropId::Href).filter(|h| !h.is_empty()) {
                 let href = href.to_string();
                 self.follow(&href);
@@ -130,6 +131,10 @@ impl<D: DataSource> Host<D> {
                 break;
             }
             at = n.parent;
+        }
+        if self.handler(id, exact_plan::EventKind::Press).is_some() {
+            self.press_with(id, false);
+            return true;
         }
         false
     }
@@ -237,7 +242,11 @@ impl<D: DataSource> Host<D> {
     pub fn scroll_edge(&mut self, end: bool) {
         if let Some((id, _, reach)) = self.presented.scrollers.first().copied() {
             self.collection_scrolled(id);
-            self.scroll.insert(id, if end { reach } else { 0.0 });
+            let to = if end { reach } else { 0.0 };
+            let from = self.scroll.insert(id, to).unwrap_or(0.0).clamp(0.0, reach);
+            if to != from {
+                self.collection_moved(id, from);
+            }
             self.changed();
             self.settle_collections();
         }
@@ -259,8 +268,14 @@ impl<D: DataSource> Host<D> {
 
     fn scroll_by(&mut self, id: ViewId, reach: f32, rows: i32) {
         self.collection_scrolled(id);
+        // Compared within the range the list has now: a stale offset the range no longer
+        // holds is clamped, which this request does not move
         let at = self.scroll.entry(id).or_insert(0.0);
-        *at = (at.min(reach) + rows as f32 * ROW).clamp(0.0, reach);
+        let from = at.clamp(0.0, reach);
+        *at = (from + rows as f32 * ROW).clamp(0.0, reach);
+        if *at != from {
+            self.collection_moved(id, from);
+        }
         self.changed();
         self.settle_collections();
     }

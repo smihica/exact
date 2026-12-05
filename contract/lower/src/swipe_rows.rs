@@ -24,7 +24,7 @@
 
 use crate::metrics::grouped as metric;
 use crate::LowerError;
-use contract_syntax::{Attr, Expr, Node, Span, StyleDecl, TemplatePart, VisitSpans};
+use contract_syntax::{Attr, Expanded, Expr, Node, Span, StyleDecl, TemplatePart, VisitSpans};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -62,6 +62,21 @@ fn untyped(expr: &Expr, keep_enums: bool) -> Expr {
     let mut expr = expr.clone();
     erase(&mut expr, keep_enums);
     expr
+}
+
+/// Lowering's evaluator of a constant expression: its text, `None` where it is not constant. The flag asks for a
+/// string only.
+pub(crate) type Constant<'a> = &'a dyn Fn(&Expr, bool) -> Option<String>;
+
+/// A swipe's name (`swipeContent`, or the `id` it names) as the kernel compares them at run time: the attribute's
+/// value folded as lowering folds it, by `constant`, otherwise as written, its types and spans aside. The row
+/// disclosure walk reads it; `written` styles a hand-written swipe only where both names are written alike.
+pub(crate) fn swipe_name(a: &Attr, constant: Constant<'_>) -> Expr {
+    let mut folded = Cow::Borrowed(std::slice::from_ref(a));
+    crate::values::fold_attr_templates(&mut folded, &constant);
+    let mut e = untyped(&folded[0].value, false);
+    e.visit_spans(&mut |s| *s = Span::default());
+    e
 }
 
 fn implied(name: &str, value: Expr, span: Span) -> Attr {
@@ -115,6 +130,7 @@ fn parts(node: &Node, sheet: &dyn Fn(Attr) -> Attr) -> Option<Parts> {
         span,
         instance,
         place,
+        panel,
     } = node
     else {
         return None;
@@ -152,6 +168,7 @@ fn parts(node: &Node, sheet: &dyn Fn(Attr) -> Attr) -> Option<Parts> {
         span: *span,
         instance: *instance,
         place: *place,
+        panel: *panel,
     };
     let mut button = vec![
         s("id", ACTION, at),
@@ -183,10 +200,12 @@ fn parts(node: &Node, sheet: &dyn Fn(Attr) -> Attr) -> Option<Parts> {
             span: at,
             instance: *instance,
             place: None,
+            panel: None,
         }],
         span: at,
         instance: *instance,
         place: None,
+        panel: None,
     };
     Some(Parts {
         content,
@@ -216,6 +235,7 @@ fn scroll(parts: Parts, rows: Vec<Attr>, span: Span, instance: u32) -> Node {
         span,
         instance,
         place: None,
+        panel: None,
     }
 }
 
@@ -257,6 +277,7 @@ fn written(node: &Node, row: &dyn Fn(&Node, bool) -> Node) -> Option<Node> {
         span,
         instance,
         place,
+        panel,
     } = node
     else {
         return None;
@@ -366,6 +387,7 @@ fn written(node: &Node, row: &dyn Fn(&Node, bool) -> Node) -> Option<Node> {
                     span: at,
                     instance,
                     place,
+                    panel,
                 } if count(children, named) == 1 => Node::Element {
                     tag: tag.clone(),
                     positional: positional.clone(),
@@ -374,6 +396,7 @@ fn written(node: &Node, row: &dyn Fn(&Node, bool) -> Node) -> Option<Node> {
                     span: *at,
                     instance: *instance,
                     place: *place,
+                    panel: *panel,
                 },
                 other => other.clone(),
             })
@@ -389,6 +412,7 @@ fn written(node: &Node, row: &dyn Fn(&Node, bool) -> Node) -> Option<Node> {
         span: *span,
         instance: *instance,
         place: *place,
+        panel: *panel,
     })
 }
 
@@ -406,6 +430,7 @@ fn swiped(content: &Node, row: &dyn Fn(&Node, bool) -> Node, span: Span) -> (Nod
         span: at,
         instance: own,
         place,
+        panel,
     } = row(content, true)
     else {
         unreachable!("row keeps an element")
@@ -426,6 +451,7 @@ fn swiped(content: &Node, row: &dyn Fn(&Node, bool) -> Node, span: Span) -> (Nod
         span: at,
         instance: own,
         place,
+        panel,
     };
     (content, outer)
 }
@@ -562,7 +588,9 @@ impl At {
 /// using the plan lowerer's swipe parts and grouped-row precedence.
 /// Classes decide list admission; regions preserve the surrounding row
 /// context. A `delete=` outside a list row is dropped as in plan lowering.
-pub fn expand_row_deletes(view: &[Node], styles: &[StyleDecl]) -> Vec<Node> {
+/// The rows are read as lowering reads them, a tab panel's out of its arm
+/// (`panels`), and the view returned has each panel's arm again.
+pub fn expand_row_deletes(expanded: &Expanded, styles: &[StyleDecl]) -> Vec<Node> {
     fn nodes(view: &[Node], at: At, styles: &[StyleDecl]) -> Vec<Node> {
         view.iter().map(|n| node(n, at, styles)).collect()
     }
@@ -578,6 +606,7 @@ pub fn expand_row_deletes(view: &[Node], styles: &[StyleDecl]) -> Vec<Node> {
                     span,
                     instance,
                     place,
+                    panel,
                 } = expanded.as_ref()
                 else {
                     unreachable!("row expansion keeps an element")
@@ -596,6 +625,7 @@ pub fn expand_row_deletes(view: &[Node], styles: &[StyleDecl]) -> Vec<Node> {
                     span: *span,
                     instance: *instance,
                     place: *place,
+                    panel: *panel,
                 };
                 if let Node::Element { attrs, .. } = &mut element {
                     if let Some(kept) = stray(attrs) {
@@ -650,7 +680,12 @@ pub fn expand_row_deletes(view: &[Node], styles: &[StyleDecl]) -> Vec<Node> {
             other => other.clone(),
         }
     }
-    nodes(view, At::Other, styles)
+    let view = &expanded.root.view;
+    if expanded.lazy_panels.is_empty() {
+        return nodes(view, At::Other, styles);
+    }
+    let lifted = crate::panels::lift_view(view.clone(), &expanded.lazy_panels);
+    crate::panels::restore_view(nodes(&lifted, At::Other, styles))
 }
 
 /// Where the walk stands within a row a `for` repeats.

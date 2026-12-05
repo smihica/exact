@@ -1,7 +1,7 @@
 // The formatters in a locale other than en-US on the JS target (LLP 1054.000.003 D6): runner/src/format/locale.rs's
 // rules over the same record (contract/lower/src/formats.rs has its fields), byte for byte. Imported only by a plan
 // whose tables carry format data (emit.rs), which hands it the records with `formats`.
-import { localized, wall, dateWall, civil, rounded, shortest, x_formatDate, CODES, sameYear } from "./format.js";
+import { localized, wall, dateWall, civil, rounded, shortest, x_formatDate, x_formatTime, CODES, sameYear } from "./format.js";
 import { memo } from "./rt.js";
 import { reportPlace } from "./navigation.js";
 
@@ -101,12 +101,17 @@ function compact(r, n) {
   else if (int.length === 1) kept = frac.slice(0, 1);
   kept = kept.replace(/0+$/, "");
   if (!int) int = "0";
-  let template = "{#}";
+  let template = "{#}", own;
   if (shown !== null) {
     const c = category(r, int, kept);
-    template = parts.slice(2).find((p) => p[0] === c)?.slice(1) ?? parts[1];
+    const form = parts.slice(2).find((p) => p[0] === c);
+    template = form?.slice(1) ?? parts[1];
+    // `other`'s negative of its own (`sw`'s `elfu -{#}`), after `-`.
+    if (!form && n < 0) own = parts.slice(2).find((p) => p[0] === "-")?.slice(1);
   }
-  const positive = template.replace("{#}", body(r, int, kept, 2));
+  const digits = body(r, int, kept, 2);
+  if (own !== undefined) return own.replace("{#}", digits);
+  const positive = template.replace("{#}", digits);
   return n < 0 ? signed(r[F.decimalStyle], true).replace("{#}", positive) : positive;
 }
 
@@ -173,7 +178,11 @@ function format(name, args, loc) {
   if (!r) throw new Error(`${name}: no format data for ${loc}`);
   const c = forced === undefined ? tagCycle(table) : forced === "h12" || forced === "h23" ? forced : null;
   switch (name) {
-    case "formatTime": { const w = wall(args[0], args[1]); return w === null ? "" : time(r, w, c, args[2] === "2-digit"); }
+    case "formatTime": {
+      if (args[2] === "iso") return x_formatTime(args[0], args[1], "iso", "");
+      const w = wall(args[0], args[1]);
+      return w === null ? "" : time(r, w, c, args[2] === "2-digit");
+    }
     case "formatDate": {
       if (args[2] === "iso") return x_formatDate(args[0], args[1], "iso", "");
       const w = dateWall(args[0], args[1]);

@@ -48,6 +48,7 @@ impl<D: DataSource> Presenter<D> {
             hovered,
             pointer_held,
             pointer_path,
+            pointers,
             pads,
             control_bindings,
             control_contact,
@@ -76,7 +77,7 @@ impl<D: DataSource> Presenter<D> {
             menu_scroll: _,
             requests: _,
             top: _,
-            alert: _,
+            alerts: _,
             hatches: _,
             frame_partitions: _,
             hosted: _,
@@ -94,7 +95,6 @@ impl<D: DataSource> Presenter<D> {
             assets: _,
             painted: _,
             unshown: _,
-            launch_share: _,
             activation_failed: _,
             display: _,
             // Counts and the ids they give: never given again.
@@ -119,6 +119,7 @@ impl<D: DataSource> Presenter<D> {
             colors: _,
             access: _,
             // The window's, the device's and the session's.
+            pending_launch: _,
             make_text: _,
             start_executor: _,
             live_clock: _,
@@ -130,18 +131,22 @@ impl<D: DataSource> Presenter<D> {
             waiting: _,
             pressed: _,
             touching: _,
+            package_holds: _,
             surface_press: _,
             update_checks: _,
             reader_blesses: _,
             blessed: _,
+            reader_drew_after_paint: _,
             viewport: _,
             compat: _,
             window_active: _,
             clipboard: _,
             url_opener: _,
+            file_viewer: _,
             window_focuser: _,
             window_hider: _,
             window_closer: _,
+            window_fullscreen: _,
             portal: _,
             held: _,
             shortcut_keys: _,
@@ -219,6 +224,7 @@ impl<D: DataSource> Presenter<D> {
         hovered.clear();
         *pointer_held = None;
         pointer_path.clear();
+        pointers.fingers.clear();
         pads.replaced();
         control_bindings.clear();
         *control_contact = None;
@@ -243,6 +249,7 @@ impl<D: DataSource> Presenter<D> {
         self.read_ranges();
         self.give_clock();
         self.modules_replaced();
+        self.pictures_replaced();
         self.auth_replaced();
         self.opens_replaced();
         self.frame_partitions_asked();

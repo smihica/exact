@@ -21,15 +21,18 @@ impl RowValue<'_> {
             RowValue::ObjectPosition(v) => v.is_finite(),
             RowValue::AnimationRange(v) => v.is_finite(),
             RowValue::ViewTimelineInset(v) => v.is_finite(),
+            RowValue::TextDecorationThickness(v) => v.is_finite(),
             RowValue::Paint(_)
             | RowValue::PaintOrder(_)
             | RowValue::Marker(_)
             | RowValue::Filter(_)
             | RowValue::ClipPath(_)
+            | RowValue::LiftShape(_)
             | RowValue::ShapeOutside(_)
             | RowValue::AspectRatio(_)
             | RowValue::AspectFit(_)
             | RowValue::PositionTryFallbacks(_)
+            | RowValue::AnchorInset(_)
             | RowValue::DragTimeline(_)
             | RowValue::AnimationTimeline(_)
             | RowValue::TimelineScope(_)

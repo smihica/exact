@@ -2,7 +2,7 @@
 //! a separate failure queue. Supersession drops them with the old ticket.
 use super::{CommitReceipt, DataSource, Outcome, Runner, RunnerError, Target};
 use crate::failure::Failure;
-use crate::FailureKind;
+use crate::{FailureKind, Value};
 
 impl<D: DataSource> Runner<D> {
     /// Ask `which` resources again in one commit — what a host fact that
@@ -34,23 +34,27 @@ impl<D: DataSource> Runner<D> {
         which: Vec<usize>,
         what: &str,
     ) -> Result<CommitReceipt, RunnerError> {
-        self.commit_asks(which, what, None)
+        self.commit_asks(which, what, None, &[])
     }
 
-    fn commit_asks(
+    pub(super) fn commit_asks(
         &mut self,
         which: Vec<usize>,
         what: &str,
         kept: Option<(usize, bool)>,
+        waiting: &[usize],
     ) -> Result<CommitReceipt, RunnerError> {
         let what = format!("{what} ({} asked again)", which.len());
         let was_poisoned = self.poisoned;
         let checkpoint = self.checkpoint();
         self.refresh_next.extend(which);
+        self.refresh_next.sort_unstable();
+        self.refresh_next.dedup();
         let result = if self.poisoned {
             Err(RunnerError::Poisoned)
         } else {
-            self.settle_with_read(false, kept.and_then(|(i, refresh)| (!refresh).then_some(i)))
+            let ordinary = kept.and_then(|(i, refresh)| (!refresh).then_some(i));
+            self.settle_with_read(false, ordinary, waiting)
                 .and_then(|_| self.gate_step())
                 .and_then(|_| self.update())
         };
@@ -92,6 +96,7 @@ impl<D: DataSource> Runner<D> {
             self.resources[i].failed_why = Some(failure);
             self.resources[i].awaiting = false;
             self.refresh_next.retain(|r| *r != i);
+            self.forget_untraced(i);
             // An older ask still in flight would answer over the failure
             self.forget_ticket(Target::Resource(i));
         }
@@ -222,6 +227,7 @@ impl<D: DataSource> Runner<D> {
             let ticket = self.module_aborts.remove(0);
             // A pump may answer the abort before it takes queued requests.
             self.requests.retain(|r| r.ticket != ticket);
+            self.remove_held_fetch(ticket);
             self.explicit_aborts.push(ticket);
             // Kept module work is answered aborted too: its cancelled reply
             // never comes, and the let-go answer's continuation hears this
@@ -267,9 +273,11 @@ impl<D: DataSource> Runner<D> {
     /// it cannot take ends the request without automatically asking again:
     /// earlier source turns may already have executed effects (LLP 1041 D2).
     pub fn take_request_refusal(&mut self, allow_ordered: bool) -> Option<(u64, Outcome)> {
-        // An auth session's answer (LLP 1069.006), settled by the runner or
-        // reported by the host, rides the same path.
+        // An auth session's or share acknowledgement's answer rides the same path.
         if let Some(settled) = crate::auth::take_any_settled(self) {
+            return Some(settled);
+        }
+        if let Some(settled) = crate::share_ack::take_any_settled(self) {
             return Some(settled);
         }
         if let Some(aborted) = self.take_aborted_answer() {
@@ -352,16 +360,37 @@ impl<D: DataSource> Runner<D> {
         target: Target,
         why: Failure,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
-        let (failed_args, ask_again, write, upload, sent) = self
+        let failed = self
             .pending
             .iter()
             .find(|p| p.ticket == ticket)
-            .map(|p| (Some(p.args.clone()), p.ask_again, p.write, p.upload, p.sent))
+            .map(|p| {
+                // A sent upload's failure stands at the arguments its resource asks (its
+                // mark's); any other is recorded at those its source was asked at.
+                let args = if p.sent { &p.args } else { p.source_args() };
+                (Some(args.to_vec()), p.ask_again, p.write, p.upload, p.sent)
+            })
             .unwrap_or_default();
         self.pending.retain(|p| p.ticket != ticket);
         self.forget_ticket(target);
         self.forgot = true;
         self.sync_pending_flags();
+        self.fail_target(ticket, target, why, failed)
+    }
+
+    fn fail_target(
+        &mut self,
+        ticket: u64,
+        target: Target,
+        why: Failure,
+        (failed_args, ask_again, write, upload, sent): (
+            Option<Vec<Value>>,
+            super::resources::AskAgain,
+            Option<u64>,
+            bool,
+            bool,
+        ),
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
         let name = self.target_name(target);
         // Why, on the line the test runner quotes for a mutation (which has
         // no `state.failed`): sb4 farm wave 6, E3.
@@ -383,6 +412,9 @@ impl<D: DataSource> Runner<D> {
                 // Unless a watched topic changed while it was in flight: the
                 // answer may differ now, so it is asked once more, forced
                 // (LLP 1016.002 D4).
+                if ask_again.untraced {
+                    self.note_untraced_ask(i);
+                }
                 if ask_again.context {
                     self.resources[i].landing_read = true;
                 } else if ask_again.refresh {
@@ -438,7 +470,10 @@ impl<D: DataSource> Runner<D> {
             &self.target_name(target),
             true,
         ));
-        match self.commit_asks(vec![i], "a kept read", Some((i, again.refresh))) {
+        if again.untraced {
+            self.note_untraced_ask(i);
+        }
+        match self.commit_asks(vec![i], "a kept read", Some((i, again.refresh)), &[]) {
             Ok(next) => Ok(super::owned::merged(landed, next)),
             // Even publication of the follow-up's failure can be refused. Its
             // journal reports that refusal; the host still needs the kept reply.
@@ -466,6 +501,7 @@ impl<D: DataSource> Runner<D> {
     pub fn has_request_refusals(&self, allow_ordered: bool) -> bool {
         !self.module_aborts.is_empty()
             || self.auth.has_settled_for(|t| self.holds(t))
+            || self.share_ack.has_settled_for(|t| self.holds(t))
             || self.has_module_work_refusal(allow_ordered)
             || self.has_tool_refusal(allow_ordered)
             || self.background_refusal(allow_ordered).is_some()

@@ -776,3 +776,115 @@ fn mouse_drag_copies_rendered_reader_text_and_leaves_a_focused_editor_its_shortc
     chord(&mut p, "c");
     assert_eq!(*memory.borrow(), "edit");
 }
+
+#[test]
+#[cfg(not(target_os = "android"))]
+fn reader_copy_notifies_the_selected_content_and_preserves_the_default() {
+    use crate::presenter::clipboard::tests::{chord, Memory};
+    use std::{cell::RefCell, rc::Rc};
+    let mut p = boot(
+        r#"component App
+  state first = ""
+  state second = ""
+  state handled = false
+  state customize = false
+  action note(leading: bool, s: Selection)
+    if leading
+      first = s.text
+    else
+      second = s.text
+  action choose
+    customize = true
+  action copy
+    handled = true
+    if customize
+      preventDefault()
+      copyText("[first]\n" + first + "\n\n[second]\n" + second)
+  view
+    column
+      button "Custom copy" testId="enable" press=choose
+      column copy=copy
+        text "World." testId="p" user-select="text" selectionchange=note(true)
+        text "Next" testId="next" user-select="text" selectionchange=note(false)
+      input testId="editor" value="edit"
+"#,
+    );
+    let caret = |p: &Presenter<()>, name, offset| {
+        let id = view(p, name);
+        let ((x, y, _, height), _) = p.brush.inline_text[&id]
+            .selection_caret(offset, false)
+            .unwrap();
+        (x, y + height / 2.)
+    };
+    let memory = Rc::new(RefCell::new(String::new()));
+    p.set_clipboard(Box::new(Memory(memory.clone())));
+    let drag = |p: &mut Presenter<()>, now: f64| {
+        p.frame();
+        let (start, y) = caret(p, "p", 1);
+        let (end, end_y) = caret(p, "next", 3);
+        p.pointer_down(start, y, now).unwrap();
+        p.pointer_move(end, end_y, now + 1.).unwrap();
+        p.pointer_up(end, end_y, now + 2.).unwrap();
+    };
+    drag(&mut p, 1.);
+    chord(&mut p, "c");
+    assert_eq!(
+        p.host().runner().slot("handled"),
+        Some(&exact_plan::Value::Bool(true))
+    );
+    assert_eq!(*memory.borrow(), "orld.\nNex");
+    p.tap(view(&p, "enable")).unwrap();
+    drag(&mut p, 4.);
+    chord(&mut p, "c");
+    p.run_commands(|| ());
+    assert_eq!(*memory.borrow(), "[first]\norld.\n\n[second]\nNex");
+    let editor = view(&p, "editor");
+    p.set_focus(Some(editor), 8.);
+    chord(&mut p, "a");
+    chord(&mut p, "c");
+    assert_eq!(*memory.borrow(), "edit");
+}
+
+/// With nothing focused, one Control+C over a selection under the first
+/// root runs the root's `copy` handler once and copies the selection, and
+/// one Control+X runs its `cut` handler once.
+#[test]
+#[cfg(not(target_os = "android"))]
+fn a_roots_copy_handler_hears_one_chord_over_a_selection_once() {
+    use crate::presenter::clipboard::tests::{chord, Memory};
+    use std::{cell::RefCell, rc::Rc};
+    let mut p = boot(
+        r#"component App
+  state heard = ""
+  action copied
+    heard = heard + "c"
+  action cutting
+    heard = heard + "x"
+  view
+    column copy=copied cut=cutting
+      text "World." testId="p" user-select="text"
+"#,
+    );
+    let memory = Rc::new(RefCell::new(String::new()));
+    p.set_clipboard(Box::new(Memory(memory.clone())));
+    p.frame();
+    let id = view(&p, "p");
+    let caret = |p: &Presenter<()>, offset| {
+        let ((x, y, _, height), _) = p.brush.inline_text[&id]
+            .selection_caret(offset, false)
+            .unwrap();
+        (x, y + height / 2.)
+    };
+    let ((start, y), (end, end_y)) = (caret(&p, 1), caret(&p, 4));
+    p.pointer_down(start, y, 1.).unwrap();
+    p.pointer_move(end, end_y, 2.).unwrap();
+    p.pointer_up(end, end_y, 3.).unwrap();
+    assert_eq!(p.focus(), None);
+    chord(&mut p, "c");
+    chord(&mut p, "x");
+    assert_eq!(
+        p.host().runner().slot("heard"),
+        Some(&exact_plan::Value::str("cx"))
+    );
+    assert_eq!(*memory.borrow(), "orl");
+}

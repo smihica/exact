@@ -49,6 +49,8 @@ pub enum DecodeError {
     BadMagic,
     /// Invalid or unsupported CSS clipping path.
     BadClipPath,
+    /// Not `auto` or one of `clip-path`'s shapes (`-exact-lift-shape`, LLP 1077 D20).
+    BadLiftShape,
     /// Invalid CSS shape-outside value.
     BadShapeOutside,
     /// Invalid CSS `aspect-ratio` value.
@@ -67,6 +69,8 @@ pub enum DecodeError {
     BadSymbolPalette,
     /// Invalid or unsupported CSS `text-shadow` (LLP 1077 D3).
     BadTextShadow,
+    /// Invalid CSS `text-decoration-thickness` (LLP 1001, #2903).
+    BadTextDecorationThickness,
     /// Invalid CSS `font-variation-settings`, or more than eight axes (LLP 1019 D9).
     BadFontVariations,
     /// Invalid CSS `font-feature-settings`, or more than sixteen features.
@@ -91,6 +95,8 @@ pub enum DecodeError {
     BadViewTimelineInset,
     /// Invalid invoker-popover flip fallback list.
     BadPositionTryFallbacks,
+    /// Invalid literal anchor inset (LLP 1021 D2).
+    BadAnchorInset,
     /// Invalid SVG paint (LLP 1055 D2).
     BadPaint,
     /// Invalid SVG `stroke-dasharray` (LLP 1055 D2).
@@ -568,6 +574,10 @@ pub enum StyleValueError {
     BadClipPath {
         style: StyleId,
     },
+    /// Not `auto` or one of `clip-path`'s shapes (LLP 1077 D20).
+    BadLiftShape {
+        style: StyleId,
+    },
     /// Not CSS `aspect-ratio`: `auto`, a ratio, or both.
     BadAspectRatio {
         style: StyleId,
@@ -582,6 +592,10 @@ pub enum StyleValueError {
     },
     /// Not `none` or one text shadow (LLP 1077 D3).
     BadTextShadow {
+        style: StyleId,
+    },
+    /// Not `auto`, `from-font`, or a non-negative length or percentage (LLP 1001, #2903).
+    BadTextDecorationThickness {
         style: StyleId,
     },
     /// Not `normal` or up to eight `"tag" <number>` axes (LLP 1019 D9).
@@ -630,6 +644,10 @@ pub enum StyleValueError {
     },
     /// Not none or a list of flip-block/flip-inline/flip-start combinations.
     BadPositionTryFallbacks {
+        style: StyleId,
+    },
+    /// Not one of `anchor(top)`, `anchor(center)`, or `anchor(bottom)` (LLP 1021 D2).
+    BadAnchorInset {
         style: StyleId,
     },
     /// Not a CSS `rotate` (LLP 1077 D8).

@@ -256,12 +256,14 @@ fn an_empty_list_is_spelled_without_a_space() {
 fn authored_test_steps_and_nested_types_keep_their_values() {
     let src = r#"shape Record
   values:option<string>[]
+fn advance(clock:number):number = clock+1
 fn choose(x:option<number>):number = match x { case some(n) => n, case none => -1 }
 test "é test"
   tap "open" // click
   type "input" "😃\n\t"
   type "input" key "Enter"
   clock +120
+  clock + 16 real
   clock settle
   expect state value == 1
   expect text "result" == "hello"
@@ -270,6 +272,8 @@ test "é test"
 "#;
     let after = preserved(src);
     assert!(after.contains("values: option<string>[]"));
+    assert!(after.contains("clock +120\n  clock +16 real\n  clock settle"));
+    assert!(after.contains("clock + 1"));
     let original = contract_syntax::parse(src).unwrap();
     let formatted = contract_syntax::parse(&after).unwrap();
     assert_eq!(
@@ -450,6 +454,9 @@ fn a_negative_literal_and_an_exponent_keep_their_spelling() {
     let after = preserved(src);
     assert!(after.contains("min=-1e300 max=2.5E-3 step=4e+2"), "{after}");
     assert!(after.contains("margin-top=-8"), "{after}");
+    // A value `match`'s negative case (LLP 1035.005.005).
+    let src = "fn f(n: number): string = match n { case -1 => \"a\", else => \"b\" }\n";
+    assert!(preserved(src).contains("case -1 =>"));
 }
 
 #[test]
@@ -486,5 +493,34 @@ fn numeric_path_indices_stay_tight() {
 #[test]
 fn a_package_substitute_keeps_its_json_value() {
     let src = "test \"t\" on linux\n  prefer extension device.powerState={\"lowPowerMode\":true} // on\n  clock settle\n  prefer extension serial.ports=[1, 2]\n  clock settle\n  prefer extension device.powerState=clear\n";
+    assert_eq!(preserved(src), src);
+}
+
+#[test]
+fn statement_value_match_empty_case_arms_round_trip() {
+    let src = "\
+enum Drag
+  \"idle\"
+  \"moving\"
+  \"done\"
+
+component A
+  state drag: Drag = \"idle\"
+  state n = 0
+  action go
+    match drag
+      case \"idle\"
+        // nothing to do
+      case \"moving\"
+        n = 1
+      case \"done\"
+  action only
+    match drag
+      case \"idle\"
+      else
+        n = 2
+  view
+    text \"\"
+";
     assert_eq!(preserved(src), src);
 }

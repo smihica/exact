@@ -7,13 +7,13 @@
 // carries none of it.
 import { inertAncestor } from './navigation.js';
 import { rt } from "./rt-link.js"; // (rt.js's own, as a lazy chunk takes them: rt-link.js)
-const { clock, every, commit, journal } = rt;
 import { dragTarget } from './drag-target.js';
 
-// The runner's journal line (rt.js `say`).
-const say = line => journal.push(`t=${clock.now} ${line}`);
-
 export function install({ internals: { Collection, SizeIndex, Lists: windowed, Views, viewId, noise, find, minEpoch, settled, controller } }, hooks, After) {
+  const { clock, every, commit, journal, Origin } = rt;
+  const asPerson = f => Origin ? Origin.as(Origin.person(), f) : f();
+  // The runner's journal line (rt.js `say`).
+  const say = line => journal.push(`t=${clock.now} ${line}`);
   const sections = new WeakMap();
   let candidate = null;
   const local = view => [ReorderOwner, candidate].find(c => c?.card && c.view === view && c.card.isConnected);
@@ -403,7 +403,7 @@ export function install({ internals: { Collection, SizeIndex, Lists: windowed, V
     announcedTarget = next;
     for (const [list, targeted] of [[previous, false], [next, true]]) {
       if (list?.el.$reordertargetchange) queueMicrotask(() => {
-        if (Lists.get(list.view) === list) commit(() => list.el.$reordertargetchange(targeted), "action");
+        if (Lists.get(list.view) === list) asPerson(() => commit(() => list.el.$reordertargetchange(targeted), "action"));
       });
     }
   }
@@ -459,10 +459,10 @@ export function install({ internals: { Collection, SizeIndex, Lists: windowed, V
   }
   function dispatchDrop(target, args, session = null) {
     const owner = ReorderOwner, token = owner.preview.token;
-    return commit(() => target.el.$reorderdrop(...args), "action", ok => {
+    return asPerson(() => commit(() => target.el.$reorderdrop(...args), "action", ok => {
       owner.settleDropAnchors(ok ? null : token);
       if (!ok && session && Session === session && session.phase === "holding") endSession(session, null, false);
-    });
+    }));
   }
   const Reorder = {
     binding: reorderBinding,

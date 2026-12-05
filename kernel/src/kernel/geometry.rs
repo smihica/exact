@@ -9,6 +9,23 @@ use crate::layout::{LayoutMirror, LayoutTree};
 use crate::style::taffy_style;
 
 impl crate::arena::NodeArena {
+    /// Whether the last layout flowed the content from the end of each axis, x then y, so that it
+    /// overflows past the start, where its scroll origin lies (right to left, `row-reverse`,
+    /// `column-reverse`, `wrap-reverse`; Taffy's `ScrollableOverflow::is_reversed`).
+    pub(crate) fn content_reversed(&self, slot: u32) -> [bool; 2] {
+        self.contents[slot as usize].1
+    }
+}
+
+impl<'a> crate::NodeRef<'a> {
+    /// Whether the last layout flowed this node's content from the end of each axis, x then y
+    /// (right to left, `row-reverse`, `column-reverse`, `wrap-reverse`).
+    pub fn content_reversed(&self) -> [bool; 2] {
+        self.arena.content_reversed(self.slot)
+    }
+}
+
+impl crate::arena::NodeArena {
     /// The last layout's scrollport in root coordinates, inside the borders and classic scrollbars.
     pub(crate) fn scrollport(&self, slot: u32) -> Option<Frame> {
         let inset = self.inset(slot)?;
@@ -47,15 +64,26 @@ impl Kernel {
     /// shown, not the dispatch's own writes, as the web's page does (LLP
     /// 1051.000 D1). `None` when the node is not live, is an inline run, has
     /// not been laid out since it was created (so on a kernel that doesn't
-    /// lay out, the browser's), is in no root's layout or was under
-    /// `display: none` when last laid out.
+    /// lay out, the browser's), is in no root's layout or was hidden in the
+    /// last layout by `display` or a host cover.
     pub fn laid_out_frame(&self, key: NodeKey) -> Option<(Frame, bool)> {
+        let slot = self.laid_out_slot(key)?;
+        Some((self.arena.frame(slot), self.unsettled(slot)))
+    }
+
+    /// The live node when its last layout published a box. The query checks
+    /// its path to the layout root.
+    pub fn laid_out_node(&self, key: NodeKey) -> Option<crate::NodeRef<'_>> {
+        Some(self.node_at(self.laid_out_slot(key)?))
+    }
+
+    pub(super) fn laid_out_slot(&self, key: NodeKey) -> Option<u32> {
         let slot = self.arena.resolve(key)?;
         if self.arena.is_inline_run(slot) || self.arena.flags(slot).has(NodeFlags::CREATED) {
             return None;
         }
         self.root_above(slot)?;
-        Some((self.arena.frame(slot), self.unsettled(slot)))
+        Some(slot)
     }
 
     /// A node's border box as if its `height` were `auto`, with presented
@@ -151,6 +179,7 @@ impl Kernel {
         use taffy::style::{Dimension, LengthPercentage, LengthPercentageAuto};
         let (frame, _) = self.laid_out_frame(key)?;
         self.measure_symbols(false);
+        self.measure_segments();
         let slot = key.index;
         // A block's root stands in its block (LLP 1115.002 D8.2): the block's
         // width is what it is measured in, with no parent and no height, so
@@ -190,8 +219,8 @@ impl Kernel {
                         let cs = self.arena.style(c);
                         c == slot
                             || (cs.display != crate::Display::None
-                                && crate::style::top_layer::layout_position(&self.arena, c)
-                                    != crate::PositionType::Absolute)
+                                && !crate::style::top_layer::layout_position(&self.arena, c)
+                                    .is_out_of_flow())
                     })
                     .collect();
             }
@@ -226,7 +255,11 @@ impl Kernel {
             slot,
             crate::style::style_in_block(&self.arena, slot, intrinsic),
         );
-        style.size.height = Dimension::auto();
+        // Its content's height, but under a block at most a maximum tall (a fitted sheet's), where the root's own
+        // height stands as written, a percentage of that maximum less its clearance (LLP 1115.002 D8.2, LLP 1123 D7)
+        if !block.is_some_and(|b| matches!(b.height, crate::BlockAxis::AtMost(_))) {
+            style.size.height = Dimension::auto();
+        }
         style.inset.top = LengthPercentageAuto::auto();
         style.inset.bottom = LengthPercentageAuto::auto();
         // The siblings set its width alone: aligned to the start of the
@@ -246,8 +279,12 @@ impl Kernel {
             Some((p, _)) => taffy_style(&self.arena, p),
             None => taffy::style::Style::default(),
         };
+        // A block's content root is its block less the clearance at its sides (LLP 1123 D7)
         let width = match block {
-            Some(b) => b.width.length(),
+            Some(b) => {
+                let cleared = self.arena.blocks.cleared(slot);
+                b.width.length() - cleared[1] - cleared[3]
+            }
             None => holder.map_or(frame.width, |(p, _)| self.arena.frame(p).width),
         };
         if let Some((_, Some(laid))) = holder {
@@ -267,10 +304,23 @@ impl Kernel {
         }
         let width = width.max(0.0);
         outer.box_sizing = taffy::style::BoxSizing::BorderBox;
+        // A block at most a maximum tall (a fitted sheet's, D2) holds its root in that maximum less its clearance, as
+        // its layout does: the root's own height stands as written, a percentage of that maximum (LLP 1115.002 D8.2,
+        // LLP 1123 D7)
+        let ceiling = block
+            .filter(|b| matches!(b.height, crate::BlockAxis::AtMost(_)))
+            .map(|b| {
+                let cleared = crate::kernel::block::clearance_no_keys(&self.arena, slot);
+                (b.height.length() - cleared[0] - cleared[2]).max(0.0)
+            });
         outer.size = taffy::geometry::Size {
             width: Dimension::length(width),
-            height: Dimension::auto(),
+            height: ceiling.map_or(Dimension::auto(), Dimension::length),
         };
+        // A block's root is block-level in it, filling its width, as in its layout (LLP 1115.002 D8.2)
+        if holder.is_none() {
+            outer.display = taffy::style::Display::Block;
+        }
         outer.min_size = taffy::geometry::Size {
             width: Dimension::auto(),
             height: Dimension::auto(),
@@ -296,7 +346,7 @@ impl Kernel {
         }
         let offer = Offer {
             width: AxisOffer::Definite(width),
-            height: AxisOffer::MaxContent,
+            height: ceiling.map_or(AxisOffer::MaxContent, AxisOffer::Definite),
         };
         tree.compute_mapped(
             holder_node,
@@ -392,9 +442,19 @@ impl Kernel {
         Some((left, top, right, bottom))
     }
 
+    /// The clearance a host's cover takes inside `key`'s padding, left, top, right and bottom, for a group whose
+    /// Apple host draws a control in place of its members (`NodeArena::apple_group`): the control sits in the content
+    /// box layout reserved below the cover, as a field's editor does, where the content box a host's insets take
+    /// (`resolved_padding`) holds the covered part too. `None` for any other box.
+    pub fn segment_clearance(&self, key: NodeKey) -> Option<[f32; 4]> {
+        let slot = self.arena.resolve(key)?;
+        self.arena.apple_groups.contains_key(&slot).then_some(())?;
+        Some(self.arena.inset(slot)?.cover)
+    }
+
     /// Used margins from the last layout, including percentages resolved
     /// against the containing block's content width (CSS 2.1 §8.3).
-    pub(crate) fn resolved_margins(&self, key: NodeKey) -> Option<[f32; 4]> {
+    pub fn resolved_margins(&self, key: NodeKey) -> Option<[f32; 4]> {
         let slot = self.arena.resolve(key)?;
         let tree = self.layout.as_deref().and_then(LayoutMirror::tree_ref)?;
         let margin = tree.layout(self.arena.taffy(slot)?).margin;
@@ -462,15 +522,52 @@ impl Kernel {
         self.arena.is_root(top).then_some(top)
     }
 
+    /// Whether layout under `key` still stands in for a size a host reports
+    /// and has not yet: a replaced element's natural size, or a control's or a
+    /// native module's (LLP 1069.001 D3, LLP 1024 D4), which until then lays
+    /// out at a fallback. A hidden node takes no room, a determinate progress
+    /// bar's size is its own whatever its host reports, a symbol the kernel
+    /// measures itself awaits no host size, and an `svg` with definite point
+    /// dimensions on both axes is sized by style alone.
+    pub fn awaits_host_size(&self, key: NodeKey) -> bool {
+        let Some(slot) = self.arena.resolve(key) else {
+            return false;
+        };
+        self.arena.subtree(slot).into_iter().any(|s| {
+            let node_type = self.arena.node_type(s);
+            if self.arena.flags(s).has(NodeFlags::HIDDEN)
+                || self.arena.intrinsic(s).is_some()
+                || self.measures_symbol(s)
+            {
+                return false;
+            }
+            if node_type == NodeType::Svg {
+                let style = self.arena.style(s);
+                if matches!(style.width, crate::Dimension::Points(_))
+                    && matches!(style.height, crate::Dimension::Points(_))
+                {
+                    return false;
+                }
+            }
+            (node_type.is_replaced()
+                || matches!(node_type, NodeType::Control | NodeType::NativeView))
+                && crate::ControlKind::of(node_type, self.arena.props(s))
+                    != Some(crate::ControlKind::ProgressBar)
+                && self.arena.props(s).str(crate::PropId::SemanticTag) != Some("audio")
+        })
+    }
+
     /// Whether text under `slot` is estimated, or an image or video still
     /// waits for its natural size (LLP 1051.000 D5). An
-    /// `audio` has none to wait for (LLP 1042 §8).
+    /// `audio` has none to wait for (LLP 1042 §8), and a symbol the kernel
+    /// measures itself is already settled.
     fn unsettled(&self, slot: u32) -> bool {
         self.arena.subtree(slot).into_iter().any(|s| {
             !self.arena.flags(s).has(NodeFlags::HIDDEN)
                 && (self.arena.flags(s).has(NodeFlags::TEXT_PENDING)
                     || (matches!(self.arena.node_type(s), NodeType::Image | NodeType::Video)
-                        && self.arena.intrinsic(s).is_none()))
+                        && self.arena.intrinsic(s).is_none()
+                        && !self.measures_symbol(s)))
                 && self.arena.props(s).str(crate::PropId::SemanticTag) != Some("audio")
         })
     }

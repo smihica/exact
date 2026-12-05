@@ -1,4 +1,4 @@
-/* exact.h — the Apple host's C ABI, v10 (LLP 1008 §4; LLP 1031 D2).
+/* exact.h — the Apple host's C ABI (LLP 1008 §4; LLP 1031 D2).
  *
  * Session calls take a runtime handle: exact_create() hands one out (a u32,
  * never 0, never reused) and exact_destroy() frees everything attributable
@@ -32,7 +32,7 @@
 #include <stdint.h>
 
 /* The ABI's version: part of the compatibility id (LLP 1030 D3a). */
-#define EXACT_ABI_VERSION 21
+#define EXACT_ABI_VERSION 25
 
 #ifdef __cplusplus
 extern "C" {
@@ -128,16 +128,19 @@ typedef struct ExactRasterDemand {
     uint32_t priority; /* 0 visible, 1 overscan */
     uint32_t variant;  /* storage (LLP 1100 D7): 1 sRGB8, 2 own-space 8, 3 deep 16F, 4 HDR 16F, 5 reduced 8 */
     uint64_t encoded_bytes, header_bytes, stride, scratch_bytes;
+    uint32_t rank;     /* viewport order within priority (smaller = closer / more urgent) */
+    uint32_t reveal;   /* 1 reveal priority & reserve (LLP 1145 D6), 0 ordinary */
 } ExactRasterDemand;
 typedef struct ExactRasterWork {
     uint64_t permit, session, source, generation, charge;
     uint32_t width, height, variant;
 } ExactRasterWork;
-typedef struct ExactRasterReady { uint64_t lease, payload; } ExactRasterReady;
+typedef struct ExactRasterReady { uint64_t lease, payload, request, sequence; } ExactRasterReady;
 typedef struct ExactRasterStats {
     uint64_t resident_bytes, reserved_bytes, pinned_bytes, cold_bytes, retiring_bytes, peak_bytes;
     uint64_t queued, running, ready, delivery_cells, pending_jobs, subscribers, cold_entries;
     uint64_t dedup_hits, cancelled, evicted, process_running, last_refusal, waiting_budget;
+    uint64_t session_sequence;
 } ExactRasterStats;
 /* A session holding up to `budget` decoded bytes (at least 32 MiB): what
    views pin plus a cache of what they left. */
@@ -150,7 +153,9 @@ void exact_raster_session_trim(uint64_t session, uint64_t bytes);
 void exact_raster_session_trim_generation(uint64_t session, uint64_t generation);
 /* Forget a source's decoded entries, preserving surviving backing charges. */
 void exact_raster_session_retire_generation(uint64_t session, uint64_t generation);
-/* 0 reset, 1 pause, 2 resume, 3 shutdown, 4 trim, 5 wake a worker (a source to read). */
+/* 0 reset, 1 pause, 2 resume, 3 shutdown, 4 trim, 5 wake a worker (a source to read),
+   6 set process decode concurrency (first argument is the running limit, clamped to 1..4),
+   7 notify a waiting presenter on this session, 8 detach all reveal interests in this session. */
 void exact_raster_session_control(uint64_t session, uint32_t op);
 uint64_t exact_raster_request(uint64_t session, ExactRasterDemand demand);
 void exact_raster_cancel(uint64_t session, uint64_t request);
@@ -178,7 +183,7 @@ typedef struct ExactTextRun {
     size_t len;            /* bytes */
     float font_size;       /* points */
     uint16_t font_weight;  /* CSS 100–900 */
-    uint16_t font_family;  /* plan stack id */
+    uint16_t font_family;  /* font stack id, or the control font's */
     uint8_t italic;        /* 1 for italic */
     uint8_t has_line_height; /* 0 normal, 1 explicit used length */
     float line_height;     /* points; zero is a real length */
@@ -202,6 +207,8 @@ typedef struct ExactTextRun {
     /* Its inline boxes' padding, border and margin before its first glyph and after
      * its last, in points, start and end by the paragraph's direction. */
     float inline_start, inline_end;
+    /* Cloned inline-box break insets (box-decoration-break: clone, LLP 1093 §5). */
+    float clone_start, clone_end, join_start, join_end;
 } ExactTextRun;
 
 /* Evidence of the host's local-network fact from @exact/local-network
@@ -332,6 +339,8 @@ typedef struct ExactMeasureRequest {
     const uint8_t *faces; size_t faces_len; /* its `atomFaces` JSON */
     uint8_t natural;       /* 1: natural text (LLP 1060.000 D3): each paragraph's base is
                               exact_text_paragraph_bases's, `direction` its fallback and alignment's */
+    uint8_t has_markup_line_height_ratio; /* 1 if display pieces resolve the source's unitless line height */
+    double markup_line_height_ratio;
 } ExactMeasureRequest;
 
 /* LLP 1045 D3/D4. Markdown source into display pieces, the same for measure and paint. */
@@ -416,14 +425,16 @@ typedef void (*ExactWakeFn)(void *ctx);
 /* Lifecycle. */
 ExactRuntime exact_create(void);
 void exact_destroy(ExactRuntime rt);
-/* LLP 1104: UIKit's body font, installed in the host registry before layout. */
+/* LLP 1104: the platform control font, registered by the host before layout. */
 typedef struct {
     const uint8_t *family; size_t family_len;
-    uint16_t family_id; float size; uint16_t weight; uint8_t italic;
+    float size; uint16_t weight; uint8_t italic;
 } ExactControlFont;
 /* kind: 0 field/textarea, 1 mini, 2 small, 3 medium/default, 4 large button,
- * 5 a plain bar item's title (LLP 1141.004 D3; size 0 where the host has none). */
-typedef ExactControlFont (*ExactControlTextFn)(void *ctx, uint8_t kind);
+ * 5 a plain bar item's title (LLP 1141.004 D3; size 0 where the host has none).
+ * family_id: the font id kernel text carries for the control font; the host
+ * binds it to its kind 0 font. */
+typedef ExactControlFont (*ExactControlTextFn)(void *ctx, uint8_t kind, uint16_t family_id);
 /* kind: 0 field, 1 secure, 2 search, 3 textarea; plus 4 for a field in a
  * grouped list's row (LLP 1116.005 D2), borderless in its cell on iOS. */
 typedef struct {
@@ -433,7 +444,6 @@ typedef struct {
     float top, right, bottom, left, minimum_height; uint8_t provisional;
 } ExactFieldChrome;
 typedef ExactFieldChrome (*ExactFieldChromeFn)(void *ctx, const ExactFieldChromeRequest *request);
-void exact_set_control_text(ExactRuntime rt, ExactControlTextFn text, ExactFieldChromeFn chrome);
 /* LLP 1069.011.001 D11: identical face/row JSON for sizing and drawing. */
 typedef struct {
     const uint8_t *face; size_t face_len; uint8_t width_kind; float width;
@@ -441,6 +451,21 @@ typedef struct {
 typedef struct { float width, height; uint8_t provisional; } ExactButtonMeasure;
 typedef ExactButtonMeasure (*ExactButtonMeasureFn)(void *ctx, const ExactButtonMeasureRequest *request);
 void exact_set_button_measure(ExactRuntime rt, ExactButtonMeasureFn measure);
+/* The segmented control a host draws for a tablist or radio group, measured
+ * before the layout that places it. A segment's kind: 0 words (text), 1 a
+ * native button's symbol (text, its SF Symbol name; empty for a custom icon,
+ * on iOS and tvOS only), 2 a picture (iOS and tvOS only). control_size: 0 mini,
+ * 1 small, 2 medium, 3 large. The answer is the control's narrowest width then
+ * its height in out: 1 when it says, 0 when not. */
+typedef struct {
+    uint8_t kind; const uint8_t *text; size_t text_len;
+} ExactSegment;
+typedef struct {
+    const ExactSegment *segments; size_t count; uint8_t control_size;
+} ExactSegmentedRequest;
+typedef uint8_t (*ExactSegmentedMeasureFn)(void *ctx, const ExactSegmentedRequest *request, float *out);
+void exact_set_segmented_measure(ExactRuntime rt, ExactSegmentedMeasureFn measure);
+void exact_set_control_text(ExactRuntime rt, ExactControlTextFn text, ExactFieldChromeFn chrome);
 uint32_t exact_control_text_changed(ExactRuntime rt);
 /* LLP 1008 §3: the text engine rounds line boxes to another scale; every paragraph is measured again. */
 uint32_t exact_text_scale_changed(ExactRuntime rt);
@@ -484,17 +509,21 @@ void exact_set_symbol_measure(ExactRuntime rt, ExactSymbolFn measure);
 void exact_set_wake(ExactRuntime rt, ExactWakeFn wake, void *ctx);
 void exact_set_fonts(ExactRuntime rt, ExactFontsFn fonts, void *ctx);
 
-/* The session's app module (LLP 1067.000). later(ctx, body, len, reply) is
- * called on the executor's thread with a long native call's JSON body; the
- * host dispatches it to the main thread and returns. Each reply is answered
- * exactly once, from any thread, with exact_app_reply: status 200 carries
- * the JSON answer, any other status a refusal message. call(ctx, body, len,
+/* The session's app module (LLP 1067.000). later(ctx, body, len, reply,
+ * generation) is called on the executor's thread with a long native call's
+ * JSON body and its runner generation; the host dispatches it to the main
+ * thread and returns. Each reply is answered exactly once, from any thread,
+ * with exact_app_reply: status 200 carries the JSON answer, status 600 a
+ * refusal's error record ({"error": name, "message"?}), which rejects with an
+ * error of that name, and any other status a refusal message. A null body and
+ * reply reset the outgoing receiver's registrations on plan replacement or
+ * callback detachment. call(ctx, body, len,
  * slot) is a native.call on the source's thread: the host answers it on the
  * main thread with exact_app_answer before returning. An interim status 102
  * reports library-load seconds as UTF-8 before the final answer (LLP 1067.000.001 D7).
  * exact_app_changed
  * announces a device topic (LLP 1016.002), on the main thread. */
-typedef void (*ExactAppLaterFn)(void *ctx, const uint8_t *body, size_t len, void *reply);
+typedef void (*ExactAppLaterFn)(void *ctx, const uint8_t *body, size_t len, void *reply, uint64_t generation);
 typedef void (*ExactAppCallFn)(void *ctx, const uint8_t *body, size_t len, void *slot);
 void exact_set_app_module(ExactRuntime rt, ExactAppLaterFn later, ExactAppCallFn call, void *ctx);
 void exact_app_answer(void *slot, uint32_t status, const uint8_t *bytes, size_t len);
@@ -516,6 +545,8 @@ uint8_t *exact_in(ExactRuntime rt, size_t len);
 const uint8_t *exact_out(ExactRuntime rt);
 /* Copy the immutable binary bake receipt into exact_out; returns its length. */
 uint32_t exact_baked_compat(ExactRuntime rt);
+/* Copy the plan baked into the library into exact_out; returns its length. */
+uint32_t exact_baked_plan(ExactRuntime rt);
 
 /* Boot the plan baked into the library (or, exact_boot_plan, the input
  * buffer's first len bytes — the dev loop's restart, state carried) under a
@@ -532,8 +563,9 @@ uint32_t exact_entry_timeline(ExactRuntime rt, double now_ms, double remaining_m
 /* Gallery-only query: a fresh data seam and scratch store, no host activation. */
 uint32_t exact_refresh_entry(ExactRuntime rt, double now_ms, size_t configuration);
 uint32_t exact_boot_plan(ExactRuntime rt, size_t len, float width, float height);
-/* First root's literal viewport-fit=cover, without settlement. Input plan
- * bytes of length len, or the baked plan when len is zero. */
+/* First root's launch viewport flags without settlement (bit 0: literal
+ * viewport-fit=cover, bit 1: navigation root taking the whole view). Input
+ * plan bytes of length len, or the baked plan when len is zero. */
 uint32_t exact_plan_covers_viewport(ExactRuntime rt, size_t len);
 uint32_t exact_prepare_plan(ExactRuntime rt, uint64_t token, size_t len, float width, float height);
 /* Check every participant and commit in one owner job, without intervening turns. */
@@ -657,6 +689,10 @@ uint32_t exact_share_land(ExactRuntime rt);
  * 66 = swipe (no payload; the platform's discrete swipe in the node's
  *      `swipe-flick` direction, LLP 1057.001 §8).
  * any other kind is refused with an error batch.
+ * A kind with its high bit set (0x80000000) is that kind's event, marked as a
+ * person's act: a host sets the bit only where only a person can begin the
+ * event. Kind 0x7FFFFFFF with the bit set (0xFFFFFFFF, no payload, any view)
+ * ends such an act once its work has landed (LLP 1123 D6).
  * Format lists are space-separated command tokens. Link keeps the remaining bytes.
  * A change's text, key's name, or guest message is the payload in the input
  * buffer's first len bytes. */
@@ -779,14 +815,16 @@ double exact_gesture_constant(uint32_t which);
  * its children. Facts: 1 a heading (a text whose role is heading), 2 an
  * input type="search", 4 a tablist, 8 it hears press, 16 a button that opens a
  * popover, 32 its id is the stack's Back control's, 64 a header, 128
- * display: none, 256 a route that says navigationBar="none"; a heading's
+ * display: none, 256 a route that says navigationBar="none", 1 << 21 CSS
+ * visibility hides the node and its contents; a heading's
  * aria-level (1 to 6, else 0) shifted left 16. flags: 1 the platform's own Back
  * stands for the Back control on this route, 2 the header as the bar is
  * projected from it (none for a route that says no bar, or a hidden header).
- * Writes to out, naming nodes by their place in words: the header, the heading,
- * its level, one more than the pressable around the heading, the search field
- * and the tablist (0: none), the counts of leading items, trailing items and
- * all items, then those three lists. Returns the count written; 0 for a route
+ * Writes to out, naming nodes by their place in words: the header, one more
+ * than the heading (0: none), its level, one more than the pressable around
+ * the heading, the search field and the tablist (0: none), then the counts of
+ * leading items, trailing items, buttons and unseen buttons. The four lists
+ * follow those ten words in order. Returns the count written; 0 for a route
  * that is not header-shaped, or an answer longer than cap. No runtime. */
 uint32_t exact_header_shape(const uint32_t *words, size_t count, uint32_t flags, uint32_t *out, size_t cap);
 /* What a route shows of the platform's bar (LLP 1115.000 D5.2): 0 its header,
@@ -1079,17 +1117,22 @@ uint32_t exact_intrinsics(ExactRuntime rt, size_t len);
  * Kind 23 says how a split shows a block's route against its stack's top
  * (LLP 1127 D8): float 1 beside it, live (the split's list column beside
  * its detail), 2 under a pane over it, not live (the detail under the list
- * that overlays it, the columns under a sheet), 0 in its stack; then three
+ * that overlays it, the columns under a sheet), 3 hidden though its stack
+ * selects it (a split's detail the router keeps behind the folded list, LLP
+ * 1127 D12), which holds no lock, 0 in its stack; then three
  * unused. Kind 24 gives a column header its track width in the first float.
  * NaN restores automatic sizing. Kind 27 says whether a given block is a
  * navigation bar's item (LLP 1141.004 D3): float 1 for one, 0 for none; then
- * three unused. */
+ * three unused. Kind 30 is a box a native bar replaces in place: float its
+ * height, then three unused. Kind 31 reports the grouped card's left inset,
+ * the cell's left and right margins, and the measured cell width, all floats;
+ * kind 9 clears them. */
 uint32_t exact_host_covers(ExactRuntime rt, size_t len);
 /* What a block's root would measure in another block (a popover's
  * position-area option, LLP 1021 D2): each axis a length and a policy as
  * exact_host_covers' kind 4 takes them (0 size, 1 maximum, 2 fit, 3 a
  * position-area's region, 4 a pane's border box, 5 the axis a container
- * sizes to the content). The used width and height, the border box's
+ * sizes to the content, 6 stretch an automatic root). The used width and height, the border box's
  * width and height, then the margins (top, right, bottom, left) as the layout
  * resolved them, eight LE floats in the output buffer, and 32; 0 when refused.
  * The tactic uses kind 4's side permutation.
@@ -1120,18 +1163,20 @@ uint32_t exact_radio_group(ExactRuntime rt, uint32_t view);
  * not the group's. */
 uint32_t exact_role_keys(ExactRuntime rt, uint32_t view, uint32_t focused, size_t len);
 /* The runner's answer for the stack whose root route is `view` (LLP 1115.002 D4, LLP 1127 D1), JSON in the
- * output buffer, not a batch: {"asked":bool,"placeholder":view|null,"list":view|null,"width":number|null,
- * "rows":[[route,row]...],"locations":[[route,url]...],"current":view|null}: whether
+ * output buffer, not a batch: {"asked":bool,"placeholder":view|null,"list":view|null,"grid":bool,
+ * "width":number|null,"rows":[[route,row]...],"locations":[[route,url]...],"current":view|null}: whether
  * the root route asks for the split (LLP 1127 D1), the route's own placeholder box, which the split shows
- * while nothing is selected, the list whose row pushes,
+ * while nothing is selected, the list whose row pushes, whether that list is written as a grid of columns,
  * the list column's width where `navigationSplit` names one, each route above the
  * root that is a row's detail with that row, each route above the root with its
  * location, and the current row. null for a view that is
  * no route, for a root route presented as a sheet (`modal`, `fullscreen`) or saying "none", and for one
  * that does not ask and has no list whose rows push, nor an eligible `retained` list. Each host admits a split from the answer by its own
- * rule (LLP 1127 D22): the Mac where `asked` or where `list` is found. */
-/* `retained` is a previous list to keep while empty and still eligible, or 0. */
-uint32_t exact_stack_split(ExactRuntime rt, uint32_t view, uint32_t retained);
+ * rule (LLP 1127 D22): the Mac where `asked` or where `list` is found, an iPad outside a tab where `asked` or
+ * where `list` is found and is no `grid` (D19). */
+/* `retained` is a previous list to keep while empty and still eligible, or 0; `results` is a subtree excluded from
+ * the list search, or 0. */
+uint32_t exact_stack_split(ExactRuntime rt, uint32_t view, uint32_t retained, uint32_t results);
 /* Whether the press of `view` writes the router (LLP 1127 D16), a fact of the plan at the view's site, not a
  * batch: 1 where it does, 0 where it does not, 2 for a view that hears no press or a runtime that refuses the
  * call (gone, or busy). Read before the press is dispatched, it answers for a press that then removes or

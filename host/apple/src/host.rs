@@ -8,6 +8,8 @@
 //! then emits changed frames and scroll content sizes; other presentation
 //! values follow. The mirror remembers what the presenter has been told.
 
+#[path = "host_intrinsics.rs"]
+mod intrinsics;
 #[path = "host_replies.rs"]
 mod replies;
 use crate::{batch::Batch, style};
@@ -125,12 +127,17 @@ mod clip_motion_tests;
 #[cfg(test)]
 #[path = "filter_motion_tests.rs"]
 mod filter_motion_tests;
+#[cfg(test)]
+#[path = "header_opacity_tests.rs"]
+mod header_opacity_tests;
 #[path = "layout.rs"]
-mod layout;
+pub(crate) mod layout;
 #[cfg(test)]
 #[path = "turn_motion_tests.rs"]
 mod turn_motion_tests;
-use layout::{content_size, published_content_box};
+use layout::{published_content_box, scroll_overflow::content_extent};
+#[path = "reach.rs"]
+mod reach;
 #[path = "resize.rs"]
 mod resize;
 #[path = "scale.rs"]
@@ -139,7 +146,7 @@ mod scale;
 pub(crate) mod share_in;
 #[path = "snapshot.rs"]
 pub(crate) mod snapshot;
-pub(crate) use scale::LaunchLayout;
+pub(crate) use scale::{LaunchGeometry, LaunchLayout};
 #[path = "clip_handover.rs"]
 mod clip_handover;
 #[cfg(test)]
@@ -204,7 +211,7 @@ pub(crate) struct Mirror {
     paragraph: Option<Box<exact_kernel::ParagraphStamp>>,
     children: Box<[ViewId]>,
     frame: Option<(f32, f32, f32, f32)>,
-    content: Option<(f32, f32)>,
+    content: Option<(f32, f32, f32, f32)>,
     fit_height: Option<f32>,
     flow: Box<[exact_kernel::FlowShape]>,
     /// Boxed: only a text field has one, and inline it was a quarter of the mirror.
@@ -229,9 +236,10 @@ pub struct Host<D: DataSource> {
     /// the store they read; none without I/O.
     widget_changed: Option<fn(&str)>,
     boot_requests: Vec<RequestOut>,
-    preload_content: Vec<String>,
+    preload_content: Vec<crate::launch_preloads::PreloadId>,
     preload_accepted: bool,
     runner: Runner<D>,
+    reported_router_revision: u64,
     admitting_frame: bool,
     font_hook: Option<(crate::measure::FontsFn, *mut std::ffi::c_void, usize)>,
     /// Whether the plan declares a `head`, and the title the presenter was
@@ -275,8 +283,13 @@ pub struct Host<D: DataSource> {
     /// Routes whose `navigationDetent` names `fit-content` (LLP 1075.003
     /// §9.11), each with its width, resolved padding, border and bottom cover when last measured.
     fit_routes: Vec<(ViewId, Option<[f32; 10]>)>,
+    /// Multi-sample fitted transactions in progress under the owner layout (LLP 1123 D7).
+    pub(super) fit_states: IdMap<ViewId, exact_kernel::FitState>,
+    /// Readers' inputs carried from each finished fitted transaction for `Kernel::adopt_fit` (D7).
+    pub(super) fit_carries: IdMap<ViewId, exact_kernel::FitCarry>,
     /// Each sticky node's constraint as the presenter last heard it (LLP 1083).
     stickies: IdMap<ViewId, exact_kernel::StickyConstraint>,
+    reach_sent: reach::ReachSent,
     /// The scrollers scroll and view timelines read (LLP 1057.003 D5).
     timeline_scrolls: timeline_scroll::TimelineScrolls,
     /// Each multi-column record as the presenter last heard it (LLP 1093 D7).
@@ -289,6 +302,7 @@ pub struct Host<D: DataSource> {
     roots: Vec<ViewId>,
     /// Last published common collection snapshot; refreshed only after layout.
     collections_json: String,
+    collections_last: Option<Vec<exact_runner::CollectionSnapshot>>,
     collection_heads: Option<Vec<exact_runner::CollectionSnapshot>>,
     /// Section indices and mounted cells in the last batch for Mac split lists.
     #[cfg(target_os = "macos")]
@@ -342,6 +356,9 @@ pub struct Host<D: DataSource> {
     data_activated: bool,
     /// The source's activation, run ahead of `activate_data` by `prepare_data`.
     source_prepared: Option<Result<(), String>>,
+    /// The data source's last activation failed: nothing activates it again
+    /// for this runner.
+    pub(crate) activation_failed: bool,
     store_refresh_pending: bool,
     store_activation_pending: bool,
     store_retry_names: Vec<String>,
@@ -353,7 +370,7 @@ pub struct Host<D: DataSource> {
     /// Deadline at the last successful finish with no pending resize notifications;
     /// only a receipt-free collection report can reuse its settled passes.
     finished_deadline: Option<Option<f64>>,
-    quiet_collection: Option<([u64; 8], String)>,
+    quiet_collection: Option<([u64; 8], String, Option<Vec<u8>>)>,
     resize_pending: bool,
     #[cfg(test)]
     finish_passes: usize,
@@ -615,6 +632,7 @@ impl<D: DataSource> Host<D> {
         });
         exact_runner::page::set_awaits_present(was);
         let mut runner = runner.map_err(HostError::Runner)?;
+        runner.mark_inputs(layout.mark_inputs);
         runner.read_only_store(crate::watch_sync::read_only_names());
         // Its own roles from here, not those of the session it replaces (a
         // caller's scope is that one's; LLP 1121 stage 5).
@@ -653,6 +671,7 @@ impl<D: DataSource> Host<D> {
             .map(|p| p.settle(&mut runner))
             .transpose()?
             .unwrap_or_default();
+        let store_refresh_pending = runner.store().has_unavailable();
         let mut host = Host {
             launch_store: None,
             widget_changed: links.io.map(|io| io.widget_changed),
@@ -667,6 +686,7 @@ impl<D: DataSource> Host<D> {
             hatches: paragraph::HatchWords::of(runner.plan()),
             flat: flat::Flat::new(layout.flat_nodes, runner.plan()),
             runner,
+            reported_router_revision: 0,
             admitting_frame: false,
             font_hook,
             mirror: IdMap::default(),
@@ -686,7 +706,10 @@ impl<D: DataSource> Host<D> {
             layout_owed: false,
             inert_entry: false,
             fit_routes: Vec::new(),
+            fit_states: IdMap::default(),
+            fit_carries: IdMap::default(),
             stickies: IdMap::default(),
+            reach_sent: Default::default(),
             timeline_scrolls: Default::default(),
             fragments: IdMap::default(),
             tables: IdMap::default(),
@@ -694,6 +717,7 @@ impl<D: DataSource> Host<D> {
             ranks: IdMap::default(),
             roots: Vec::new(),
             collections_json: "[]".into(),
+            collections_last: Some(Vec::new()),
             collection_heads: Some(Vec::new()),
             #[cfg(target_os = "macos")]
             section_tables: Default::default(),
@@ -735,7 +759,8 @@ impl<D: DataSource> Host<D> {
             now_ms: 0.0,
             data_activated: false,
             source_prepared: None,
-            store_refresh_pending: false,
+            activation_failed: false,
+            store_refresh_pending,
             store_activation_pending: false,
             store_retry_names: Vec::new(),
             preload_wake: Default::default(),
@@ -774,15 +799,15 @@ impl<D: DataSource> Host<D> {
         host.present_first_tree(previous, &order, &mut batch);
         host.declared_told = host.runner.declared_parents();
         host.emit_title(&mut batch);
+        if has_heads || previous.is_some_and(|old| old.has_heads) {
+            host.emit_route_head_titles(&mut batch);
+        }
         host.emit_language(&mut batch);
         colors::emit_roles(&mut batch);
         for s in host.runner.take_surface_updates() {
             batch.surface(&s);
         }
-        // @ref LLP 1038 D7 — drain once, after all commits in this batch.
-        if let Some(change) = host.runner.take_router_change() {
-            batch.router(&change);
-        }
+        host.emit_router(&mut batch);
         for c in host.runner.take_commands() {
             batch.command(&c.name, &c.args, c.source);
         }
@@ -1090,20 +1115,7 @@ impl<D: DataSource> Host<D> {
                 Some("invalid collection feedback time".into()),
             );
         }
-        match self.runner.collection_feedback_bytes(bytes) {
-            Ok(mut result) => {
-                if result.receipts.is_empty() && result.error.is_none() {
-                    return self.finish_collection();
-                }
-                self.now_ms = self.now_ms.max(now_ms);
-                for timed in &mut result.receipts {
-                    timed.at_ms = self.now_ms;
-                }
-                let error = result.error.map(|e| format!("{e:?}"));
-                self.in_inert_entry(|host| host.commit(&result.receipts, error))
-            }
-            Err(error) => self.finish(Batch::new(), Some(format!("{error:?}"))),
-        }
+        self.commit_collection_feedback(bytes, now_ms)
     }
 
     /// The agent's `tap <list> into <key>` (LLP 1070.000 §5).
@@ -1165,7 +1177,10 @@ impl<D: DataSource> Host<D> {
     /// Native Forward through the root's handler or the runner's own `go`.
     pub fn host_forward(&mut self, root: ViewId, now_ms: f64) -> String {
         self.now_ms = now_ms.max(self.now_ms);
-        let a = self.runner.host_forward_at(root, self.now_ms);
+        let a = self.runner.host_navigation_at(
+            exact_runner::runner::NativeNavigation::Forward(root),
+            self.now_ms,
+        );
         self.commit(&a.receipts, a.error.map(|e| format!("{e:?}")))
     }
 
@@ -1232,42 +1247,6 @@ impl<D: DataSource> Host<D> {
         }
         let error = a.error.map(|e| format!("{e:?}"));
         self.in_inert_entry(|host| host.commit(&a.receipts, error))
-    }
-
-    /// An image loaded: its intrinsic size, in points (`None` when it failed
-    /// or was cleared). Lays out again; the batch carries the frames that
-    /// moved — the image's, and everything its size pushed.
-    pub fn set_intrinsic(&mut self, view: ViewId, size: Option<(f32, f32)>) -> String {
-        self.presence.unauthored = true;
-        self.height_targets_dirty = true;
-        let mut batch = Batch::new();
-        batch.controls = self.option_part(view);
-        let error = match self.runner.kernel_mut().set_intrinsic_size(view, size) {
-            Ok(()) => self.layout_resized(view, &mut batch).err(),
-            Err(e) => Some(format!("intrinsic: {e:?}")),
-        };
-        self.finish(batch, error)
-    }
-
-    /// Several images' intrinsic sizes at once — the symbols a batch just
-    /// created — under one layout. A refusal for one view (it is gone, or
-    /// not an image) leaves the others set and is the batch's error.
-    pub fn set_intrinsics(&mut self, sizes: &[(ViewId, Option<(f32, f32)>)]) -> String {
-        self.presence.unauthored = true;
-        self.height_targets_dirty = true;
-        let mut batch = Batch::new();
-        let mut error = None;
-        for &(view, size) in sizes {
-            batch.controls |= self.option_part(view);
-            if let Err(e) = self.runner.kernel_mut().set_intrinsic_size(view, size) {
-                error.get_or_insert(format!("intrinsic: {e:?}"));
-            }
-            self.inline_image_resized(view, &mut batch);
-        }
-        if let Err(e) = self.layout(&mut batch) {
-            error.get_or_insert(e);
-        }
-        self.finish(batch, error)
     }
 
     /// The viewport changed: lay out again; the batch carries the frames
@@ -1394,7 +1373,7 @@ impl<D: DataSource> Host<D> {
     }
 
     fn emit_language(&mut self, batch: &mut Batch) {
-        let language = self.runner.resolved_locale();
+        let language = self.runner.page_lang();
         if self.language.as_deref() != Some(language) {
             batch.language(language, self.runner.direction());
             self.language = Some(language.into());
@@ -1470,8 +1449,8 @@ fn kind_for(node: &NodeRef<'_>) -> &'static str {
         NodeType::Canvas => "canvas",
         NodeType::WebView => "iframe",
         NodeType::Video => "video",
-        // A head takes no space; its title is the window's (LLP 1048.003 D1).
-        NodeType::Head => "view",
+        // A head takes no space and draws nothing; its title is the window's (LLP 1048.003 D1).
+        NodeType::Head => "head",
     }
 }
 

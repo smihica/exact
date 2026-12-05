@@ -8,7 +8,7 @@ Add these fields to `app.json`:
 
 ```json
 "launch": ["observe"],
-"moduleConfig": { "observe": { "projectId": "<EAS project id>" } }
+"moduleConfig": { "observe": { "projectId": "<Expo project id>" } }
 ```
 
 These settings are optional:
@@ -20,7 +20,7 @@ These settings are optional:
 
 On Apple, the launch part installs fatal-signal handlers, starts a network-path monitor and enables battery monitoring on iOS. Its deferred service loads after startup; a direct native query can load it on demand. Pending crash records live in the app's Application Support directory.
 
-Android reports its OS version and device model. Its launch-module interface does not expose battery or connectivity facts, so those attributes are omitted.
+Android reports its OS version, device model, and the APK's `versionName` and `versionCode` as the app version and build number. Linux and the web report `app.json`'s `version` and no build number. Android's launch-module interface does not expose battery or connectivity facts, so those attributes are omitted.
 
 ## Metrics
 
@@ -49,6 +49,8 @@ These don't hold TTI:
 
 `aria-busy` is how an app marks anything else as still loading, for example `column aria-busy=(not ready)`. TTI waits until no element is busy. It can delay TTI, never advance it.
 
+Work that starts when a frame is presented, such as a task on `page.presented` that runs a splash's `after(ms)`, holds TTI on Apple, Android and Linux. On the web, TTI can settle before the page learns it was presented, so that work may not hold it.
+
 The TTI metric carries `exact.tti.trace`, which lists what was outstanding over time, in ms from process start.
 
 ## Custom events
@@ -64,6 +66,8 @@ The attributes are a shape constructed in place. These follow Observe's rules:
 - an event name is 1–256 characters and doesn't start with `expo.`;
 - keys starting with `expo.` and the keys `session.id` and `event.name` are dropped;
 - at most 128 attributes are kept.
+
+A service sends the rows it queues 5 seconds after the first of them, and at once when the app leaves the foreground: when the page hides on the web and Android, on `willResignActive` and `didEnterBackground` on iOS, and when the app hides on macOS. iOS holds a background task until that send ends, but it can still suspend the app first; what was not sent goes when the app runs again.
 
 On Apple, the local `recent` query reports `sent: true` only for rows acknowledged by the server. Rows skipped by configuration or sampling, or rejected without a retry, advance processing without reporting delivery.
 

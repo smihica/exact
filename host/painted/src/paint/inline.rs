@@ -26,6 +26,9 @@ pub(super) fn focus_fragments(
                         above: 0.0,
                         below: 0.0,
                         border: None,
+                        clone: false,
+                        clone_reach: exact_kernel::InlineEdges::default(),
+                        join_clone_reach: exact_kernel::InlineEdges::default(),
                         outer: Vec::new(),
                     });
                 }
@@ -92,7 +95,7 @@ pub(crate) fn text_palette(
             let Some(child) = kernel.node(child) else {
                 continue;
             };
-            if child.node_type == NodeType::Text {
+            if child.node_type == NodeType::Text && child.is_shown_run() {
                 text_palette(kernel, &child, dark, reveal, out);
             } else if child.inline_box().is_some() {
                 // An image's run (LLP 1011.002): a box, no glyphs.
@@ -117,7 +120,7 @@ pub(super) fn text_backgrounds(
     reveal: Option<exact_kernel::ViewId>,
 ) -> Vec<Option<InlineBackground>> {
     let mut out = Vec::new();
-    collect_backgrounds(kernel, node, None, dark, reveal, &mut out);
+    collect_backgrounds(kernel, node, None, false, dark, reveal, &mut out);
     out
 }
 
@@ -125,6 +128,7 @@ fn collect_backgrounds(
     kernel: &Kernel,
     node: &NodeRef<'_>,
     inherited: Option<InlineBackground>,
+    has_clone: bool,
     dark: bool,
     reveal: Option<exact_kernel::ViewId>,
     out: &mut Vec<Option<InlineBackground>>,
@@ -179,12 +183,31 @@ fn collect_backgrounds(
                 above,
                 below,
                 border,
+                clone: n.style.rare.box_decoration_break == exact_kernel::BoxDecorationBreak::Clone,
+                clone_reach: exact_kernel::InlineEdges::default(),
+                join_clone_reach: exact_kernel::InlineEdges::default(),
                 outer: Vec::new(),
             }
         })
     };
     if node.props.str(PropId::Text).is_some() {
-        out.push(inherited);
+        let mut bg = inherited;
+        if has_clone {
+            if let Some(bg) = &mut bg {
+                let set_reach = |layer: &mut InlineBackground| {
+                    if let Some(box_node) = kernel.node(layer.id) {
+                        let (cr, jr) = box_node.inline_clone_reach_at(node.id);
+                        layer.clone_reach = cr;
+                        layer.join_clone_reach = jr;
+                    }
+                };
+                set_reach(bg);
+                for outer in &mut bg.outer {
+                    set_reach(outer);
+                }
+            }
+        }
+        out.push(bg);
     } else {
         for child in node.children() {
             let Some(child) = kernel.node(child) else {
@@ -193,11 +216,14 @@ fn collect_backgrounds(
             if child.inline_box().is_some() {
                 out.push(None); // an image's run paints its own box
             }
-            if child.node_type == NodeType::Text {
+            if child.node_type == NodeType::Text && child.is_shown_run() {
                 // A hidden box contributes no background; a visible ancestor
                 // still covers its characters.
                 // Inside another's, its own paints over that one, each box
                 // its own (`InlineBackground::outer`).
+                let child_clone = has_clone
+                    || child.style.rare.box_decoration_break
+                        == exact_kernel::BoxDecorationBreak::Clone;
                 let own = super::paints(kernel, child.id, reveal)
                     .then(|| own(&child))
                     .flatten()
@@ -209,7 +235,7 @@ fn collect_backgrounds(
                         own
                     });
                 let background = own.or_else(|| inherited.clone());
-                collect_backgrounds(kernel, &child, background, dark, reveal, out);
+                collect_backgrounds(kernel, &child, background, child_clone, dark, reveal, out);
             }
         }
     }

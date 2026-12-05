@@ -207,9 +207,16 @@ impl<D: DataSource> Presenter<D> {
         let mut dirty = self.host.take_row_dirty();
         // A ripple paints its node's row again every frame it shows.
         self.brush.ripples.keys().for_each(|key| dirty.node(key));
+        // So does a symbol whose effect paints otherwise than it last did
+        // (`paint/symbol_effect.rs`).
+        let (now, still) = (
+            self.host.now(),
+            self.host.runner().viewport().preferences.reduced_motion,
+        );
+        (self.brush.symbol_effects.keys(now, still)).for_each(|key| dirty.node(key));
         self.sync_media(&mut dirty);
-        self.brush.numerals.now = self.host.now();
-        self.brush.numerals.still = self.host.runner().viewport().preferences.reduced_motion;
+        self.brush.numerals.now = now;
+        self.brush.numerals.still = still;
         // A geometry paint records no layer, and leaves a played ripple played.
         self.brush.ripples.reader = self.host.lowering && target != FrameTarget::Geometry;
         self.sync_stage();
@@ -224,6 +231,12 @@ impl<D: DataSource> Presenter<D> {
         self.brush.rows_dirty(self.host.kernel(), dirty);
         self.brush.set_stage(self.host.kernel(), stage);
         self.unpose_flights();
+        // `startViewTransition()` (`paint/window_fade.rs`): whether the plan
+        // can start one, read once, and the fade's opacity at this paint.
+        let plan = self.host.runner().plan();
+        (self.brush.window).know(|| exact_runner::uses::transitions_window(plan));
+        let still = self.host.runner().viewport().preferences.reduced_motion;
+        self.brush.window.at(self.host.now(), still);
         let shows = self.stage_shows();
         let roots = self.host.roots();
         let collection_limits = if self.host.content_region().is_some() {
@@ -258,13 +271,25 @@ impl<D: DataSource> Presenter<D> {
         let press_generation = self
             .carries_press(target)
             .then(|| self.host.press_generation());
-        let host = &self.host;
-        let presented = |id: ViewId| host.presented(id);
+        self.brush
+            .set_drag_row_ancestors(self.host.drag_row_ancestors());
         let page = if deferred {
             self.model_page()
         } else {
             self.page
         };
+        let override_scroll = visual_scroll
+            .as_ref()
+            .or(displaced.as_ref())
+            .or(model_scroll.as_ref());
+        let reveal_reports = if target != FrameTarget::Geometry && !reveal_probe {
+            self.reveal_before_frame_paint(override_scroll, page, &shows, &roots)
+        } else {
+            Vec::new()
+        };
+        let paint_scroll = override_scroll.unwrap_or(&self.scroll);
+        let host = &self.host;
+        let presented = |id: ViewId| host.presented(id);
         let scene = Scene {
             kernel: host.kernel(),
             hidden: &|id| match shows.is_empty() {
@@ -277,7 +302,7 @@ impl<D: DataSource> Presenter<D> {
             paths: &|id| host.presented_path(id),
             filters: &|id| host.presented_filter(id),
             clips: &|id| host.presented_clip(id),
-            scroll: visual_scroll.as_ref().unwrap_or(painted_scroll),
+            scroll: paint_scroll,
             page,
             images: &self.images.bitmaps,
             focus: self.focus,
@@ -438,6 +463,15 @@ impl<D: DataSource> Presenter<D> {
         self.dirty = self.collection.pending();
         if self.last_frame_succeeded {
             self.image_paint_pending = false;
+            if target != FrameTarget::Geometry && !reveal_probe && !self.images.reveal.in_screenshot
+            {
+                self.images.frame_submitted();
+            }
+        }
+        if !reveal_reports.is_empty() {
+            if let Some(e) = self.host.set_intrinsics(reveal_reports) {
+                self.host.log(e);
+            }
         }
         if let Some(e) = self.sync_images() {
             self.host.log(e);

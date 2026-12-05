@@ -1,18 +1,12 @@
-// Virtualized lists on the JS target (LLP 1071 D5): the runner's half of
-// LLP 1010 §6 / 1050.000 §6 / 1070, ported from
-// `runner/src/instance/collection` — the size index, the window, anchoring,
-// the fill limit, edges, one level of nesting and kept positions — over the
-// web host's own browser half (`collection-glue.js`, loaded after the first
-// paint as the wasm build loads it), which reports the same facts to it.
-// Imported by an app's module only when its plan has a virtualized list.
-// `scrollIntoView` (LLP 1070.000, into_view.rs) is carried, and Arrange's
-// preview (reorder.rs) by reorder.js, which the motion piece loads for a
-// reorder drag; not carried (refused at build): a dynamic `virtualized`.
-import { scrollPadding } from "./navigation.js";
+// Virtualized lists on the JS target (LLP 1071 D5): runner collection port over collection-glue.js.
+// Imported only when a plan has a virtualized list; reorder.js installs Arrange previews on demand.
+import { adoptVirtualRowPosition, scrollPadding, syncVirtualRow, syncVirtualRowsFor, watchVirtualLists } from "./navigation.js";
 import { inactive } from "./document.js";
-import { rt as runtime } from './rt-link.js';
-import { sig, effect, scope, end, untracked, write, writeItem, owner, onEnd, viewId, Views, inflight, Before, After, rev, ticket, journal, Resources, Mutations, unadopted, adopting, adoptRow, settled, Refusal, Hosts, exitView, clock, eq, presentRows } from "./rt.js";
+import { rt as runtime, probe } from './rt-link.js';
+import { sig, effect, scope, end, untracked, write, writeItem, catchUp, owner, onEnd, viewId, reserveViewId, Views, inflight, Before, After, rev, ticket, journal, Resources, Mutations, unadopted, adopting, adoptRow, settled, Refusal, EvaluationTrap, Hosts, exitView, clock, eq, presentRows, Hooks } from "./rt.js";
 import { loadOnce } from '../web/load-once.js';
+import { underflowSlack, syncSlack } from "./list-slack.js";
+import { listKeyText as keyText, servedKeyText } from './served-keys.js';
 
 const loads = {};
 
@@ -109,33 +103,39 @@ function positive(t, band, out, n = 1, s = 0, e = t.base) {
 }
 
 class SizeIndex {
-  constructor(est, gap = 0) { this.est = est; this.gap = gap; this.order = []; this.pos = new Map(); this.h = []; this.gen = []; this.me = []; this.guess = []; this.epoch = 1; this.next = 0; this.t = tree([], []); this.trailing = 0; this.leading = 0; this.fixed = [0, 0]; }
+  constructor(est, gap = 0) { this.est = est; this.gap = gap; this.order = []; this.pos = new Map(); this.h = []; this.gen = []; this.me = []; this.guess = []; this.known = []; this.recalled = new Map(); this.epoch = 1; this.next = 0; this.t = tree([], []); this.trailing = 0; this.leading = 0; this.fixed = [0, 0]; }
   get len() { return this.h.length; }
   replace(keys) {
     if (keys.length === this.order.length && keys.every((k, i) => k === this.order[i])) return;
-    // `guess`: the row's height is still the estimate, never measured (index.rs `estimated`)
-    const pos = new Map(), h = [], gen = [], me = [], guess = [];
+    // `guess`: unconfirmed in this incarnation; `known`: measured or recalled (index.rs `HeightSource`).
+    const pos = new Map(), h = [], gen = [], me = [], guess = [], known = [], restored = [];
+    let survivors = 0;
     keys.forEach((k, i) => {
       if (pos.has(k)) throw new Refusal(`duplicate collection key: ${k}`);
       pos.set(k, i);
-      const o = this.pos.get(k);
-      if (o !== undefined) { h.push(this.h[o]); gen.push(this.gen[o]); me.push(this.me[o]); guess.push(this.guess[o]); }
-      else { h.push(this.est); gen.push(++this.next); me.push(0); guess.push(true); }
+      const o = this.pos.get(k), body = o === undefined ? this.recalled.get(k) : undefined;
+      if (o !== undefined) { survivors++; h.push(this.h[o]); gen.push(this.gen[o]); me.push(this.me[o]); guess.push(this.guess[o]); known.push(this.known[o]); }
+      else { if (body !== undefined) restored.push(k); h.push(body !== undefined ? body + this.gap : this.est); gen.push(++this.next); me.push(0); guess.push(true); known.push(body !== undefined); }
     });
     this.t = tree(h, me);
-    Object.assign(this, { order: keys, pos, h, gen, me, guess });
+    for (const k of restored) this.recalled.delete(k);
+    if (survivors < this.h.length) for (let o = 0; o < this.order.length; o++) {
+      const k = this.order[o];
+      if (!pos.has(k) && this.known[o] && this.h[o] > this.gap) { this.recalled.delete(k); this.recalled.set(k, this.h[o] - this.gap); if (this.recalled.size > KEPT) this.recalled.delete(this.recalled.keys().next().value); }
+    }
+    Object.assign(this, { order: keys, pos, h, gen, me, guess, known });
   }
   prefix(end) { return this.fixed[0] + prefixT(this.t, end); }
   // Each row's height counts the list's gap after it (index.rs `total_height`).
   get dataExtent() { return this.h.length ? Math.max(0, this.t.sums[1] - this.gap) : this.t.sums[1]; }
   get total() { return this.fixed[0] + this.dataExtent + this.fixed[1]; }
-  /** A new estimate (the gap after a row included) and gap: the rows at `kept` keep their sizes, moved by the change
-   * of gap; every other row takes the estimate, unmeasured (index.rs `resize`). */
+  /** A new estimate (the gap after a row included) and gap: `kept` and measured/recalled rows keep their sizes
+   * (adjusted for gap); only unmeasured rows take the estimate. Recalled heights survive estimate changes. */
   resize(est, gap, kept) {
-    // A kept row of no extent is one not displayed, with no gap around it: it stays at none.
-    this.h = this.h.map((h, i) => kept.has(i) ? (h > 0 ? Math.max(gap, h - this.gap + gap) : 0) : est);
-    this.me = this.me.map((m, i) => kept.has(i) ? m : 0);
-    this.guess = this.guess.map((g, i) => kept.has(i) ? g : true);
+    const keep = i => kept.has(i) || this.known[i];
+    this.h = this.h.map((h, i) => keep(i) ? (h > 0 ? Math.max(gap, h - this.gap + gap) : 0) : est);
+    this.me = this.me.map((m, i) => keep(i) ? m : 0);
+    this.guess = this.guess.map((g, i) => keep(i) ? g : true); this.known = this.known.map((k, i) => keep(i) ? k : false);
     this.t = tree(this.h, this.me); this.est = est; this.gap = gap;
   }
   // Sufficient bound: every candidate leaf and padding <= H. B >= 1 is
@@ -162,7 +162,7 @@ class SizeIndex {
     if (!(isFinite(h) && h >= 0)) throw new Refusal("row height must be finite and nonnegative");
     if (this.token(key) !== token) return false;
     const i = this.pos.get(key);
-    setT(this.t, i, h); this.h[i] = h; this.me[i] = this.epoch; this.guess[i] = false; setEpoch(this.t, i, this.epoch);
+    setT(this.t, i, h); this.h[i] = h; this.me[i] = this.epoch; this.guess[i] = false; this.known[i] = true; setEpoch(this.t, i, this.epoch);
     return true;
   }
   // The padding after the last row (LLP 1010 §6.9) runs the range past the rows' end;
@@ -287,13 +287,6 @@ function keepIdents(v) {
   } catch { journal.push("invalid keepMounted value; unset"); return []; }
   return out;
 }
-function keyText(k) {
-  if (typeof k === "string") return "s:" + k;
-  if (typeof k === "number" && isFinite(k)) return "n:" + String(k === 0 ? 0 : k);
-  if (typeof k === "boolean") return "b:" + k;
-  throw new Refusal("a collection key is a string, a finite number or a bool");
-}
-
 function collectionKey(value, unique) {
   const text = keyText(value);
   let occurrence = 0, id = text;
@@ -307,6 +300,51 @@ const Lists = new Map(), SelectionLists = new Map();
 let Selection;
 let Controller = null, Published = "";
 const Deferred = []; // [collection, targets]: an end edge waits for the first edge's requests (runner/collection.rs)
+
+/** Reconcile `el`'s non-exiting children in `[start, limit)` to match `kids` with minimal DOM moves,
+ * leaving surviving in-order rows and `data-exiting` nodes untouched. */
+function reconcileChildren(el, kids, start, limit) {
+  const wanted = new Set(kids), pos = new Map();
+  let n = start, count = 0;
+  while (n && n !== limit) {
+    const next = n.nextSibling;
+    if (!n.hasAttribute?.("data-exiting")) {
+      if (wanted.has(n)) pos.set(n, count++);
+      else n.remove();
+    }
+    n = next;
+  }
+  const keep = new Uint8Array(kids.length);
+  if (count > 0) {
+    let ordered = true, prev = -1;
+    for (let i = 0; i < kids.length; i++) {
+      const p = pos.get(kids[i]);
+      if (p === undefined) continue;
+      if (p > prev) prev = p;
+      else { ordered = false; break; }
+    }
+    if (ordered) {
+      for (let i = 0; i < kids.length; i++) if (pos.has(kids[i])) keep[i] = 1;
+    } else {
+      const tails = [], prevIdx = new Int32Array(kids.length).fill(-1);
+      for (let i = 0; i < kids.length; i++) {
+        const p = pos.get(kids[i]);
+        if (p === undefined) continue;
+        let lo = 0, hi = tails.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (pos.get(kids[tails[mid]]) < p) lo = mid + 1; else hi = mid; }
+        if (lo > 0) prevIdx[i] = tails[lo - 1];
+        tails[lo] = i;
+      }
+      for (let i = tails.length ? tails[tails.length - 1] : -1; i >= 0; i = prevIdx[i]) keep[i] = 1;
+    }
+  }
+  let anchor = limit;
+  for (let i = kids.length - 1; i >= 0; i--) {
+    const k = kids[i];
+    if (!keep[i] && (k.parentNode !== el || k.nextSibling !== anchor)) el.insertBefore(k, anchor);
+    anchor = k;
+  }
+}
 
 const Held = new Set(); // collections whose edge waits for their covered route to show (runner/collection.rs `held_edges`)
 class Collection {
@@ -322,8 +360,8 @@ class Collection {
     const sizes = (o.x ? o.pw : o.ph).filter(n => typeof n === "number" && isFinite(n) && n > 0);
     this.port = sizes.length ? Math.min(...sizes) : null;
     this.bootstrap = o.init ?? Math.max(1, Math.min(BOOTSTRAP_ROWS, Math.min(Math.ceil(BOOTSTRAP_ROWS * ESTIMATED / this.est), o.inRow && this.port ? Math.ceil(this.port / this.est) + 1 : Infinity)));
-    Object.assign(this, { items: [], idents: [], dups: new Map(), positionDependentKeys: new Set(), bodyDirty: false, mounted: [], spacers: [], children: [], revision: 0, nextEpoch: 0,
-      zeros: new Set(), geometry: null, correction: null, endSent: NaN, followEnd: false, edgeArmed: [true, true], edgeFired: [null, null], startOwed: false, startAsked: false, pending: false, parent: null,
+    Object.assign(this, { items: [], idents: [], keys: [], dups: new Map(), positionDependentKeys: new Set(), bodyDirty: false, mounted: [], slackSpacer: null, leadSpacer: null, trailSpacer: null, spacers: [], children: [], revision: 0, nextEpoch: 0,
+      zeros: new Set(), geometry: null, correction: null, endSent: NaN, followEnd: false, alignEnd: !o.x && !!read(o.alignEnd), edgeArmed: [true, true], edgeFired: [null, null], startOwed: false, startAsked: false, pending: false, parent: null,
       kept: new Map(), manual: !!o.manual, restored: false, restoredAt: null, startOffset: 0, inner: [], target: null, scrolling: false, animating: false, portUnknown: false, request: 0, status: null, preview: null, atEnd: !!o.atEnd, opensAtEnd: !!o.atEnd, endTravel: 0, keepKeys: [] });
     this.edges = [o.start, o.end]; this.reach = reachMargin(o.reach);
   }
@@ -334,24 +372,26 @@ class Collection {
       const el = Views.get(id);
       if (el) el.$collectionFixed = side ? 'trail' : 'lead';
       if (el?.hasAttribute('data-exact-list-item')) {
-        el.setAttribute('role', 'presentation');
+        if (el.getAttribute('role') !== 'presentation') el.setAttribute('role', 'presentation');
         if (item.hidden) {
-          el.setAttribute('aria-hidden', 'true'); el.setAttribute('inert', '');
+          if (el.getAttribute('aria-hidden') !== 'true') el.setAttribute('aria-hidden', 'true');
+          if (!el.hasAttribute('inert')) el.setAttribute('inert', '');
         } else {
-          el.removeAttribute('aria-hidden'); el.removeAttribute('inert');
+          if (el.hasAttribute('aria-hidden')) el.removeAttribute('aria-hidden');
+          if (el.hasAttribute('inert')) el.removeAttribute('inert');
         }
       }
     }
   }
-  fixedSide(view) { return this.fixed ? [viewId(this.fixed.a), viewId(this.fixed.b)].indexOf(view) : -1; }
+  fixedSide(view) { return this.fixed ? this.fixed.views.indexOf(view) : -1; }
   fixedItems() {
     const groups = [[], []]; let side = 0;
     for (const el of this.el.childNodes) {
       if (el === this.fixed.a) { side = -1; continue; }
       if (el === this.fixed.b) { side = 1; continue; }
-      if (side >= 0 && el.nodeType === 1) groups[side].push(viewId(el));
+      if (side >= 0 && el.nodeType === 1 && el !== this.slackSpacer?.el) groups[side].push(viewId(el));
     }
-    return [this.fixed.a, this.fixed.b].map((el, side) => ({ view: viewId(el), roots: groups[side], size: this.index.fixed[side], epoch: 1, hidden: side === 1 && !!this.fixed.hidden }));
+    return this.fixed.views.map((view, side) => ({ view, roots: groups[side], size: this.index.fixed[side], epoch: 1, hidden: side === 1 && !!this.fixed.hidden }));
   }
   snapshot() {
     const g = this.geometry;
@@ -376,7 +416,7 @@ class Collection {
     return [i.order[p].replace(/^d\d+:/, "").slice(2), drawn > -half && drawn <= half ? 0 : within];
   }
   // ------------------------------------------------ data (mod.rs update_data)
-  update(items, [idents, dups], resetMeasurements) {
+  update(items, [idents, keys, dups], resetMeasurements) {
     resetMeasurements ||= this.bodyDirty;
     this.bodyDirty = false;
     // The kept keys as they are now, whichever of the two effects ran first.
@@ -392,7 +432,7 @@ class Collection {
     // unanswered.
     const answered = this.startAsked && (keysMoved || items.some((item, i) => !eq(item, this.items[i])));
     const positions = resetMeasurements ? [] : this.changedPositions(items, idents);
-    if (rekeyed) { this.index.replace(idents); this.idents = idents; this.dups = dups; }
+    if (rekeyed) { this.index.replace(idents); this.idents = idents; this.keys = keys; this.dups = dups; }
     anchor = this.endListAnchor(old, anchor, bottom);
     anchor = this.committedAnchor?.(anchor, dropAnchor) ?? anchor;
     const moved = rekeyed || positions.length > 0;
@@ -458,9 +498,8 @@ class Collection {
       this.index.invalidateRow(key);
     }
   }
-  /** The estimate or the gap changed (sizing.rs `resize`): a new estimate is what every row the list has not mounted
-   * takes, unmeasured; a mounted row keeps its size until measured again. A new gap moves every row after the first by
-   * it. The list keeps what shows. An estimate that is not a positive number changes nothing. */
+  /** The estimate or the gap changed (sizing.rs `resize`): a new estimate applies to unmeasured rows; mounted,
+   * measured and recalled rows keep their sizes (moved by any change of gap). The list keeps what shows. */
   resize(e, g) {
     const estimate = isFinite(e) && e > 0 ? e : this.estimate, gap = listGap(this.axis === "x", g);
     if (estimate === this.estimate && gap === this.gap) return;
@@ -469,7 +508,6 @@ class Collection {
     const kept = new Set(estimate === this.estimate ? this.index.h.keys() : this.mounted.map(m => m.position));
     this.index.resize(estimate + gap, gap, kept);
     Object.assign(this, { estimate, gap, est: estimate + gap });
-    for (const key of [...this.zeros]) if (!kept.has(this.index.pos.get(key))) this.zeros.delete(key);
     if (this.portUnknown) this.correction = null; else this.restore(anchor);
     this.realize(false, { limit: 0 });
     this.revision++;
@@ -524,11 +562,14 @@ class Collection {
     this.endTravel = velocity ? this.endTravel + 1 : 0;
     if (this.endTravel >= 2) this.atEnd = false;
   }
-  /** Opened: a report at the end that changed nothing (every mounted row
-   * measured, the extent as it was before them), nothing owed or corrected. */
-  settleStart(extent) {
+  /** Opened: a report that shows the port at rest at its end, its rows there (each displayed mounted row measured;
+   * one not displayed takes no room and is reported no size; none mounted passes, as fixed content taller than the
+   * window leaves no data row in it), no window fill pending, nothing owed or corrected. The report that
+   * measures the last row opens a list already at its end, as a short list is (start.rs `settle_start`). */
+  settleStart() {
     const g = this.geometry;
-    if (g && this.atEnd && (this.index.len || this.fixed) && !this.pending && !this.correction && Math.abs(this.index.total - extent) < 0.01 && this.mounted.every(m => this.index.measured(m.key))
+    if (g && g.port_main > 0 && this.atEnd && (this.index.len || this.fixed) && !this.pending && !this.animating && !this.correction
+      && this.mounted.every(m => m.undisplayed || this.index.measured(m.key))
       && this.index.maxOffset(g.port_main) - g.offset < END_SLACK) this.atEnd = false;
   }
   restore(a) {
@@ -640,10 +681,9 @@ class Collection {
   }
   reposition(m, p) { m.position = p; writeItem(m.item.n, this.items[p]); write(m.index.n, p); }
   settle(m) {
-    const count = this.index.len;
-    if (m.published[0] !== m.position || m.published[1] !== count) {
-      m.wrapper.setAttribute("aria-posinset", m.position + 1); m.wrapper.setAttribute("aria-setsize", count);
-      m.published = [m.position, count];
+    const count = this.index.len, position = m.position + 1, published = m.wrapper.$listPosition;
+    if (published?.[0] !== position || published[1] !== count) {
+      m.wrapper.$listPosition = [position, count]; syncVirtualRow(m.wrapper, this.el);
     }
     const t = this.index.token(m.key);
     if (t !== m.token) { m.token = t; m.epoch = ++this.nextEpoch; }
@@ -652,9 +692,12 @@ class Collection {
   createRow(p, key) {
     // A rendered page's row is adopted where it stands, so what a reader
     // pressed before the runtime ran is still in the document (LLP 1048.001 D5).
-    const served = this.served?.get(key);
-    if (served) this.served.delete(key);
+    const duplicate = this.dups.get(p) ?? 0;
+    const servedKey = servedKeyText(this.keys[p], duplicate), served = this.served?.get(servedKey);
+    if (served) this.served.delete(servedKey);
     const w = served ?? document.createElement("div");
+    w.$parent = this.el;
+    if (served) adoptVirtualRowPosition(w);
     w.$exactTree = true;
     w.style.cssText = WRAP[this.axis];
     // LLP 1055 D13: bootstrap rows wait for the first port report too.
@@ -662,12 +705,12 @@ class Collection {
       const g = this.geometry, offset = this.viewOffset ?? g?.offset, start = this.index.prefix(p), size = this.index.h[p];
       if (!g || !(start < offset + g.port_main && start + size > offset)) w.setAttribute("data-exact-await-view", "");
     }
-    w.setAttribute("role", "listitem");
-    w.setAttribute("data-listitemkey", key);
+    if (!served) w.setAttribute("data-listitemkey", servedKey);
+    w.$listItemKey = key;
     const position = sig(p);
     // Retain position dependencies after unmount because the size index keeps those measurements
     const index = Object.assign(() => { this.positionDependentKeys.add(key); return position(); }, { n: position.n });
-    const m = { key, position: p, wrapper: w, item: sig(this.items[p]), index, published: [-1, -1], inner: [], list: this };
+    const m = { key, position: p, wrapper: w, item: sig(this.items[p]), index, inner: [], list: this };
     // The row's scope names its row, for a list inside it (at any time).
     const build = () => scope(() => {
       owner().$row = m;
@@ -685,7 +728,7 @@ class Collection {
     }
     m.view = viewId(w); w.dataset.view = m.view;
     m.root = w.firstElementChild ? viewId(w.firstElementChild) : m.view;
-    if (this.dups.get(p)) journal.push(`list: a key repeats; this row is ${key}`);
+    if (duplicate) journal.push(`list: a key repeats; this row is ${key}`);
     this.adoptNested(m);
     return m;
   }
@@ -695,7 +738,7 @@ class Collection {
   retire(m, left) {
     end(m.s);
     if (!(left && exitView(m.wrapper, m.wrapper.firstElementChild))) m.wrapper.remove();
-    Views.delete(m.view); Views.delete(m.root);
+    Views.delete(m.view); Views.delete(m.root); m.wrapper.$parent = null;
   }
   revealAt(offset, port) {
     if (!this.o.animations) return;
@@ -729,33 +772,43 @@ class Collection {
     }
     return true;
   }
+  makeSpacer() {
+    const el = document.createElement("div");
+    el.$exactTree = true;
+    el.setAttribute("aria-hidden", "true");
+    el.setAttribute("data-exact-list-spacer", "");
+    el.style.cssText = SPACER[this.axis];
+    return { el, size: null };
+  }
   emit() {
     this.syncFixedAX();
+    syncSlack(this);
     const kids = [];
-    let cursor = 0, n = 0;
+    let cursor = 0, n = 0, usedLead = false, usedTrail = false;
     for (let i = 0; i <= this.mounted.length; i++) {
       const p = i < this.mounted.length ? this.mounted[i].position : this.index.len;
       const skipped = this.index.prefix(p) - this.index.prefix(cursor);
       if (skipped > 0) {
         // The rows' extents count a gap after each; the list lays its own out after the spacer (views.rs).
         const gap = Math.max(0, skipped - this.gap);
-        let s = this.spacers[n];
-        if (!s) { const el = document.createElement("div"); el.$exactTree = true; el.setAttribute("aria-hidden", "true"); el.setAttribute("data-exact-list-spacer", ""); el.style.cssText = SPACER[this.axis]; s = this.spacers[n] = { el, size: null }; }
+        // Key spacers by role (leading, between, trailing) so dropping one never moves the other across all rows.
+        let s;
+        if (i === 0) { s = this.leadSpacer ??= this.makeSpacer(); usedLead = true; }
+        else if (i === this.mounted.length) { s = this.trailSpacer ??= this.makeSpacer(); usedTrail = true; }
+        else { s = this.spacers[n] ??= this.makeSpacer(); n++; }
         if (s.size !== gap) { s.el.style.setProperty(MAIN[this.axis], num(gap) + "px"); s.size = gap; }
-        kids.push(s.el); n++;
+        kids.push(s.el);
       }
       if (i < this.mounted.length) { kids.push(this.mounted[i].wrapper); cursor = p + 1; }
     }
+    if (!usedLead && this.leadSpacer) { this.leadSpacer.el.remove(); this.leadSpacer = null; }
+    if (!usedTrail && this.trailSpacer) { this.trailSpacer.el.remove(); this.trailSpacer = null; }
     for (const s of this.spacers.splice(n)) s.el.remove();
     if (kids.length === this.children.length && kids.every((k, i) => k === this.children[i])) return;
-    // In place, as glue.js's `children` op: kept rows keep their elements.
+    // In place, keeping surviving rows stationary (LIS) and leaving `data-exiting` nodes untouched.
     const el = this.el;
-    // A leaving row stays where it was until its animation ends (moving it would cancel it).
-    const limit = this.fixed?.b ?? null;
-    const past = n => { while (n && n !== limit && n.hasAttribute?.("data-exiting")) n = n.nextSibling; return n; };
-    let at = past(this.fixed ? this.fixed.a.nextSibling : el.firstChild);
-    for (const k of kids) { if (k === at) { at = past(at.nextSibling); continue; } el.insertBefore(k, at); }
-    while (at && at !== limit) { const next = past(at.nextSibling); at.remove(); at = next; }
+    const start = this.fixed ? this.fixed.a.nextSibling : (this.slackSpacer ? this.slackSpacer.el.nextSibling : el.firstChild);
+    reconcileChildren(el, kids, start, this.fixed?.b ?? null);
     this.children = kids;
   }
   // ------------------------------------------------ nesting (nest.rs)
@@ -898,7 +951,7 @@ class Collection {
     if (this.preview && this.geometry.interaction_view !== f.interaction_view) this.losePreviewPin();
     if (!this.dims(f)) fill.limit = null;
     if (fill.ancestorMoving) fill.limit = 0;
-    const previous = this.snapshot();
+    const previous = this.snapshot(), prevSlack = this.slackSpacer?.size ?? 0;
     this.scrolling = !!fill.scrolling;
     this.followIntoView(fill);
     // A request that waited lands in the report that ends its wait (into_view.rs, mod.rs `feedback`)
@@ -916,7 +969,6 @@ class Collection {
     }
     const height = this.geometry ? this.geometry.port_main : f.port_main;
     this.leaveEndIfMoved(fill.velocity ?? 0);
-    const extent = this.index.total;
     // The rows this report measures for the first time, as `measure` takes them (mod.rs `first_measured`)
     const firstMeasured = changedWidth ? [] : measurements.flatMap(r => {
       const m = this.fixedSide(r.view) < 0 ? this.mounted[byView.get(r.view)] : undefined, key = m && this.index.order[m.position];
@@ -926,7 +978,7 @@ class Collection {
     [this.index.leading, this.index.trailing] = padding;
     this.geometry = { ...f, measurements: [] };
     this.correction = null;
-    if (changedWidth) this.invalidateEstimates();
+    if (changedWidth) { this.index.recalled.clear(); this.invalidateEstimates(); }
     for (const r of measurements) if (!changedWidth || this.fixedSide(r.view) >= 0) this.measure(byView, r);
     if (this.preview) this.checkPreviewHeight();
     this.restore(anchor);
@@ -936,10 +988,11 @@ class Collection {
     if (doneNested) doneNested();
     // A nested request whose outer part was admitted: the inner list in its row begins the rest (into_view.rs `begin_inner`).
     if (landing && this.target?.inner) { const inner = this.target.inner; this.target.inner = null; inner(); }
-    this.settleStart(extent);
+    this.settleStart();
     const now = this.snapshot();
     now.scrollSequence = previous.scrollSequence;
-    const changed = paddingChanged || JSON.stringify(previous) !== JSON.stringify(now);
+    const slackChanged = Math.abs((this.slackSpacer?.size ?? 0) - prevSlack) > 0.01;
+    const changed = paddingChanged || slackChanged || JSON.stringify(previous) !== JSON.stringify(now);
     if (changed) this.revision++;
     return [changed, this.edge(fill.velocity ?? 0)];
   }
@@ -965,7 +1018,7 @@ class Collection {
       const m = this.mounted[byView.get(r.view)], key = this.index.order[m.position];
       return this.index.token(key) === m.token && !(noise(this.index, key, m.position, r.size) && (r.size === 0) === this.zeros.has(key));
     };
-    if (f.measurements.some(remeasures) || this.restoredAt || this.atEnd || (this.target && !(this.scrolling && fill.scrolling && !fill.gesture)) || this.pending || this.correction || !this.dims(f)) return undefined;
+    if (f.measurements.some(remeasures) || this.restoredAt || this.atEnd || (this.target && !(this.scrolling && fill.scrolling && !fill.gesture)) || this.pending || this.correction || !this.dims(f) || Math.abs((this.slackSpacer?.size ?? 0) - underflowSlack(this)) > 0.01) return undefined;
     const a = this.index.anchor(f.offset, g.port_main, this.followEnd);
     if (!atTarget(a, this.index.restoreAnchor(a, g.port_main), f.offset, this.endSent)) return undefined;
     const pins = this.pins();
@@ -1004,9 +1057,9 @@ class Collection {
     return this.axis === "y" ? [n(cs.scrollPaddingTop), n(cs.scrollPaddingBottom)] : [n(cs.scrollPaddingLeft), n(cs.scrollPaddingRight)];
   }
   // Within the port less its scroll-padding (into_view.rs `aligned`), down to the padding before the first row.
-  aligned(p, align, current, offset) {
+  aligned(p, align, current, offset, margins) {
     if (offset != null) return Math.min(Math.max(this.index.prefix(p) + offset, -this.index.leading), this.index.maxOffset(this.geometry?.port_main ?? 0));
-    const [before, gapless] = this.margins(p), after = gapless + this.gap;
+    const [before, gapless] = margins ?? this.margins(p), after = gapless + this.gap;
     const start = this.index.prefix(p) + before, size = Math.max(0, this.index.h[p] - before - after), port = this.geometry?.port_main ?? 0;
     const [i0, i1] = this.scrollPadding(), low = i0, high = Math.max(i0, port - i1), view = high - low;
     const at = align === "start" ? start - low : align === "center" ? start + size / 2 - (low + high) / 2 : align === "end" ? start + size - high
@@ -1041,7 +1094,8 @@ class Collection {
       if (this.correction && this.correction.from == null) this.correction = null;
       this.revision++; return;
     }
-    const offset = this.aligned(p, align, g ? g.offset : this.startOffset, within);
+    const margins = this.target.margins = within == null ? this.margins(p) : [0, 0];
+    const offset = this.aligned(p, align, g ? g.offset : this.startOffset, within, margins);
     if (g) { g.offset = offset; this.correction = { scrollSequence: g.scroll_sequence, offset, smooth }; }
     else { this.startOffset = Math.max(0, offset); this.correction = { scrollSequence: 0, offset }; }
     this.target.moved = true;
@@ -1076,14 +1130,16 @@ class Collection {
     if (this.requestWaits()) return;
     // The wait over, it is admitted, a move whether or not a correction follows (into_view.rs `settle_target`)
     if (landing) t.moved = true;
-    const desired = this.aligned(p, t.align, at, t.offset);
-    if (Math.abs(desired - at) <= 0.5) {
+    const margins = t.offset == null ? this.margins(p) : [0, 0];
+    const desired = this.aligned(p, t.align, at, t.offset, margins);
+    // Send a newly mounted row's border-box offset before allowing host rounding.
+    if (desired === at || (margins[0] === (t.margins?.[0] ?? 0) && margins[1] === (t.margins?.[1] ?? 0) && Math.abs(desired - at) <= 0.5)) {
       // Not while the host animates there: it reports where the animation is headed (LLP 1070.000 §11).
       t.aligned = this.alignmentMeasured(p) && !this.animating ? t.aligned + 1 : 0;
       if (t.aligned >= 2) this.end("done");
       return;
     }
-    t.aligned = 0;
+    t.aligned = 0; t.margins = margins;
     if (t.reports >= 6) return this.end("unconverged");
     g.offset = desired;
     this.correction = { scrollSequence: g.scroll_sequence, offset: desired, smooth: t.smooth };
@@ -1149,7 +1205,7 @@ class Collection {
       }
       if (this.edgeArmed[0]) this.startAsked = false;
     }
-    const ready = [0, 1].map(i => reached[i] && this.edgeArmed[i] && !!this.edges[i]);
+    const ready = [0, 1].map(i => reached[i] && this.edgeArmed[i] && !!this.edges[i] && !(i === 0 && this.atEnd));
     const i = ready.indexOf(true);
     if (i < 0) return null;
     this.disarm(i);
@@ -1161,6 +1217,8 @@ class Collection {
 /** A virtualized `list`'s rows: `o` carries the key and row builders, the
  * edges' handlers, and what the runner reads when the list is created. */
 export function vl(el, subject, key, row, o) {
+  Hooks.virtualRowChanged = (el, name) => syncVirtualRowsFor(el, name, Lists);
+  Hooks.virtualListsIn = frag => watchVirtualLists(frag, Lists);
   if (o.animations && !document.getElementById("exact-animation-view")) {
     const style = document.head.appendChild(document.createElement("style"));
     style.id = "exact-animation-view";
@@ -1171,6 +1229,17 @@ export function vl(el, subject, key, row, o) {
   let outer = null;
   for (let s = own; s && !outer; s = s.up) outer = s.$row;
   const c = new Collection(el, { ...o, key, row, inRow: !!outer }, own);
+  c.sharedSpec = () => (runtime.sharedRegions ? (o.sh ?? 0) : 1);
+  runtime.listsShared ??= scrollIds => {
+    const out = [];
+    const nested = scrollIds?.includes('*');
+    for (const list of Lists.values()) {
+      if (!list.o.opaque && !(scrollIds?.length && (nested || scrollIds.includes(list.el.id)))) continue;
+      const sh = list.sharedSpec();
+      if (sh) out.push(sh);
+    }
+    return out;
+  };
   if (outer) { outer.inner.push(c); c.up = outer.list; c.site = o.site + "/" + outer.inner.length; }
   Lists.set(c.view, c);
   el.$list = c;
@@ -1180,26 +1249,27 @@ export function vl(el, subject, key, row, o) {
   // take) leaves at that window's `emit`.
   if (adopting()) {
     c.served = new Map();
-    for (const n of el.children) { const k = n.getAttribute("data-listitemkey"); if (k !== null && n.getAttribute("role") === "listitem") c.served.set(k, n); }
+    for (const n of el.children) { const k = n.getAttribute("data-listitemkey"); if (k !== null) c.served.set(k, n); }
   } else while (el.firstChild) el.firstChild.remove();
   if (o.fixed) {
-    const a = document.createComment(''), b = document.createComment('');
-    o.fixed[0](el);
+    let a, b; o.fixed[0](el);
     if (adopting()) {
-      let at = el.$n === undefined ? el.firstChild : el.$n;
-      el.insertBefore(a, at);
-      while (at && (at.hasAttribute?.('data-listitemkey') || at.hasAttribute?.('data-exact-list-spacer'))) at = at.nextSibling;
-      el.insertBefore(b, at); el.$n = at;
-    } else el.append(a, b);
-    o.fixed[1](el); c.fixed = { a, b };
+      // Each anchor is the served comment where it goes, or one made there for a page served without.
+      const anchor = at => at?.nodeType === 8 ? [at, at.nextSibling] : [el.insertBefore(document.createComment(''), at), at];
+      let at; [a, at] = anchor(el.$n === undefined ? el.firstChild : el.$n);
+      while (at && (at.hasAttribute?.('data-listitemkey') || at.hasAttribute?.('data-exact-list-spacer') || at.hasAttribute?.('data-exact-list-slack'))) at = at.nextSibling;
+      [b, at] = anchor(at); el.$n = at;
+    } else el.append(a = document.createComment(''), b = document.createComment(''));
+    o.fixed[1](el); c.fixed = { a, b, views: [reserveViewId(), reserveViewId()] };
   }
   el.$n = null;
   el.$jump = (name, at) => { if (el[name] !== at) (jumps ??= []).push([c.view, at, name]); };
   onEnd(() => { Lists.delete(c.view); SelectionLists.delete(el); });
   let first = true, previousInputs;
   if (o.follow) effect(() => { c.followEnd = !!o.follow(); });
+  if (typeof o.alignEnd === "function") effect(() => { c.alignEnd = !o.x && !!o.alignEnd(); if (!first) untracked(() => syncSlack(c)); });
   // A computed estimate or gap is read again as it changes.
-  effect(() => { const e = read(o.est), g = read(o.gap); if (!first) untracked(() => c.resize(e, g)); });
+  effect(() => { const e = read(o.est), g = read(o.gap); if (!first) untracked(() => c.resize(e, g)); }).$listPlan = () => ({ arrives: c.sharedSpec() });
   // A changed set mounts its rows and lets the others go after the commit,
   // in the update's pass when the data changed too (mod.rs `update_data`).
   if (o.keep) effect(() => {
@@ -1207,20 +1277,56 @@ export function vl(el, subject, key, row, o) {
     if (keys.join("\0") === c.keepKeys.join("\0")) return;
     c.keepKeys = keys;
     if (!first) Remount.add(c);
-  });
+  }).$listPlan = () => ({ arrives: c.sharedSpec() });
   // The keys are read here, so a key's other inputs rerun the update too.
-  effect(() => {
-    const items = subject(), inputs = o.inputs?.() ?? [], idents = [], dups = new Map(), unique = new Set();
+  const rowsFx = effect(() => {
+    const items = subject(), inputs = o.inputs?.() ?? [], idents = [], keys = [], dups = new Map(), unique = new Set();
     items.forEach((item, i) => {
-      const [id, d] = collectionKey(key(() => item, () => i), unique);
+      const value = key(() => item, () => i);
+      const [id, d] = collectionKey(value, unique);
       unique.add(id);
       if (d) dups.set(i, d);
       idents.push(id);
+      keys.push(value);
     });
     const bodyChanged = first || !eq(inputs, previousInputs);
     previousInputs = inputs;
-    untracked(() => { c.update(items, [idents, dups], bodyChanged); first = false; c.served = null; });
-  }).$listRows = true;
+    untracked(() => { c.update(items, [idents, keys, dups], bodyChanged); first = false; c.served = null; });
+  });
+  rowsFx.$listRows = true;
+  rowsFx.$listPlan = () => {
+    const sh = c.sharedSpec();
+    if (!sh) return {};
+    try {
+      return untracked(() => {
+        const items = subject(), next = new Map(), unique = new Set();
+        items.forEach((item, i) => {
+          const [id] = collectionKey(key(() => item, () => i), unique);
+          unique.add(id);
+          next.set(id, [item, i]);
+        });
+        const ranges = [], scopes = [], mountedKeys = new Set();
+        for (const m of c.mounted) {
+          mountedKeys.add(m.key);
+          const entry = next.get(m.key);
+          if (!entry) {
+            if (m.wrapper?.parentNode) ranges.push([m.wrapper, m.wrapper, true, false]);
+            if (m.s) scopes.push(m.s);
+          } else {
+            catchUp(() => {
+              if (!Object.is(m.item.n.v, entry[0])) writeItem(m.item.n, entry[0]);
+              if (m.index.n.v !== entry[1]) write(m.index.n, entry[1]);
+            });
+          }
+        }
+        let adds = false;
+        for (const id of next.keys()) if (!mountedKeys.has(id)) { adds = true; break; }
+        return { ranges, scopes, arrives: adds ? sh : 0 };
+      });
+    } catch {
+      return { trapped: true };
+    }
+  };
   load();
 }
 let jumps = null;
@@ -1314,7 +1420,7 @@ Before.push(() => {
 });
 After.push(() => {
   for (const c of Lists.values()) {
-    if (c.bodyDirty) { c.update(c.items, [c.idents, c.dups], true); }
+    if (c.bodyDirty) { c.update(c.items, [c.idents, c.keys, c.dups], true); }
   }
   remount(); release(); wake(); publish();
   Selection?.after();
@@ -1324,9 +1430,10 @@ export function load() {
   runtime.collectionScrollPending = () => Controller?.scrollPending() ?? false;
   inflight.n++;
   loadOnce(loads, "Loading", () => new Promise(r => requestAnimationFrame(() => r())).then(() => Promise.all([import("./collection-glue.js"), import("./list-selection.js"), import("./list-text.js")])).then(([{ collectionController }, , { listText, useRuntime }]) => {
-    useRuntime({ scope, end, untracked });
+    useRuntime({ scope, end, untracked, probe: !globalThis.__exactProduction ? probe : undefined, EvaluationTrap: globalThis.__exactCommitTraps !== false ? EvaluationTrap : null });
     Controller = collectionController({ root: document.getElementById("exact-root"), views: Views, report, agent: clock.agent, settled() {} });
     Selection = globalThis.exact.installListSelection({ root: document.getElementById("exact-root"), lists: SelectionLists,
+      rowKey: el => el.$listItemKey ?? null,
       index: (el, key) => SelectionLists.get(el)?.index.pos.get(key) ?? 0xffffffff,
       text: (el, a, b) => listText(SelectionLists.get(el), a, b) });
     Published = "";

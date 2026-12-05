@@ -194,7 +194,12 @@ fn check(engine: &str, report: &serde_json::Value) {
         "{engine}: {report}"
     );
     assert_eq!(
-        report["rustDoc"], "compressImage: needs app:/ paths",
+        report["rustDoc"], "denied: fs.compressImage doc:/1/in.jpg: needs `fs.read doc:/`",
+        "{engine}: {report}"
+    );
+    assert_eq!(
+        report["rustToDoc"],
+        "compressImage: needs an app:/ destination and an app:/ or doc: source",
         "{engine}: {report}"
     );
 }
@@ -269,7 +274,7 @@ fn transformed(engine: &str, realm: &str, t: &serde_json::Value) {
 
 const PROBE: &str = r#"
 import { Cdp } from './scripts/agent.mjs';
-import { chromium } from './scripts/agent-launch.mjs';
+import { chromium, webkitHome } from './scripts/agent-launch.mjs';
 const { executable: browserExecutable, unavailable: browserMissing } = chromium();
 if (browserMissing) { console.log(`missing chrome: ${browserMissing}`); process.exit(0); }
 import { webHostFiles } from './scripts/app.mjs';
@@ -459,11 +464,13 @@ const expression = `(async () => {
     const rustPng = decode(await requests.run(JSON.stringify({ version: 1, op: 'fs.compressImage', args: { path: 'app:/tmp/in.jpg', destination: 'app:/data/rust.png', maxDimension: 32, maxBytes: 2000000, type: 'image/png' } })));
     const rustNull = decode(await requests.run(JSON.stringify({ version: 1, op: 'fs.compressImage', args: { path: 'app:/tmp/in.jpg', destination: 'app:/data/rust-null.jpg', maxDimension: 32, maxBytes: 2000000, type: null } })));
     const rustQuality = decode(await requests.run(JSON.stringify({ version: 1, op: 'fs.compressImage', args: { path: 'app:/tmp/in.jpg', destination: 'app:/data/rust-q.jpg', maxDimension: 32, maxBytes: null, quality: 0.5 } })));
+    // A document may be the source, under its own grant (LLP 1069.002 A1.13), and never the destination
     const rustDoc = decode(await requests.run(JSON.stringify({ version: 1, op: 'fs.compressImage', args: { path: 'doc:/1/in.jpg', destination: 'app:/data/x.jpg', maxDimension: 32, maxBytes: 2000000 } })));
+    const rustToDoc = decode(await requests.run(JSON.stringify({ version: 1, op: 'fs.compressImage', args: { path: 'app:/data/in.jpg', destination: 'doc:/1/x.jpg', maxDimension: 32, maxBytes: 2000000 } })));
     const turned = decode(await requests.run(JSON.stringify({ version: 1, op: 'fs.transformImage', args: { path: 'app:/tmp/in.jpg', destination: 'app:/data/rust-turned', rotate: 90 } })));
     const { size, ...rustTransform } = turned;
     requests.dispose();
-    return JSON.stringify({ page, worker: reply.ok, rust: rust.error ? rust : { path: rust.path, type: rust.type, width: rust.width, height: rust.height, sized: rust.size > 0 }, rustDenied: rustDenied.error, rustDoc: rustDoc.error, rustPng: rustPng.error ?? rustPng.type, rustNull: rustNull.error ?? rustNull.type,
+    return JSON.stringify({ page, worker: reply.ok, rust: rust.error ? rust : { path: rust.path, type: rust.type, width: rust.width, height: rust.height, sized: rust.size > 0 }, rustDenied: rustDenied.error, rustDoc: rustDoc.error, rustToDoc: rustToDoc.error, rustPng: rustPng.error ?? rustPng.type, rustNull: rustNull.error ?? rustNull.type,
       rustQuality: rustQuality.error ?? [rustQuality.type, rustQuality.width],
       rustTransform: turned.error ? turned : { ...rustTransform, sized: size > 0 } });
   })()`;
@@ -494,13 +501,13 @@ try {
     // in IndexedDB, which a picked entry is (LLP 1069.002 D5).
     const dir = mkdtempSync(resolve(tmpdir(), `exact-compress-${name}-`));
     let context;
-    try { context = await playwright[name].launchPersistentContext(dir); }
+    try { context = await playwright[name].launchPersistentContext(dir, name === 'webkit' ? webkitHome(dir) : {}); }
     catch (error) { reports[name] = { unavailable: String(error.message).split('\n')[0] }; rmSync(dir, { recursive: true, force: true }); continue; }
     try {
       const page = context.pages()[0] ?? await context.newPage();
       await page.goto(origin + '/');
       reports[name] = JSON.parse(await page.evaluate(expression));
-    } finally { await context.close(); rmSync(dir, { recursive: true, force: true }); }
+    } finally { try { await context.close(); } finally { rmSync(dir, { recursive: true, force: true }); } }
   }
 } finally {
   server.closeAllConnections(); server.close();

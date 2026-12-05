@@ -48,6 +48,12 @@ pub mod vnc;
 mod vnc_auth;
 #[cfg(target_os = "linux")]
 mod window;
+#[cfg(all(test, unix, not(any(target_os = "linux", target_os = "android"))))]
+#[path = "window/spec.rs"]
+mod window_spec;
+#[cfg(all(test, unix, not(any(target_os = "linux", target_os = "android"))))]
+#[path = "window/tray_wire.rs"]
+mod window_tray_wire;
 
 use exact_painted::app::{print_baked_receipt, row_reuse_from_env, Config};
 use exact_painted::content_region::ContentRegionRegistration;
@@ -68,8 +74,9 @@ pub fn run<D: DataSource + Default>(baked: &[u8], compat: &str) -> i32 {
 
 /// [`run`] with the app's hatches (LLP 1075.003.000.001 §5): `H` is the one
 /// type its `modules/linux` names, and `words` the hatch words `app.json`
-/// gives this platform. Nothing of `H` is made before the first frame is
-/// presented.
+/// gives this platform. The host constructs `H` after the first frame is
+/// presented, or after it is painted offscreen for a hidden `keepRunning`
+/// Wayland window (LLP 1133.025 D6).
 pub fn run_with_hatches<D: DataSource + Default, H: exact_painted::Hatches>(
     baked: &[u8],
     compat: &str,
@@ -131,6 +138,7 @@ fn run_composed_with<D: DataSource + Default>(
     }
     let started = Instant::now();
     let mut config = Config::from_env(baked, compat);
+    config.read_linux_launch();
     config.content_region = region;
     config.hatches = composed.hatches;
     config.packages = composed.packages;

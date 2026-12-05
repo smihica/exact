@@ -138,6 +138,9 @@ fn named(e: &StyleValueError, v: &exact_kernel::StyleValue) -> Option<&'static s
             exact_kernel::style::FontFeatures::check(t).err()
         }
         StyleValueError::BadCornerShape { .. } => exact_kernel::corner::CornerShape::check(t).err(),
+        StyleValueError::BadLiftShape { .. } => {
+            exact_kernel::clip::LiftShape::check(t).err().flatten()
+        }
         StyleValueError::BadColor { .. } => exact_color::refusal(t),
         StyleValueError::BadMaskImage { .. } => {
             exact_kernel::gradient::BackgroundImage::check_mask(t).err()
@@ -164,6 +167,7 @@ pub(crate) fn describe(e: &StyleValueError) -> String {
         StyleValueError::BadColor { .. } => "a color is a CSS colour: hex, `rgb()`, `hsl()`, `hwb()`, a named colour, `transparent`, or one in its own space: `color(display-p3 1 0 0)`, `oklch()`, `oklab()`, `lab()`, `lch()` (LLP 1100) — `light-dark(a, b)` of two, a role (`\"-exact-secondary-label\"`, `\"CanvasText\"`: LLP 1095, LLP 1081), or `-exact-platform-color(ios <name>Color, …, <fallback>)` written whole as a string literal".into(),
         StyleValueError::BadShapeOutside { .. } => "expected none, circle(), ellipse(), inset() with one round radius, or polygon() with at most 64 vertices; lengths are points/px or percentages".into(),
         StyleValueError::BadClipPath { .. } => "expected none, polygon(), inset() with optional round radii, circle(), ellipse() (px or %), path() with valid SVG path data in CSS pixels, or url(#id) on an SVG element".into(),
+        StyleValueError::BadLiftShape { .. } => "expected auto, or one of `clip-path`'s shapes: inset() with optional round radii, circle(), ellipse(), polygon() (px or %), or path() with SVG path data in CSS pixels".into(),
         StyleValueError::BadAspectRatio { .. } => "expected auto, a ratio (`16 / 9`, or a number), or both (`auto 4 / 3`); numbers are nonnegative".into(),
         StyleValueError::BadAspectFit { .. } => "expected none or a positive ratio, width over height (`16 / 9`, or a number); both numbers and their quotient finite and above zero".into(),
         StyleValueError::BadBackgroundImage { .. } => "expected none, or up to four of linear-gradient(…), radial-gradient(…) and conic-gradient(…)".into(),
@@ -176,6 +180,7 @@ pub(crate) fn describe(e: &StyleValueError) -> String {
         StyleValueError::BadAnimationTimeline { .. } => "expected auto, none, a `--name`, `scroll([nearest | root | self] [block | inline | x | y])` or `view([axis] [inset])`".into(),
         StyleValueError::BadAnimationRange { .. } => "expected normal, or one or two distinct ends, each normal, a length or percentage, or a range name (cover, contain, entry, exit, entry-crossing, exit-crossing) with an optional length or percentage (`0px 300px`, `entry 20% cover 50%`)".into(),
         StyleValueError::BadPositionTryFallbacks { .. } => "expected none, or comma-separated attempts, each one to three of flip-block, flip-inline and flip-start, applied in order; flip-x, flip-y and named rules are not implemented".into(),
+        StyleValueError::BadAnchorInset { .. } => "anchor() must be written directly as a literal inset on the element".into(),
         StyleValueError::BadTimelineScope { .. } => "expected none, all, or `--name`s separated by commas".into(),
         StyleValueError::BadSafeAreaProperties { .. } => "expected `--name: <length>` declarations: a length in px, rem, a percentage, a viewport unit, env(), var(), or calc(), min(), max() or clamp() of these, a container unit (cqw, cqh, cqi, cqb, cqmin, cqmax) not yet; a name is `--` and an identifier that does not start `--exact-`".into(),
         StyleValueError::BadTimelineName { .. } => "expected none or one `--name`".into(),
@@ -191,13 +196,14 @@ pub(crate) fn describe(e: &StyleValueError) -> String {
         StyleValueError::BadTransformOrigin { .. } => "`transform-origin` is one or two of left, center, right, top, bottom, a length or a percentage".into(),
         StyleValueError::BadAnimation { .. } => "not a CSS `animation` shorthand: `<name> <duration> [<easing>] [<delay>] [<count>|infinite] [<direction>] [<fill-mode>] [<play-state>]`".into(),
         StyleValueError::Unsupported { .. } => "this row has no dynamic form".into(),
-        StyleValueError::BadGridTracks { .. } => "expected at most 10,000 CSS grid tracks the kernel can lay out: px, rem, %, fr, auto, min-content, max-content, calc()/min()/max()/clamp() over px, rem and %, fit-content(px or %), minmax(), repeat() (including auto-fill/auto-fit), and named lines; a length token (`var(--name)`, or its name) with one value in every app mode is its value; env() is not a track".into(),
+        StyleValueError::BadGridTracks { .. } => "expected at most 10,000 CSS grid tracks the kernel can lay out: px, rem, viewport units, %, fr, auto, min-content, max-content, calc()/min()/max()/clamp() over px, rem, viewport units and %, fit-content(px or %), minmax(), repeat() (including auto-fill/auto-fit), and named lines; a length token (`var(--name)`, or its name) with one value in every app mode is its value; env() and container units are not tracks".into(),
         StyleValueError::BadGridPlacement { .. } => "expected `auto`, a nonzero or named line through 10,000, or `span N` through 10,000, optionally followed by `/` and a second line".into(),
         StyleValueError::BadTextStroke { reason, .. } => (*reason).into(),
         StyleValueError::BadSymbolPalette { .. } => "expected none, or one to three colours".into(),
         StyleValueError::BadRotateAxis { .. } => "expected an angle, and optionally an axis: `x`, `y`, `z` or three numbers".into(),
-        StyleValueError::BadBoxShadow { .. } => "expected none, or shadows separated by commas: `inset? <x> <y> [<blur> [<spread>]] <colour>`".into(),
+        StyleValueError::BadBoxShadow { .. } => "expected none, or shadows separated by commas: `inset? <x> <y> [<blur> [<spread>]] [<colour>|currentcolor]`".into(),
         StyleValueError::BadBackdropFilter { reason, .. } => (*reason).into(),
+        StyleValueError::BadTextDecorationThickness { .. } => "expected `auto`, `from-font`, a non-negative length (`2px`, `0.1em`), or a non-negative percentage (`12%`)".into(),
     }
 }
 /// Whether these rows are one of CSS's `<value>{1,4}` box shorthands or
@@ -220,9 +226,8 @@ fn scheme_colour(a: &Attr, rows: &[StyleId]) -> Result<(), LowerError> {
     fn reads_scheme(e: &Expr) -> bool {
         match e {
             Expr::Member(_, field, _) if field == "prefersColorScheme" => true,
-            Expr::Member(inner, _, _) | Expr::Unary(_, inner, _) | Expr::Some(inner, _) => {
-                reads_scheme(inner)
-            }
+            Expr::Member(inner, _, _) => reads_scheme(inner),
+            Expr::Unary(_, inner, _) | Expr::Some(inner, _) => reads_scheme(inner),
             Expr::Binary(_, l, r, _) => reads_scheme(l) || reads_scheme(r),
             Expr::Ternary(c, y, n, _) => reads_scheme(c) || reads_scheme(y) || reads_scheme(n),
             Expr::Call(_, args, _) => args.iter().any(reads_scheme),
@@ -354,6 +359,28 @@ pub(crate) fn check_style_value(
     scope: &Scope,
     shapes: &Shapes,
 ) -> Result<(), LowerError> {
+    check_style_inner(a, rows, ty, fonts, scope, shapes, || false)
+}
+pub(crate) fn check_whole_style_value(
+    a: &Attr,
+    rows: &[StyleId],
+    ty: &Ty,
+    fonts: &[FontUse],
+    scope: &Scope,
+    shapes: &Shapes,
+    is_whole: impl FnOnce() -> bool,
+) -> Result<(), LowerError> {
+    check_style_inner(a, rows, ty, fonts, scope, shapes, is_whole)
+}
+fn check_style_inner(
+    a: &Attr,
+    rows: &[StyleId],
+    ty: &Ty,
+    fonts: &[FontUse],
+    scope: &Scope,
+    shapes: &Shapes,
+    is_whole: impl FnOnce() -> bool,
+) -> Result<(), LowerError> {
     // The compiler checks every row's grammar (LLP 1053.000 §2).
     exact_kernel::style::link_all();
     if rows.contains(&StyleId::PressTranslate) {
@@ -361,7 +388,7 @@ pub(crate) fn check_style_value(
         for leaf in leaves.filter(|v| matches!(v, Expr::Str(..))) {
             let mut literal = a.clone();
             literal.value = leaf.clone();
-            style_value(&literal, rows, ty, fonts, scope, shapes)?;
+            style_value(&literal, rows, ty, fonts, scope, shapes, &mut false)?;
         }
     }
     if let Some(error) = numeric_template_error(a, scope, shapes, || {
@@ -385,11 +412,18 @@ pub(crate) fn check_style_value(
             Expr::Number(..) => Ty::Number,
             _ => Ty::String,
         };
-        style_value(alt, rows, &ty, fonts, scope, shapes)
+        style_value(alt, rows, &ty, fonts, scope, shapes, &mut false)
     })?;
     // A name the design lacks, or a colour token in another row (LLP 1121 D3).
-    style_value(a, rows, ty, fonts, scope, shapes)
-        .map_err(|e| crate::theme::token_error(a, rows, e))
+    let mut whole_grammar = false;
+    style_value(a, rows, ty, fonts, scope, shapes, &mut whole_grammar).map_err(|e| {
+        let e = crate::theme::token_error(a, rows, e);
+        if whole_grammar && is_whole() {
+            crate::theme::whole_token_error(a, rows, e)
+        } else {
+            e
+        }
+    })
 }
 fn style_value(
     a: &Attr,
@@ -398,6 +432,7 @@ fn style_value(
     fonts: &[FontUse],
     scope: &Scope,
     shapes: &Shapes,
+    whole_grammar: &mut bool,
 ) -> Result<(), LowerError> {
     if rows
         .iter()
@@ -412,7 +447,7 @@ fn style_value(
                     span: value.span(),
                     ..a.clone()
                 };
-                style_value(&literal, rows, ty, fonts, scope, shapes)?;
+                style_value(&literal, rows, ty, fonts, scope, shapes, &mut false)?;
             }
             return Ok(());
         }
@@ -596,7 +631,7 @@ fn style_value(
                 return err("lower-attr-value", format!("`text-indent=\"{v}\"`: exact2 implements a length (a number of pixels, or `rem` or `em`; negative hangs the first line); a percentage of the containing block and the `hanging` and `each-line` keywords are not implemented. For a hanging indent write a negative length with the same `padding-left`"), span);
             }
             // @ref LLP 1093 §1 — each refused by what it would need.
-            if let Some(why) = multicol_value(rows, v.trim()) {
+            if let Some(why) = multicol::refusal(rows, v.trim()) {
                 return err(
                     "lower-attr-value",
                     format!("`{}=\"{v}\"`: {why}", a.name),
@@ -701,32 +736,25 @@ fn style_value(
                         );
                     }
                     if let Err(e) = probe.set_dynamic(*row, &v) {
+                        if matches!(e, StyleValueError::BadAnchorInset { .. }) {
+                            return crate::anchor_inset::refuse_value(a, span);
+                        }
                         // @ref LLP 1116.014 D1 — the edit leads when the fix is one.
                         if let Some(edit) = edits::value_edit(&a.name, value, rows, &e) {
                             return err("lower-attr-value", edit, span);
                         }
-                        // A viewport-pinned box (authoring bench, t6-todo-more). A pixel row
-                        // takes `14px` as CSS does (LLP 1102 §3.10), and a maximum takes
-                        // `none` (§3.11), so neither needs a hint here.
-                        let hint = (a.name == "position"
-                            && matches!(value, Expr::Str(t, _) if t.trim() == "fixed"))
-                        .then(|| {
-                            "; `fixed` is not a row (LLP 1001): pin a box to the viewport \
-                             with `absolute`, directly inside a viewport-sized root that \
-                             does not scroll (its content scrolls in a `scroll` beside it)"
-                                .to_string()
-                        })
-                        .or_else(|| match value {
+                        let hint = match value {
                             // A notification haptic reports a task's outcome, which a
                             // press has not had at touch-down.
                             Expr::Str(t, _) if rows == [StyleId::PressHaptic] && matches!(t.as_str(), "success" | "warning" | "error") => {
                                 Some(format!("; \"{t}\" is an outcome, which a press has not had at touch-down: play it from the action that has it, `haptic(\"{t}\")`"))
                             }
-                            Expr::Str(t, _) => {
+                            Expr::Str(t, _) => edits::list_style_hint(&a.name, t).or_else(|| {
                                 edits::role_hint(t, false).map(|e| format!("; {}", e.clause()))
-                            }
+                            }),
                             _ => None,
-                        });
+                        };
+                        *whole_grammar = std::ptr::eq(value, &a.value);
                         return err(
                             "lower-attr-value",
                             format!(
@@ -965,6 +993,7 @@ pub(crate) fn aria_words(prop: PropId) -> Option<(&'static str, &'static [&'stat
             &["true", "false", "page", "step", "location", "date", "time"],
         ),
         PropId::AccessibilitySort => ("aria-sort", &["ascending", "descending", "none", "other"]),
+        PropId::AccessibilityLive => ("aria-live", &["off", "polite", "assertive"]),
         _ => return None,
     })
 }
@@ -988,7 +1017,7 @@ pub(crate) fn aria_bool_literal(name: &str, prop: PropId, value: &Expr) -> Optio
 }
 pub(crate) fn bool_words(prop: PropId) -> Option<(&'static str, &'static str)> {
     match prop {
-        PropId::Spellcheck => Some(("true", "false")),
+        PropId::Spellcheck | PropId::WritingSuggestions => Some(("true", "false")),
         PropId::Autocorrect => Some(("on", "off")),
         _ => None,
     }
@@ -1165,7 +1194,7 @@ pub(crate) fn check_prop_value(
         PropId::NavigationEdgeAttachedInCompactHeight => Some((&["true", "false"], "`navigationEdgeAttachedInCompactHeight` takes \"true\" (in a short window, as an iPhone's in landscape, the sheet rests on the screen's bottom edge as it does in a tall one) or \"false\" (the default: the platform's, a sheet that covers the short window's height)")),
         PropId::NavigationWidthFollowsPreferredContentSize => Some((&["true", "false"], "`navigationWidthFollowsPreferredContentSize` takes \"true\" (a sheet on a short window's bottom edge takes its content's preferred width) or \"false\" (the default: the window's width)")),
         PropId::NavigationScrollExpands => Some((&["true", "false"], "`navigationScrollExpands` takes \"true\" (scrolling the sheet's content at its top grows the sheet to its next detent) or \"false\" (the content scrolls and the sheet keeps its height); unsaid, the platform's: it grows on a sheet with several detents")),
-        PropId::NavigationFullSizeContent => Some((&["true", "false"], "`navigationFullSizeContent` takes \"true\" (AppKit's content runs under its chrome: a popover route's under its arrow, the window's root route's under the title bar and toolbar) or \"false\"")),
+        PropId::NavigationFullSizeContent => Some((&["true", "false"], "`navigationFullSizeContent` takes \"true\" (content runs under platform chrome: macOS popover arrow, macOS window title bar/toolbar, or Android full-height modal sheet status bar) or \"false\"")),
         PropId::NavigationPopoverOverlapsSource => Some((&["true", "false"], "`navigationPopoverOverlapsSource` takes \"true\" (the popover may cover its anchor where it cannot fit beside it) or \"false\" (the default: it keeps beside its anchor)")),
         PropId::NavigationPopoverAdaptation => Some((&["sheet", "none"], "`navigationPopoverAdaptation` takes \"sheet\" (the default: in a compact-width window, as an iPhone's in portrait, the popover is a sheet, as the platform adapts it) or \"none\" (a popover there too)")),
         PropId::NavigationSizing => Some((&["page", "form", "automatic"], "`navigationSizing` takes \"automatic\" (the default: the platform's sheet, a form sheet on iPadOS 18 and later and a page sheet before), \"page\" (a page sheet, the window's full width on an iPad) or \"form\" (a form sheet, centred at a standard size in a regular-width window)")),
@@ -1179,12 +1208,18 @@ pub(crate) fn check_prop_value(
         PropId::MenuOrder => Some((&["fixed", "priority", "automatic"], "`menuOrder` takes \"fixed\" (the rows as written, wherever the menu opens), \"priority\" (the first row nearest the finger) or \"automatic\" (the default: the platform's order, which on iOS shows a menu that opens upward last row first)")),
         PropId::Wakelock => Some((&["screen", "none"], "`wakelock` takes \"screen\" (the display stays awake while this element is displayed) or \"none\" (the default)")),
         PropId::Orientationlock => Some((&["portrait", "landscape", "portrait-primary", "portrait-secondary", "landscape-primary", "landscape-secondary", "natural", "any", "current", "none"], "`orientationlock` takes a Screen Orientation API lock type (\"portrait\", \"landscape\", \"portrait-primary\", \"portrait-secondary\", \"landscape-primary\", \"landscape-secondary\", \"natural\", \"any\"), \"current\" (the orientation the window has when the lock begins) or \"none\" (the default)")),
-        PropId::AccessibilityLive => Some((&["off", "polite", "assertive"], "`aria-live` takes \"off\", \"polite\" or \"assertive\"")),
+        PropId::TransformDragAxis => Some((crate::transform_drag::AXIS_WORDS, crate::transform_drag::AXIS_MSG)),
+        PropId::Decoding => Some((&["async", "sync", "auto"], "`decoding` takes \"async\" (the default), \"sync\" or \"auto\"")),
         _ => None,
     };
     if let (Some((allowed, why)), Expr::Str(s, _)) = (words, value) {
         if !allowed.contains(&s.as_str()) {
             return err("lower-attr-value", why, span);
+        }
+    }
+    if prop == PropId::TransformDragBounds {
+        if let Expr::Str(s, _) = value {
+            crate::transform_drag::check_bounds_literal(s, span)?;
         }
     }
     // @ref LLP 1053.000 D4 — a material is a name in the schema's table, or
@@ -1221,10 +1256,11 @@ pub(crate) fn check_prop_value(
             }
         }
     }
-    // ARIA's word-valued states (`aria-pressed`'s `mixed`), or a bool.
+    // ARIA's word-valued states, or a bool; literal `""` omits on the web (except `aria-invalid`).
     if let Some((attr, words)) = aria_words(prop) {
         let takes_bool = aria_takes_bool(words);
-        if matches!(value, Expr::Str(s, _) if !words.contains(&s.as_str())) {
+        let omitted = |s: &str| s.is_empty() && prop != PropId::AccessibilityInvalid;
+        if matches!(value, Expr::Str(s, _) if !omitted(s) && !words.contains(&s.as_str())) {
             let (last, rest) = words.split_last().unwrap();
             let rest: Vec<String> = rest.iter().map(|w| format!("\"{w}\"")).collect();
             let bool = if takes_bool { "a bool or " } else { "" };
@@ -1451,45 +1487,7 @@ pub(crate) fn flex_basis_bounds(basis: &str) -> bool {
         .is_some_and(|n| n.trim().parse::<f64>().is_ok_and(|n| n == 0.0));
     !(intrinsic || zero_percent)
 }
-/// Why a multi-column or break value is refused (LLP 1093 §1), if it is.
-fn multicol_value(rows: &[StyleId], v: &str) -> Option<&'static str> {
-    let has = |row| rows.contains(&row);
-    if has(StyleId::ColumnRuleStyle)
-        && matches!(
-            v,
-            "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
-        )
-    {
-        return Some("the native hosts paint only `none`, `hidden` and `solid` column rules; Chrome would paint this one and they would not");
-    }
-    if (has(StyleId::BreakBefore) || has(StyleId::BreakAfter))
-        && matches!(
-            v,
-            "page"
-                | "left"
-                | "right"
-                | "recto"
-                | "verso"
-                | "always"
-                | "all"
-                | "region"
-                | "avoid-page"
-                | "avoid-region"
-        )
-    {
-        return Some("is a page or region break, and exact2 fragments only into columns (pages and regions stay out, LLP 1093 §5); use `column`, `avoid-column`, `avoid` or `auto`");
-    }
-    if has(StyleId::BreakInside) && matches!(v, "avoid-page" | "avoid-region") {
-        return Some("is a page or region value, and exact2 fragments only into columns; use `avoid-column`, `avoid` or `auto`");
-    }
-    if has(StyleId::ColumnFill) && v == "balance-all" {
-        return Some("balances every fragment of paged media, which exact2 does not have; use `balance` or `auto`");
-    }
-    if has(StyleId::ColumnWidth) && v.ends_with('%') {
-        return Some("CSS `column-width` is a length or `auto`, never a percentage; use `column-count` to divide the width");
-    }
-    None
-}
+mod multicol;
 mod sizing;
 #[cfg(test)]
 mod tests;

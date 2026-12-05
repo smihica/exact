@@ -127,6 +127,11 @@ public final class ExactView: NSView {
         get { session.presenter.sidebar.onWanted }
         set { session.presenter.sidebar.onWanted = newValue; session.presenter.navigation.stackSplit.onWanted = newValue }
     }
+    /// The view that spans the window's columns while the window's owner composes this view
+    /// beside a sidebar or a detail's pane. Viewport units, media queries and the width the
+    /// app reads are the window's there, not the page's column (LLP 1115.002 D8.2 item 7).
+    /// The owner's layout says when its width has changed (`fit`).
+    public weak var windowSpan: NSView?
     /// The window's owner put `window-controls-overlay`'s toolbar in the
     /// title bar (LLP 1039 D8): the title-bar area is beside the traffic
     /// lights in its band, and the display mode is that overlay.
@@ -151,6 +156,10 @@ public final class ExactView: NSView {
         viewport.frame = bounds
         viewport.autoresizingMask = [.width, .height]
         addSubview(viewport)
+        let fixed = session.presenter.fixedOverlay.viewportHolder
+        fixed.frame = bounds
+        fixed.autoresizingMask = [.width, .height]
+        addSubview(fixed)
         session.view = self
         viewport.visibleSizeChanged = { [weak self] in self?.fit() }
         session.presenter.onViewportFit = { [weak self] in
@@ -205,9 +214,17 @@ public final class ExactView: NSView {
     /// The trackpad's swipe back from a pushed route, or forward to where
     /// Back left (LLP 1115.000 D5.1, D5.5, `BackSwipe`): the page's scroll
     /// view passes a sideways gesture up here when it is pinned for it and
-    /// this says a swipe may be tracked.
+    /// this says a swipe may be tracked. Under the agent none is
+    /// (`BackSwipe.scroll`), so a scroller pulled at its edge keeps the pull.
     public override func wantsScrollEventsForSwipeTracking(on axis: NSEvent.GestureAxis) -> Bool {
-        axis == .horizontal && (session.presenter.navigation.canGoBack || session.presenter.navigation.canGoForward)
+        !ExactEnv.agentMode && axis == .horizontal
+            && (session.presenter.navigation.canGoBack || session.presenter.navigation.canGoForward)
+    }
+    /// Whether a pull of `delta` on `axis` would begin a swipe `BackSwipe` tracks: sideways, toward a side
+    /// history can go (a positive delta is Back's, `BackSwipe.way`). AppKit's question above has no direction.
+    func tracksSwipe(on axis: NSEvent.GestureAxis, delta: CGFloat) -> Bool {
+        guard !ExactEnv.agentMode, NSEvent.isSwipeTrackingFromScrollEventsEnabled, axis == .horizontal else { return false }
+        return delta > 0 ? session.presenter.navigation.canGoBack : session.presenter.navigation.canGoForward
     }
     public override func scrollWheel(with event: NSEvent) {
         if !session.presenter.backSwipe.scroll(event) { super.scrollWheel(with: event) }
@@ -217,8 +234,8 @@ public final class ExactView: NSView {
     }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if session.presenter.menus.key(event) || session.presenter.dialogs.key(event) { return true }
         if ownsShortcutFocus(), session.presenter.shortcuts.perform(event) { return true }
+        if session.presenter.menus.key(event) || session.presenter.dialogs.key(event) { return true }
         return super.performKeyEquivalent(with: event)
     }
 
@@ -292,9 +309,12 @@ public final class ExactView: NSView {
             guard session.booted else { return }
         }
         var change = Runtime.ViewChange()
-        if size != lastScreen {
-            lastScreen = size
-            change.screen = .some(size)
+        // The span's width counts once it is laid out in this view's window
+        let span = windowSpan.flatMap { $0.window != nil && $0.window === window && $0.bounds.width > 0 ? $0.bounds.width / session.presenter.viewport.magnification : nil }
+        let screen = CGSize(width: span ?? size.width, height: size.height)
+        if screen != lastScreen {
+            lastScreen = screen
+            change.screen = .some(screen)
         }
         let resized = size != lastSize
         if resized {
@@ -353,7 +373,7 @@ public final class ExactView: NSView {
             self.scheduleInsets()
         }
         session.natives.scopesChanged()
-        if window == nil { session.presenter.menus.reset(); session.presenter.dialogs.reset() }
+        if window == nil { session.presenter.menus.reset(); session.presenter.dialogs.reset(); FileDrag.left(session.presenter) }
         session.tellPreferences()
         session.tellPage() // `hasFocus` is this window's
         session.rasters?.setPaused(window == nil)
@@ -455,7 +475,9 @@ public final class ExactView: NSView {
             session.insets(top: next.top, right: next.right, bottom: next.bottom, left: next.left)
         }
         session.presenter.insetScrollersFromChrome()
+        if session.ownerLayout { session.presenter.ownerTerms.rewriteAll() }
         guard session.booted else { return }
+        session.presenter.blocks.publishSession()
         let regions = LayoutRegionsMac.insets(of: self).map(css)
         if !regionsTold || regions != session.presenter.regions {
             regionsTold = true

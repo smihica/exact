@@ -4,6 +4,7 @@
 //! new schema rows need no mapping unless their name or unit differs.
 //! Unsupported rows are reported in [`Skipped`].
 
+mod browserless;
 mod clears;
 pub mod control_size;
 mod decorations;
@@ -11,9 +12,11 @@ mod fonts;
 mod press;
 mod selection;
 pub mod text_style;
+pub use browserless::{browserless_form, NO_BROWSER_FORM};
 pub use decorations::{atom_faces, decoration_styles};
 pub use fonts::{font_alias, font_family_names, runtime_font_family};
 pub use press::PRESS_ROWS;
+use press::{authored_translate_axis, translate_axes, translate_lengths, write_translate_axes};
 
 use exact_kernel::style::safe_area_properties::SafeAreaProperties;
 use exact_kernel::style::ColorValue;
@@ -35,7 +38,8 @@ pub struct Skipped {
 /// one device pixel (LLP 1115.000 D10.3).
 pub const HAIRLINE: &str = "var(--exact-hairline, 1px)";
 
-/// The `cssText` for a node's set rows, plus what was skipped.
+/// The `cssText` for a node's set rows, plus what was skipped. `font_names`
+/// is each font stack's CSS family list, by stack id ([`font_family_names`]).
 /// Keep `em` and viewport units for the browser: its control fonts and viewport
 /// variants can differ from the kernel's.
 pub fn css_text(style: &StyleProps, font_names: &[String]) -> (String, Vec<Skipped>) {
@@ -70,7 +74,7 @@ pub(crate) fn css_text_in(
             {
                 (*unit, *n)
             }
-            LengthSpec::Scaled(..) => return false,
+            LengthSpec::Scaled(..) | LengthSpec::Translate(..) => return false,
         };
         match unit {
             Unit::Rem => {
@@ -117,23 +121,15 @@ pub(crate) fn css_text_in(
         if style.mask.has(StyleId::Translate) {
             out.push_str("--exact-base-translated:1;");
         }
-        for (axis, px, pct) in [
-            ("x", style.translate.x, style.translate_percent.x),
-            ("y", style.translate.y, style.translate_percent.y),
-            ("z", style.translate_z, 0.0),
-        ] {
-            push_text!(&mut out, "--exact-translate-{}:", axis);
-            translate_axis(&mut out, px, pct);
-            out.push(';');
-        }
+        write_translate_axes(&mut out, style);
     }
     for id in style.mask.union(style.written).iter() {
         if !style.mask.has(id) && clears::push(&mut out, id, press) {
             continue;
         }
         let value = style.get(id);
-        // The raster tint mask shares the replaced object's authored placement.
-        // Its picture can move out of view independently through --exact-tint-offset.
+        // The raster tint mask shares the replaced object's authored placement;
+        // the page's rule moves its picture out of view (index.html).
         if id == StyleId::ObjectPosition {
             out.push_str("--exact-object-position:");
             declared(&mut out, id, &value);
@@ -423,22 +419,23 @@ pub(crate) fn css_text_in(
             }
             // A percentage is of the box's own border box, which the browser
             // resolves (chess diary #4); an axis with both is a `calc()`.
+            // Retained viewport lengths stay authored so browser transitions follow resize.
             (StyleId::Translate, RowValue::Vec2(v))
                 if style.translate_z != 0.0
                     || style.translate_percent.x != 0.0
-                    || style.translate_percent.y != 0.0 =>
+                    || style.translate_percent.y != 0.0
+                    || translate_lengths(style, StyleId::Translate).is_some() =>
             {
+                let [x, y] = translate_axes(style, StyleId::Translate, *v);
                 out.push_str("translate:");
-                let pct = style.translate_percent;
-                for (px, pct) in [(v.x, pct.x), (v.y, pct.y)] {
-                    translate_axis(&mut out, px, pct);
-                    out.push(' ');
-                }
+                authored_translate_axis(&mut out, x, style.translate_percent.x);
+                out.push(' ');
+                authored_translate_axis(&mut out, y, style.translate_percent.y);
                 if style.translate_z != 0.0 {
+                    out.push(' ');
                     num_into(&mut out, style.translate_z);
-                    out.push_str("px ");
+                    out.push_str("px");
                 }
-                out.pop();
                 out.push(';');
             }
             (StyleId::Perspective, RowValue::Number(n)) if *n == 0.0 => {
@@ -452,15 +449,16 @@ pub(crate) fn css_text_in(
                 out.push(';');
             }
             (StyleId::PressTranslate, RowValue::Vec2(v)) => {
-                out.push_str("--exact-press-translate:");
+                let [x, y] = translate_axes(style, StyleId::PressTranslate, *v);
                 let pct = style.press_translate_percent;
-                translate_axis(&mut out, v.x, pct.x);
+                out.push_str("--exact-press-translate:");
+                authored_translate_axis(&mut out, x, pct.x);
                 out.push(' ');
-                translate_axis(&mut out, v.y, pct.y);
+                authored_translate_axis(&mut out, y, pct.y);
                 out.push(';');
-                for (axis, px, pct) in [("x", v.x, pct.x), ("y", v.y, pct.y)] {
+                for (axis, length, pct) in [("x", x, pct.x), ("y", y, pct.y)] {
                     push_text!(&mut out, "--exact-press-{}:", axis);
-                    translate_axis(&mut out, px, pct);
+                    authored_translate_axis(&mut out, length, pct);
                     out.push(';');
                 }
             }
@@ -474,14 +472,7 @@ pub(crate) fn css_text_in(
             }
             (StyleId::FontFamily, RowValue::Number(index)) => {
                 if let Some(family) = font_names.get(*index as usize) {
-                    let value = if family.starts_with('"') || family.contains(',') {
-                        family.clone()
-                    } else if is_generic_family(family) {
-                        generic_stack(family).to_string()
-                    } else {
-                        css_string(family)
-                    };
-                    push_text!(&mut out, "font-family:{};", value);
+                    push_text!(&mut out, "font-family:{};", family);
                 } else {
                     skipped.push(Skipped {
                         row: id,
@@ -496,6 +487,12 @@ pub(crate) fn css_text_in(
                 out.push_str("color-scheme:inherit;")
             }
             (StyleId::UserSelect, RowValue::Enum(v)) => selection::push(&mut out, v),
+            (StyleId::BoxDecorationBreak, RowValue::Enum(v)) => push_text!(
+                &mut out,
+                "-webkit-box-decoration-break:{};box-decoration-break:{};",
+                *v,
+                *v
+            ),
             (StyleId::ControlSize, RowValue::Enum(size)) => control_size::push(&mut out, size),
             // LLP 1069.011.001 D9: browser-owned corners.
             // A capsule's ends are half-circles, so it takes no curve (index.html).
@@ -625,59 +622,21 @@ pub(crate) fn css_text_in(
             // boundary's tuple (LLP 1121 D7): nothing to write, none skipped (F30).
             (StyleId::RotateAxis | StyleId::TranslateZ | StyleId::TranslatePercent, _) => {}
             (StyleId::Mode, _) => {}
-            // @ref LLP 1123 D4 — no host chrome covers a page the browser
-            // lays out: nothing is cleared, so there is nothing to turn off.
-            (StyleId::SafeArea | StyleId::SafeAreaIgnore | StyleId::SafeAreaIgnoreAlign, _) => {}
-            // @ref LLP 1123 D8, D11 to D14 — not CSS, and not written yet: a page's
-            // margins, reservations, bars, reach and scroll insets wait for the
-            // web's owners (D17)
-            (
-                StyleId::ScrollContentInsetTop
-                | StyleId::ScrollContentInsetRight
-                | StyleId::ScrollContentInsetBottom
-                | StyleId::ScrollContentInsetLeft
-                | StyleId::ScrollVerticalIndicatorInsetsTop
-                | StyleId::ScrollVerticalIndicatorInsetsRight
-                | StyleId::ScrollVerticalIndicatorInsetsBottom
-                | StyleId::ScrollVerticalIndicatorInsetsLeft
-                | StyleId::ScrollHorizontalIndicatorInsetsTop
-                | StyleId::ScrollHorizontalIndicatorInsetsRight
-                | StyleId::ScrollHorizontalIndicatorInsetsBottom
-                | StyleId::ScrollHorizontalIndicatorInsetsLeft
-                | StyleId::SafeAreaExtendBoundsTop
-                | StyleId::SafeAreaExtendBoundsRight
-                | StyleId::SafeAreaExtendBoundsBottom
-                | StyleId::SafeAreaExtendBoundsLeft
-                | StyleId::ScrollInsetAdjustment
-                | StyleId::ScrollIndicatorAdjustment
-                | StyleId::SafeAreaTrack
-                | StyleId::SafeAreaAspectFit
-                | StyleId::ScrollEdgeEffectSoft
-                | StyleId::ScrollEdgeEffectHard
-                | StyleId::ScrollEdgeEffectHidden
-                | StyleId::SafeAreaReach
-                | StyleId::SafeAreaReachEdges
-                | StyleId::SafeAreaExtend
-                | StyleId::SafeAreaBar
-                | StyleId::LayoutMarginTop
-                | StyleId::LayoutMarginRight
-                | StyleId::LayoutMarginBottom
-                | StyleId::LayoutMarginLeft
-                | StyleId::LayoutMarginLeading
-                | StyleId::LayoutMarginTrailing
-                | StyleId::LayoutMarginsPreserved
-                | StyleId::LayoutMarginsFromSafeArea
-                | StyleId::LayoutMarginsMinimum
-                | StyleId::AdditionalSafeAreaTop
-                | StyleId::AdditionalSafeAreaRight
-                | StyleId::AdditionalSafeAreaBottom
-                | StyleId::AdditionalSafeAreaLeft
-                | StyleId::SafeAreaPaddingTop
-                | StyleId::SafeAreaPaddingRight
-                | StyleId::SafeAreaPaddingBottom
-                | StyleId::SafeAreaPaddingLeft,
-                _,
-            ) => {}
+            // @ref LLP 1123 §"What it replaces" — main's route clearance
+            // opt-out: the web clears no route for it to turn off.
+            (StyleId::SafeArea, _) => {}
+            // @ref LLP 1123 D17 — a form the browser has no counterpart for: nothing is
+            // written, and the build warns for one set to anything but its initial value,
+            // which every box has unsaid; a relative length but `0em` is set whatever it is
+            (id, value) if browserless_form(id).is_some() => {
+                let relative = style.relative.get_spec(id).is_some_and(|s| !s.is_zero());
+                if style.mask.has(id) && (relative || !value.same(&StyleProps::default().get(id))) {
+                    skipped.push(Skipped {
+                        row: id,
+                        reason: NO_BROWSER_FORM,
+                    });
+                }
+            }
             // Where a grouped row's separator starts (index.html), and which
             // way a leading symbol moves it, inherited as the direction is.
             (StyleId::Direction, RowValue::Enum(dir)) => {
@@ -693,6 +652,22 @@ pub(crate) fn css_text_in(
                     x,
                     sign
                 );
+            }
+            (StyleId::AnchorTop | StyleId::AnchorBottom, RowValue::AnchorInset(r)) => {
+                let plain = if id == StyleId::AnchorTop {
+                    StyleId::Top
+                } else {
+                    StyleId::Bottom
+                };
+                if style.mask.has(id) {
+                    property(&mut out, id);
+                    out.push(':');
+                    out.push_str(r.css());
+                    out.push(';');
+                } else if !style.mask.has(plain) {
+                    property(&mut out, id);
+                    out.push_str(":unset;");
+                }
             }
             _ if lowered(id, &value) => {
                 match unsaid_side(style, id) {
@@ -710,6 +685,11 @@ pub(crate) fn css_text_in(
                 reason: "no CSS lowering for this row's codec",
             }),
         }
+    }
+    if exact_kernel::position_try::anchor::uses_anchor(style) {
+        out.push_str("position-anchor:auto;");
+    } else if style.written.has(StyleId::AnchorTop) || style.written.has(StyleId::AnchorBottom) {
+        out.push_str("position-anchor:unset;");
     }
     press::write_timing(&mut out, style, bound_press);
     (out, skipped)
@@ -747,6 +727,34 @@ pub fn keyframes_name(a: &exact_motion::animation::Animation, press: bool) -> St
     name
 }
 
+/// A `@keyframes` rule's prelude for `name`: the name, or a quoted string when
+/// CSS reserves it as an identifier (`none`, a CSS-wide keyword, `default`:
+/// CSS Values 4 §4.2) or it is no identifier. Either names the same keyframes,
+/// and a browser drops `@keyframes revert{…}` as invalid.
+pub fn keyframes_rule_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let body = name.strip_prefix('-').unwrap_or(name);
+    let ident = body.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let reserved = [
+        "none",
+        "initial",
+        "inherit",
+        "unset",
+        "revert",
+        "revert-layer",
+        "default",
+    ]
+    .iter()
+    .any(|k| name.eq_ignore_ascii_case(k));
+    if ident && !reserved {
+        name.into()
+    } else {
+        css_string(name).into()
+    }
+}
+
 /// The body of the rule [`keyframes_name`] names. The pressable node's copies
 /// scale and translation into their base properties; the composed CSS
 /// properties win over the animation's own.
@@ -774,20 +782,15 @@ pub fn press_keyframes_css(text: &str) -> String {
                 );
             }
         } else if let Some(value) = declaration.strip_prefix("translate:") {
-            let Some((px, pct)) =
-                exact_kernel::style::space::translate(value.trim_end_matches(';'))
+            let Ok(translation) =
+                exact_kernel::style::space::translation(value.trim_end_matches(';'), false)
             else {
                 continue;
             };
             for (name, px, pct) in [
-                ("x", px.x, pct.x),
-                ("y", px.y, pct.y),
-                (
-                    "z",
-                    exact_kernel::style::space::translate_z(value.trim_end_matches(';'))
-                        .unwrap_or(0.0),
-                    0.0,
-                ),
+                ("x", translation.px.x, translation.percent.x),
+                ("y", translation.px.y, translation.percent.y),
+                ("z", translation.z, 0.0),
             ] {
                 push_text!(&mut out, "--exact-translate-{}:", name);
                 translate_axis(&mut out, px, pct);
@@ -833,35 +836,6 @@ pub(crate) fn send_keyframes(
 /// An `animation` list as CSS, naming [`keyframes_name`]'s rules.
 pub fn animations_css(a: &exact_motion::animation::Animations, press: bool) -> String {
     a.css_named(&|a| std::borrow::Cow::Owned(keyframes_name(a, press)))
-}
-
-fn is_generic_family(value: &str) -> bool {
-    matches!(
-        value,
-        "system-ui"
-            | "ui-sans-serif"
-            | "sans-serif"
-            | "ui-serif"
-            | "serif"
-            | "ui-monospace"
-            | "monospace"
-            | "ui-rounded"
-    )
-}
-
-/// A generic family as a stack every browser renders. Only Safari knows the
-/// `ui-*` families: elsewhere a bare one names no font and the text falls to
-/// the browser's default, Times (every Markdown code block in Chrome). Each
-/// carries the CSS generic it means — for sans-serif and rounded, through
-/// `system-ui`, the face Apple's `ui-*` families are.
-fn generic_stack(family: &str) -> &str {
-    match family {
-        "ui-monospace" => "ui-monospace,monospace",
-        "ui-serif" => "ui-serif,serif",
-        "ui-sans-serif" => "ui-sans-serif,system-ui,sans-serif",
-        "ui-rounded" => "ui-rounded,system-ui,sans-serif",
-        other => other,
-    }
 }
 
 pub(crate) fn css_string(value: &str) -> String {
@@ -913,6 +887,8 @@ fn lowered(id: StyleId, value: &RowValue<'_>) -> bool {
                 | StyleId::ScrollEdgeEffect
                 | StyleId::HoverEffect
                 | StyleId::SmartInvert
+                | StyleId::LiftShape
+                | StyleId::LiftBackground
                 // The kernel holds the animations (LLP 1055 D13): no declaration.
                 | StyleId::AnimationTrigger
         ) =>
@@ -988,6 +964,13 @@ fn unsaid_side(style: &StyleProps, id: StyleId) -> Option<&'static str> {
         .then_some(logical)
 }
 
+/// The CSS property a style row is declared as.
+pub fn property_name(id: StyleId) -> String {
+    let mut name = String::new();
+    property(&mut name, id);
+    name
+}
+
 fn property(out: &mut String, id: StyleId) {
     static NAMES: [std::sync::OnceLock<String>; StyleId::COUNT] =
         [const { std::sync::OnceLock::new() }; StyleId::COUNT];
@@ -1025,8 +1008,8 @@ fn spell_property(out: &mut String, id: StyleId) {
         // runtime's zoom module reads from the element's own style.
         StyleId::MinZoom => return out.push_str("--exact-min-zoom"),
         StyleId::MaxZoom => return out.push_str("--exact-max-zoom"),
-        // @ref LLP 1123 D9 — the safe area where a box is, as an author
-        // sets it: index.html registers each as an inherited length.
+        // @ref LLP 1123 D17 — an owner's band, as an author sets it for
+        // what the box holds: a custom property its subtree inherits.
         StyleId::LocalInsetTop => return out.push_str("--exact-safe-area-inset-top"),
         StyleId::LocalInsetRight => return out.push_str("--exact-safe-area-inset-right"),
         StyleId::LocalInsetBottom => return out.push_str("--exact-safe-area-inset-bottom"),
@@ -1039,6 +1022,8 @@ fn spell_property(out: &mut String, id: StyleId) {
         StyleId::TextStrokeColor => return out.push_str("-webkit-text-stroke-color"),
         // @ref LLP 1019 D12 — WebKit's and Chromium's name.
         StyleId::FontSmoothing => return out.push_str("-webkit-font-smoothing"),
+        StyleId::AnchorTop => return out.push_str("top"),
+        StyleId::AnchorBottom => return out.push_str("bottom"),
         id => id.name(),
     };
     for (prefix, suffix) in [
@@ -1112,6 +1097,7 @@ fn declared(out: &mut String, id: StyleId, value: &RowValue<'_>) {
         RowValue::AspectRatio(r) => out.push_str(&r.css()),
         RowValue::AspectFit(r) => out.push_str(&r.css()),
         RowValue::PositionTryFallbacks(r) => out.push_str(&r.css()),
+        RowValue::AnchorInset(r) => out.push_str(r.css()),
         RowValue::DragTimeline(d) => out.push_str(&d.css()),
         RowValue::AnimationTimeline(t) => out.push_str(&t.css()),
         RowValue::AnimationRange(r) => out.push_str(&r.css()),
@@ -1133,11 +1119,12 @@ fn declared(out: &mut String, id: StyleId, value: &RowValue<'_>) {
         // D2); the browser mixes premultiplied, as CSS says (LLP 1066).
         RowValue::BackgroundImage(g) | RowValue::MaskImage(g) => out.push_str(&g.css()),
         RowValue::TextShadow(s) => out.push_str(&s.css()),
+        RowValue::TextDecorationThickness(t) => out.push_str(&t.css()),
         RowValue::FontVariations(v) => out.push_str(&v.css()),
         RowValue::FontFeatures(f) => out.push_str(&f.css()),
         RowValue::BoxShadow(s) => out.push_str(&s.css()),
         RowValue::CornerShape(c) => out.push_str(&c.css()),
-        RowValue::RotateAxis(_) | RowValue::SymbolPalette(_) => {}
+        RowValue::RotateAxis(_) | RowValue::SymbolPalette(_) | RowValue::LiftShape(_) => {}
         RowValue::Tracks(tracks) => out.push_str(tracks.css()),
         RowValue::Placement(placement) => out.push_str(&placement.css()),
         RowValue::Vec2(v) if id == StyleId::Scale => {

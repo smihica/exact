@@ -3,6 +3,7 @@ use crate::{
     arena::NodeArena,
     generated::{Display, NodeType, Overflow, StyleMask, StyleProps},
     id::IdSet,
+    kernel::{is_room, layout_hidden},
     style::Dimension,
     CommitReceipt, LayoutError, NodeFlags, TextMeasurer,
 };
@@ -821,7 +822,7 @@ fn holds_absolute(arena: &NodeArena, owner: u32) -> bool {
             }
             seen += 1;
             let children = arena.children(s);
-            if crate::style::top_layer::layout_position(arena, s) == crate::PositionType::Absolute
+            if crate::style::top_layer::layout_position(arena, s).is_out_of_flow()
                 || seen + stack.len() + children.len() > REGION_NODES
             {
                 return true;
@@ -854,7 +855,8 @@ fn validate(arena: &NodeArena, b: ContentRegion) -> Result<(), LayoutError> {
     let mut p = Some(b.owner.index);
     let mut attached = false;
     while let Some(s) = p {
-        if arena.style(s).display == Display::None {
+        // A room cannot serve as the owner's containing block or show either branch.
+        if layout_hidden(arena, s) || is_room(arena, s) {
             return Err(bad());
         }
         // In the top layer the owner is laid out in its own block, after
@@ -932,8 +934,7 @@ fn validate(arena: &NodeArena, b: ContentRegion) -> Result<(), LayoutError> {
             let definite = sized(dim.clone())
                 || (width
                     && dim == Dimension::Auto
-                    && crate::style::top_layer::layout_position(arena, parent)
-                        != crate::PositionType::Absolute);
+                    && !crate::style::top_layer::layout_position(arena, parent).is_out_of_flow());
             if !definite {
                 return Err(bad());
             }
@@ -974,7 +975,7 @@ fn flex_height_independent(arena: &NodeArena, owner: u32) -> bool {
         && definite(root.height.clone())
         && s.height == Dimension::Auto
         && definite(s.width.clone())
-        && crate::style::top_layer::layout_position(arena, owner) != crate::PositionType::Absolute
+        && !crate::style::top_layer::layout_position(arena, owner).is_out_of_flow()
         && s.flex_grow == 1.
         && s.flex_shrink == 1.
         && zero(s.flex_basis.clone())
@@ -1005,9 +1006,9 @@ fn publish(
         let inline = arena.is_inline_run(s);
         let frame = f.frame;
         let moved = !arena.frame(s).bits_eq(frame) || arena.flags(s).has(NodeFlags::CREATED);
-        let hidden = arena.style(s).display == crate::Display::None;
+        let hidden = layout_hidden(arena, s);
         arena.set_frame(s, frame);
-        arena.set_content(s, f.content);
+        arena.set_content(s, f.content, f.reversed);
         let inset = facts.insets.get(&f.node).copied().unwrap_or_default();
         arena.set_inset(s, (!inline).then_some(inset));
         if let Some(&margins) = facts.margins.get(&f.node) {

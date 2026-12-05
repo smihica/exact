@@ -201,15 +201,18 @@ impl<D: DataSource> Presenter<D> {
 
     /// What the person holds a replacement for, if anything (D7, D9; LLP
     /// 1030.003 D5): a composition; a button or a touch down as the shell
-    /// delivered it, before any routing; the system's predictive Back; or a
-    /// row the keys lifted, which holds no button (LLP 1094 D9).
+    /// delivered it, before any routing; the system's predictive Back; a
+    /// reader's scroll drag or fling; or a row the keys lifted, which holds no
+    /// button (LLP 1094 D9).
     pub(super) fn interaction_hold(&self) -> Option<&'static str> {
         if self.composing_field().is_some() || self.hosted_composing() {
             Some("composition")
         } else if self.pressed != 0 || self.touching || self.surface_pressed() {
             Some("pointer")
-        } else if self.back_previewing() || self.group_keyed() {
+        } else if self.back_previewing() || self.group_keyed() || !self.scroll_end.held.is_empty() {
             Some("gesture")
+        } else if self.host.runner().delivery_held() || !self.package_holds.is_empty() {
+            Some("app")
         } else {
             None
         }
@@ -285,12 +288,44 @@ impl<D: DataSource> Presenter<D> {
     /// replacement was waiting, and so wants a turn.
     pub fn set_touching(&mut self, on: bool) -> bool {
         self.touching = on;
-        !on && self.replacement_pending().is_some()
+        let freed = !on && self.host.end_drag_layers();
+        if freed {
+            self.dirty = true;
+        }
+        freed || (!on && self.replacement_pending().is_some())
     }
 
-    /// The interaction hold, then today's rules for a module pair: its
-    /// module still preparing, or requests in flight until the dev loop lets
-    /// them go.
+    /// Record whether a native package holds warm OTA replacement (LLP 1030.003 D5).
+    /// Returns whether releasing the hold leaves a replacement waiting for a turn.
+    pub fn set_package_hold(&mut self, key: String, held: bool) -> bool {
+        let changed = if held {
+            self.package_holds.insert(key)
+        } else {
+            self.package_holds.remove(&key)
+        };
+        if changed && !held && self.replacement_pending().is_some() {
+            self.executor.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether the runner holds a module replacement back
+    /// (`Runner::holds_replacement`). After a failed activation its waiting
+    /// sends would wait for the session, and a replacement is what can
+    /// recover it: only requests in flight hold then.
+    pub(super) fn replacement_blocked(&self) -> bool {
+        let runner = self.host.runner();
+        if self.activation_failed.is_some() {
+            runner.has_pending()
+        } else {
+            runner.holds_replacement()
+        }
+    }
+
+    /// Hold a replacement during interaction, module preparation, or until
+    /// requests and waiting sends settle or the dev loop lets them go.
     fn reload_hold(
         &self,
         candidate: &mut Candidate<D>,
@@ -315,7 +350,7 @@ impl<D: DataSource> Presenter<D> {
                 return Ok(Some("module"));
             }
         }
-        if !let_go && self.host.runner().has_pending() {
+        if !let_go && self.replacement_blocked() {
             candidate.requests_since.get_or_insert_with(Instant::now);
             return Ok(Some("requests"));
         }
@@ -449,6 +484,10 @@ impl<D: DataSource> Presenter<D> {
         if let Some(error) = error {
             return Err(HostError::Layout(error));
         }
+        // The replacement keeps the session's budget from its own boot (LLP 1123 D6)
+        if self.host.marks_acts() {
+            host.mark_inputs();
+        }
         self.restore_time(&mut host)?;
         let shaders = self
             .surfaces
@@ -467,6 +506,7 @@ impl<D: DataSource> Presenter<D> {
         let started = self.executor.let_go_started(|_| false);
         self.executor = self.host.executor_with(self.start_executor);
         self.host.runner_mut().uploads_started(&started);
+        self.images.reset();
         self.replaced();
         if self.display.new_session() {
             self.painted = false;
@@ -475,8 +515,6 @@ impl<D: DataSource> Presenter<D> {
         self.module = module;
         self.text = candidate_text.clone();
         self.brush.text = candidate_text;
-        self.images.reset();
-        self.packages_publish_to_images();
         self.restore_focus(kept);
         let e = self.after_commit();
         Ok(e)
@@ -493,7 +531,10 @@ mod tests {
     impl exact_runner::HostWork for TestWork {}
 
     #[derive(Clone)]
-    struct Loading(Rc<Cell<bool>>);
+    struct Loading {
+        preloaded: Rc<Cell<bool>>,
+        activation_fails: bool,
+    }
     impl DataSource for Loading {
         fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
             Err(DataError::UnknownSource(name.into()))
@@ -504,7 +545,16 @@ mod tests {
             ))
         }
         fn preload(&self) -> Result<bool, DataError> {
-            Ok(self.0.get())
+            Ok(self.preloaded.get())
+        }
+        fn ready(&self) -> bool {
+            !self.activation_fails
+        }
+        fn activate(&mut self) -> Result<(), DataError> {
+            if self.activation_fails {
+                return Err(DataError::Unavailable("save module could not load".into()));
+            }
+            Ok(())
         }
         fn replacement(&self, _: &[u8], _: &str, _: Vec<u8>) -> Result<Self, DataError> {
             Ok(self.clone())
@@ -526,9 +576,13 @@ mod tests {
         );
         for interaction in [true, false] {
             let ready = Rc::new(Cell::new(true));
+            let data = Loading {
+                preloaded: ready.clone(),
+                activation_fails: false,
+            };
             let (mut p, error) = Presenter::boot_with(
                 &plan,
-                Loading(ready.clone()),
+                data.clone(),
                 (200., 200.),
                 1.,
                 PathBuf::new(),
@@ -548,8 +602,7 @@ mod tests {
                 bytes: Vec::new(),
             });
             assert_eq!(
-                p.reload_module(&plan, Loading(ready.clone()), module, false)
-                    .unwrap(),
+                p.reload_module(&plan, data, module, false).unwrap(),
                 ReloadResult::Held(if interaction { "pointer" } else { "module" }),
             );
             let before_release = Instant::now();
@@ -569,6 +622,56 @@ mod tests {
             assert_eq!(p.replacement_pending(), None);
         }
     }
+
+    #[test]
+    fn a_send_waiting_for_its_source_holds_reload() {
+        let plan = crate::test_plan(
+            "component App\n  mutation saved as shape bool\n  action saveNow\n    send saved = save()\n  view\n    button \"Save\" press=saveNow testId=\"save\"\n",
+        );
+        let data = Loading {
+            preloaded: Rc::new(Cell::new(true)),
+            activation_fails: false,
+        };
+        let (mut p, error) = Presenter::boot_with(
+            &plan,
+            Loading {
+                activation_fails: true,
+                ..data.clone()
+            },
+            (200., 200.),
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        let k = p.host.kernel();
+        let view = k.node_by_key(k.find_by_test_id("save")[0]).unwrap().id;
+        p.tap(view).unwrap();
+        assert!(!p.host.runner().has_pending());
+        let module = Some(crate::delivery::Module {
+            receipt: String::new(),
+            bytes: Vec::new(),
+        });
+        assert_eq!(
+            p.reload_module(&plan, data.clone(), module.clone(), false)
+                .unwrap(),
+            ReloadResult::Held("requests"),
+        );
+
+        p.executor.begin_pump();
+        p.activate_first_pixel();
+        assert!(p.executor.take_wake(), "activation wakes the held reload");
+        assert!(p
+            .activation_error()
+            .is_some_and(|error| error.contains("save module could not load")));
+        assert!(p.host.runner().holds_replacement());
+        assert_eq!(
+            p.reload_module(&plan, data, module, false).unwrap(),
+            ReloadResult::Applied(None),
+        );
+    }
+
     /// A candidate whose module is refused before anything holds it was
     /// never the presenter's: the error is its whole answer.
     #[test]
@@ -649,5 +752,30 @@ mod tests {
         let refused = p.reload_now(&plan, source.clone(), module, false);
         assert!(matches!(refused, Err(HostError::PreparingModule)));
         assert_eq!(source.0.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_reader_fling_holds_a_reload_until_it_stops() {
+        let plan = crate::test_plan(
+            "component App\n  view\n    scroll height=100 testId=\"s\"\n      column height=400\n        text \"hi\"\n",
+        );
+        let (mut p, error) = Presenter::boot_with(
+            &plan,
+            (),
+            (200., 200.),
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.painted = true;
+        let k = p.host.kernel();
+        let scroller = k.node_by_key(k.find_by_test_id("s")[0]).unwrap().id;
+        p.scroll_end_hold(scroller);
+        assert_eq!(p.reload(&plan, ()).unwrap(), ReloadResult::Held("gesture"));
+        p.reader_fling_ended(scroller);
+        p.resume_reload();
+        assert_eq!(p.replacement_pending(), None);
     }
 }

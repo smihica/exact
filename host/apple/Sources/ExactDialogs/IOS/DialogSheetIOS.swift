@@ -41,9 +41,12 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
     /// `::backdrop` colour, else the top layer's dimming. A sheet keeps
     /// UIKit's own dimming unless its author wrote one.
     let backdrop = UIView()
-    fileprivate weak var host: DialogSheets?
+    weak var host: DialogSheets?
     /// The author's box in the top layer, not a sheet.
     let topLayer: Bool
+    /// Captured from `host.ownerLayout` at creation so teardown of weak `host`/`presenter`/`session`
+    /// never falls through to legacy inset writes on a D14-claimed scroller.
+    let ownerLayout: Bool
     let scroller = ScrollView()
     #if os(iOS)
     /// The top layer's probe of the keyboard's top.
@@ -53,10 +56,26 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
     private(set) var box = CGSize.zero
     private var backdropTap: UITapGestureRecognizer?
     #if !os(tvOS)
-    private var maximumDetentHeight: CGFloat?
-    private var authoredDetents: String?
-    private var grabber: String?
+    var maximumDetentHeight: CGFloat?
+    var authoredDetents: String?
+    var grabber: String?
     private var fitContentHeight: CGFloat?
+    /// Fitted-sheet transaction when `ownerLayout && SheetDetents.hasFitContent(authoredDetents)`.
+    var fitted: FittedSheetTransaction?
+    var clearFittedOnPublish = false
+    var rolledBackClearFitted = false
+    var settlingInitialFit = false
+    var steppingFit = false
+    var sawLayoutDuringStep = false
+    var initialFitRetries = 0
+    var lastInitialFitRefusalInputs: FittedSheetTransaction.Inputs?
+    var fitRefusalRetries = 0
+    var lastFitRefusalInputs: FittedSheetTransaction.Inputs?
+    var waitingForMaximumRefresh = false
+    var lastContainerSize = CGSize.zero
+    /// A batch resized the box: the fitted detent follows it as the batch's
+    /// sync configures the sheet (`updateSheet(for:)`).
+    private var fittedOwed = false
     private var lastTerminalSync: (CGFloat?, CGFloat?, CGFloat, UIUserInterfaceSizeClass, UIUserInterfaceSizeClass)?
     #endif
     /// A content-fitted sheet measures against its maximum. A sheet with
@@ -81,6 +100,7 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
     package init(host: DialogSheets, topLayer: Bool) {
         self.host = host
         self.topLayer = topLayer
+        self.ownerLayout = host.ownerLayout
         super.init(nibName: nil, bundle: nil)
         if topLayer {
             // Over whatever is presented, its presenter's views kept; the
@@ -98,7 +118,7 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
     /// navigation controller's where it is in one (`sheet(barred:)`).
     private var presentation: UIPresentationController? { (navigationController ?? self).presentationController }
     #if os(iOS)
-    private var presentedSheet: UISheetPresentationController? { (navigationController ?? self).sheetPresentationController }
+    var presentedSheet: UISheetPresentationController? { (navigationController ?? self).sheetPresentationController }
     /// What UIKit presents as the sheet, made ready: this controller, or,
     /// for a dialog whose header is the sheet's bar, a navigation controller
     /// holding it, as a hand-built form sheet is (LLP 1141.004 D6,
@@ -141,10 +161,24 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
         let selectFitted = value == nil && !initial.isEmpty && sheet.selectedDetentIdentifier == nil
         let newHeights = value != authoredDetents || selectFitted
         let newContentHeight = dialog.fitContentHeight != fitContentHeight
-        guard newHeights || nextGrabber != grabber || newContentHeight else { return }
+        let fitted = fittedOwed
+        fittedOwed = false
+        guard newHeights || nextGrabber != grabber || newContentHeight || fitted else { return }
         authoredDetents = value
         grabber = nextGrabber
         fitContentHeight = dialog.fitContentHeight
+        var clearedFit = false
+        if ownerLayout {
+            if SheetDetents.hasFitContent(value) {
+                if self.fitted == nil { self.fitted = FittedSheetTransaction() }
+                self.fitted?.extraAbove = self.barHeight
+                clearFittedOnPublish = false
+            } else if self.fitted != nil {
+                self.fitted = nil
+                clearFittedOnPublish = true
+                clearedFit = true
+            }
+        }
         let configure = {
             var activeCount: Int?
             let owner = "dialog \"\(dialog.props["id"] ?? "")\""
@@ -155,9 +189,10 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
                         node: dialog,
                         owner: owner,
                         maximum: self.maximumDetentHeight,
-                        observedMaximum: { [weak self] max in self?.maximumDetentHeight = max }
+                        observedMaximum: { [weak self] max in self?.maximumDetentHeight = max },
+                        fitted: self.fitted
                     ) { [weak self] in self?.barHeight ?? 0 }
-                    activeCount = SheetDetents.activeSummary(for: dialog, on: sheet, maximum: self.maximumDetentHeight, above: self.barHeight).activeCount
+                    activeCount = SheetDetents.activeSummary(for: dialog, on: sheet, maximum: self.maximumDetentHeight, fitted: self.fitted, above: self.barHeight).activeCount
                 } else {
                     if !initial.isEmpty, initial != "fit-content" {
                         dialog.presenter?.session?.log("navigationInitialDetent \"\(initial)\" on \(owner) names no height of its content-fitted sheet")
@@ -165,7 +200,7 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
                     sheet.detents = [self.fittedDetent()]
                     sheet.selectedDetentIdentifier = sheet.detents.first?.identifier
                 }
-            } else if newContentHeight && value != nil {
+            } else if newContentHeight && value != nil && self.fitted == nil {
                 if SheetDetents.hasTerminalContent(value) {
                     SheetDetents.syncTerminalContent(
                         on: sheet,
@@ -179,8 +214,10 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
                     activeCount = SheetDetents.activeSummary(for: dialog, on: sheet, maximum: self.maximumDetentHeight, above: self.barHeight).activeCount
                 }
                 sheet.invalidateDetents()
+            } else if fitted {
+                sheet.invalidateDetents()
             } else if value != nil {
-                activeCount = SheetDetents.activeSummary(for: dialog, on: sheet, maximum: self.maximumDetentHeight, above: self.barHeight).activeCount
+                activeCount = SheetDetents.activeSummary(for: dialog, on: sheet, maximum: self.maximumDetentHeight, fitted: self.fitted, above: self.barHeight).activeCount
             }
             SheetDetents.updateGrabber(nextGrabber, on: sheet, activeCount: activeCount)
             // In `animateChanges`, the surface moves with the sheet.
@@ -188,8 +225,16 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
         }
         if viewIfLoaded?.window != nil, !ExactEnv.agentFreezes { sheet.animateChanges(configure) }
         else { configure() }
+        if ownerLayout, viewIfLoaded?.window != nil {
+            if clearedFit {
+                host?.containingBlockChanged()
+            } else if self.fitted != nil {
+                refreshFittedSheet()
+            }
+        }
     }
     private func scheduleTerminalSyncIfNeeded() {
+        guard fitted == nil else { return }
         guard !topLayer, let sheet = presentedSheet, let value = authoredDetents,
               SheetDetents.hasTerminalContent(value), let dialog else { return }
         let maxH = maximumDetentHeight ?? sheet.containerView?.safeAreaLayoutGuide.layoutFrame.height
@@ -243,9 +288,6 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
             view.addSubview(backdrop)
             scroller.backgroundColor = .clear
             scroller.contentInsetAdjustmentBehavior = .never
-            #if os(iOS)
-            scroller.keyboardDismissMode = .interactive
-            #endif
             scroller.delegate = self
             scroller.frame = view.bounds
             scroller.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -271,11 +313,14 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
         if let tint = ThemeRoles.color("AccentColor", in: view) { view.tintColor = tint }
         self.view = view
         paintSurface()
-        registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { (controller: DialogSheetController, _: UITraitCollection) in
+        registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self, UITraitPreferredContentSizeCategory.self, UITraitDisplayScale.self]) { (controller: DialogSheetController, _: UITraitCollection) in
             controller.paintSurface()
-            controller.scheduleTerminalSyncIfNeeded()
+            if controller.ownerLayout, controller.fitted != nil {
+                controller.invalidateMaximumForFit()
+            } else {
+                controller.scheduleTerminalSyncIfNeeded()
+            }
         }
-        scroller.keyboardDismissMode = .interactive
         #endif
         scroller.delegate = self
         scroller.frame = view.bounds
@@ -289,6 +334,8 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
         #if os(iOS)
         // The bar came, went or changed height: a fitted sheet holds it above the dialog.
         if authoredDetents == nil, barHeight != fittedBar, let sheet = presentedSheet { sheet.invalidateDetents() }
+        fittedDidLayoutSubviews()
+        if settlingInitialFit { return }
         scheduleTerminalSyncIfNeeded()
         #endif
         place()
@@ -430,7 +477,10 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
     }
 
     /// The dialog's box is `size` now: the sheet follows it, in UIKit's own
-    /// animation of a detent change.
+    /// animation of a detent change. A batch places the box with UIKit's
+    /// animations off (`Presenter.moveOrPlace`), which would put the sheet at
+    /// its new height at once, so in a batch the sheet follows as the batch's
+    /// sync configures it.
     func fit(_ size: CGSize) {
         let resized = size != box
         box = size
@@ -440,8 +490,9 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
         guard resized, !topLayer else { return }
         #if !os(tvOS)
         if authoredDetents == nil, let sheet = presentedSheet {
-            if viewIfLoaded?.window != nil, !ExactEnv.agentFreezes { sheet.animateChanges { sheet.invalidateDetents() } }
-            else { sheet.invalidateDetents() }
+            if viewIfLoaded?.window == nil || ExactEnv.agentFreezes { sheet.invalidateDetents() }
+            else if host?.applying == true { fittedOwed = true }
+            else { sheet.animateChanges { sheet.invalidateDetents() } }
         }
         #endif
     }
@@ -451,7 +502,7 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
     /// wide, not the sheet's whole width: UIKit adds the side insets around
     /// it (`.always`), so content as wide as the sheet would scroll sideways
     /// by them (a phone in landscape, the iPhone Duo's status column).
-    fileprivate func place() {
+    func place() {
         guard isViewLoaded, let dialog = scroller.subviews.lazy.compactMap({ $0 as? NodeView }).first else { return }
         if topLayer {
             // Centred in the window both ways, as HTML's modal dialog is
@@ -463,7 +514,10 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
             let above = scroller.bounds.height
             #endif
             let covered = scroller.bounds.height - above
-            if scroller.contentInset.bottom != covered { scroller.contentInset.bottom = covered; scroller.verticalScrollIndicatorInsets.bottom = covered }
+            if !ownerLayout, scroller.contentInset.bottom != covered {
+                scroller.contentInset.bottom = covered
+                scroller.verticalScrollIndicatorInsets.bottom = covered
+            }
             let s = max(1, view.traitCollection.displayScale), size = dialog.bounds.size, port = CGSize(width: scroller.bounds.width, height: above)
             let origin = CGPoint(x: PixelGrid.round(max(0, (port.width - size.width) / 2), scale: s),
                                  y: PixelGrid.round(max(0, (port.height - size.height) / 2), scale: s))
@@ -472,7 +526,25 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
             // Children past its box (a dialog its `max-height` caps) are reached by scrolling, as on the sheet.
             let content = CGSize(width: max(port.width, origin.x + size.width),
                                  height: max(port.height, origin.y + max(size.height, Self.overflow(of: dialog))))
-            if scroller.contentSize != content { scroller.contentSize = content }
+            if ownerLayout {
+                let writeTopLayer = {
+                    let terms = ScrollInsetsIOS.Terms(reach: [0, 0, 0, 0], reserved: [nil, nil, nil, nil],
+                                                      keyboard: [0, 0, covered, 0], bandReaches: [false, false, false, false],
+                                                      container: [false, false, false, false])
+                    var rows = ScrollInsetsIOS.Rows()
+                    rows.adjustment = .never
+                    ScrollInsetsIOS.write(self.scroller, in: self.view, terms: terms, rows: rows)
+                }
+                if content.height >= scroller.contentSize.height {
+                    if scroller.contentSize != content { scroller.contentSize = content }
+                    writeTopLayer()
+                } else {
+                    writeTopLayer()
+                    if scroller.contentSize != content { scroller.contentSize = content }
+                }
+            } else if scroller.contentSize != content {
+                scroller.contentSize = content
+            }
             return
         }
         let inset = scroller.adjustedContentInset
@@ -488,6 +560,15 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
         let content = CGSize(width: max(port, origin.x + size.width),
                              height: max(box.height, origin.y + max(size.height, overflow)))
         if scroller.contentSize != content { scroller.contentSize = content }
+        if ownerLayout {
+            let terms = ScrollInsetsIOS.Terms(reach: [0, 0, 0, 0], reserved: [nil, nil, nil, nil],
+                                              keyboard: [0, 0, 0, 0], bandReaches: [true, true, true, true],
+                                              container: [true, true, true, true])
+            var rows = ScrollInsetsIOS.Rows()
+            rows.adjustment = .always
+            let title = ScrollInsetsIOS.inlineTitleDepth(for: scroller, in: navigationController, item: navigationItem)
+            ScrollInsetsIOS.write(scroller, in: view, terms: terms, rows: rows, title: title)
+        }
     }
 }
 
@@ -495,14 +576,18 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
 /// until UIKit has finished dismissing its sheet, so the dialog stays where
 /// the person sees it until then.
 final class DialogSheets: NSObject, UIAdaptivePresentationControllerDelegate, DialogHosting {
-    private weak var presenter: Presenter?
+    weak var presenter: Presenter?
     /// Its presenter's root: what a sheet's surface resolves the theme by.
     var root: UIView? { presenter?.root }
+    /// Whether its presenter is applying a batch, whose sync configures each sheet.
+    var applying: Bool { presenter?.applying == true }
+    /// Whether its presenter's session runs under the owner layout (LLP 1123 stage 5).
+    var ownerLayout: Bool { presenter?.session?.ownerLayout == true }
     #if os(iOS)
     /// Its presenter's orientation lock, which each sheet answers.
     var orientationLock: OrientationLock? { presenter?.orientationLock }
     #endif
-    private final class Entry {
+    final class Entry {
         package let dialog: NodeView
         let incarnation: UInt64
         weak var parent: UIView?
@@ -541,7 +626,12 @@ final class DialogSheets: NSObject, UIAdaptivePresentationControllerDelegate, Di
             frame = dialog.frame
         }
     }
-    private var entries: [Entry] = []
+    var entries: [Entry] = []
+    #if os(iOS)
+    /// Live dialogs whose fitted sheet closed and need a one-shot `fitUnsettled = false` clear (D7).
+    var pendingUnsettledClears: Set<UInt32> = []
+    var rolledBackUnsettledClears: Set<UInt32> = []
+    #endif
     /// Still open in the document, waiting for a retiring route's UIKit stack.
     private var resuming: [Entry] = []
 
@@ -590,7 +680,7 @@ final class DialogSheets: NSObject, UIAdaptivePresentationControllerDelegate, Di
             return (entry.dialog.id, HostBlock(width: .size(size.width), height: .fit(size.height)))
         }
     }
-    fileprivate func containingBlockChanged() { presenter?.owners.publish(); contentMoved() }
+    func containingBlockChanged() { presenter?.owners.publish(); contentMoved() }
     /// A popover over a sheet is in its presentation container, outside
     /// the scroller: it follows its opener as the sheet's content moves.
     fileprivate func contentMoved() {
@@ -694,6 +784,7 @@ final class DialogSheets: NSObject, UIAdaptivePresentationControllerDelegate, Di
         #endif
         presenter.session?.natives.leaving(dialog)
         controller.scroller.addSubview(dialog)
+        KeyboardDrag.bind(controller.scroller, to: dialog) // It scrolls the dialog's overflow
         presenter.session?.natives.moved(dialog)
         controller.paintBackdrop()
         dialog.isHidden = false
@@ -714,9 +805,15 @@ final class DialogSheets: NSObject, UIAdaptivePresentationControllerDelegate, Di
             else if let self, let presenter = self.presenter {
                 presenter.flushPendingFocus()
                 if let field = old?.focused, live(field), presenter.focusedNode == nil { presenter.focusNode(field) }
+                #if os(iOS)
+                if entries.contains(where: { $0 === entry }) { entry.controller.refreshFittedSheet() }
+                #endif
             }
             DispatchQueue.main.async { self?.presenter?.menus.resumeAfterRouteDismissal() }
         }
+        #if os(iOS)
+        controller.settleInitialFit()
+        #endif
         // `autofocus` takes the keyboard each time it opens, as `showModal()` focuses it.
         let field = old == nil ? Self.autofocus(in: dialog) : old?.focused
         if let field, live(field), old == nil || presenter.focusedNode == nil { presenter.focusNode(field) }
@@ -775,26 +872,41 @@ final class DialogSheets: NSObject, UIAdaptivePresentationControllerDelegate, Di
         guard animated, controller.viewIfLoaded?.window?.windowScene != nil, controller.presentingViewController != nil else {
             ended(entry, cancelled: cancelled)
             if controller.presentingViewController != nil {
-                leave { owner?.dismiss(animated: false) { [weak self] in self?.presenter?.menus.resumeAfterRouteDismissal() } }
+                leave { owner?.dismiss(animated: false) { [weak self] in self?.sheetGone() } }
             }
             return
         }
         leave { owner?.dismiss(animated: animated) { [weak self] in self?.ended(entry, cancelled: cancelled) } }
+    }
+    /// Its owner presents nothing now: a held confirmation shows, and a
+    /// route presentation the sheet held back goes ahead at once rather
+    /// than at the next batch (a top-layer dialog's dismissal has no
+    /// transition for the route to wait on).
+    private func sheetGone() {
+        presenter?.menus.resumeAfterRouteDismissal()
+        presenter?.navigation.presentationCleared()
     }
     /// The sheet has gone: the dialog goes back under its authored parent,
     /// hidden, at its kernel frame, and the focus goes back where it was.
     private func ended(_ entry: Entry, cancelled: Bool, restoreFocus: Bool = true) {
         guard let at = entries.firstIndex(where: { $0 === entry }) else { return }
         entries.remove(at: at)
+        KeyboardDrag.bind(entry.controller.scroller, to: nil) // however it ended
         let cancelled = cancelled || entry.cancelled
         defer {
             DispatchQueue.main.async { [weak self] in
                 guard entry.presented.presentingViewController == nil else { return }
-                self?.presenter?.menus.resumeAfterRouteDismissal()
+                self?.sheetGone()
             }
         }
         let dialog = entry.dialog
         #if os(iOS)
+        if !resetting,
+           entry.controller.ownerLayout,
+           entry.controller.fitted != nil || entry.controller.clearFittedOnPublish,
+           live(dialog) {
+            pendingUnsettledClears.insert(dialog.id)
+        }
         presenter?.navigation.endDialogBar(dialog)
         #endif
         if dialog.pressContact?.responderContact?.routesBubbledPress == true { dialog.cancelPressContact() }
@@ -991,8 +1103,13 @@ final class DialogSheets: NSObject, UIAdaptivePresentationControllerDelegate, Di
     private func projectBar(_ entry: Entry) {
         guard let presenter, let nav = entry.controller.navigationController else { return }
         let hidden = nav.isNavigationBarHidden
+        let large = entry.controller.navigationItem.largeTitleDisplayMode
         _ = presenter.navigation.projectDialogBar(entry.dialog, on: entry.controller)
-        if nav.isNavigationBarHidden != hidden { entry.controller.view.setNeedsLayout() }
+        if nav.isNavigationBarHidden != hidden || entry.controller.navigationItem.largeTitleDisplayMode != large {
+            nav.navigationBar.setNeedsLayout()
+            nav.view.setNeedsLayout()
+            entry.controller.view.setNeedsLayout()
+        }
     }
     #endif
 
@@ -1025,9 +1142,17 @@ final class DialogSheets: NSObject, UIAdaptivePresentationControllerDelegate, Di
     private func exiting(_ entry: Entry) -> Bool {
         entry.controller.topLayer && presenter?.isLeaving(entry.dialog) == true && entry.dialog.superview === entry.controller.scroller
     }
+    private var resetting = false
+
     func reset() {
+        resetting = true
+        defer { resetting = false }
         resuming.removeAll()
         for entry in entries.reversed() where !entry.closing { dismiss(entry, animated: false, cancelled: false) }
+        #if os(iOS)
+        pendingUnsettledClears.removeAll()
+        rolledBackUnsettledClears.removeAll()
+        #endif
     }
 }
 
@@ -1055,8 +1180,13 @@ extension DialogSheetController: PaintsSheetSurface {
 
 // A sheet a person drags between detents changes its ground with no batch.
 extension DialogSheets: UISheetPresentationControllerDelegate {
+    /// UIKit calls it only when the person picks the detent: a native change whose sample the owners tell (LLP 1123 D6).
     func sheetPresentationControllerDidChangeSelectedDetentIdentifier(_ sheetPresentationController: UISheetPresentationController) {
-        entries.first { $0.presented.sheetPresentationController === sheetPresentationController }?.controller.paintSurface()
+        if let presenter { presenter.session?.nativeChange { presenter.owners.awaitSample($0) } }
+        if let controller = entries.first(where: { $0.presented.sheetPresentationController === sheetPresentationController })?.controller {
+            controller.paintSurface()
+            controller.selectedDetentChangedForFit()
+        }
     }
 }
 #endif

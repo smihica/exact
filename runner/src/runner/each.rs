@@ -12,7 +12,7 @@ use super::{DataSource, Runner, RunnerError, Target};
 use crate::held::Held;
 use crate::vm::{self, Env, Trap};
 use exact_plan::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// One element's request.
 #[derive(Clone)]
@@ -52,8 +52,8 @@ pub(super) struct PageAnswers {
     by_path: HashMap<String, Vec<usize>>,
     /// The answer after the last one taken.
     next: usize,
-    /// Which answers an element took.
-    taken: Vec<bool>,
+    /// The row and answer index of each take, in order.
+    taken: Vec<(usize, usize)>,
     /// The store's revision when the boot took the page's answers, which an
     /// element's answer stands for, as a declared seed's does: a store write
     /// in the boot's own settlement asks a store reader again.
@@ -62,7 +62,6 @@ pub(super) struct PageAnswers {
 
 impl PageAnswers {
     pub(super) fn new(answers: Vec<PageAnswer>, store_revision: u64) -> PageAnswers {
-        let taken = vec![false; answers.len()];
         let mut by_path = HashMap::<_, Vec<_>>::new();
         for (at, answer) in answers.iter().enumerate() {
             if let Some(path) = &answer.path {
@@ -73,7 +72,7 @@ impl PageAnswers {
             answers,
             by_path,
             next: 0,
-            taken,
+            taken: Vec::new(),
             store_revision,
         }
     }
@@ -91,7 +90,7 @@ impl PageAnswers {
     /// order of their rows, which is the list's unless the list changed
     /// during the render. An element the list moved is found by a scan; one
     /// the render did not answer costs a scan that finds nothing.
-    fn take(&mut self, path: Option<&str>, args: &[Value]) -> Option<&PageAnswer> {
+    fn take(&mut self, row: usize, path: Option<&str>, args: &[Value]) -> Option<&PageAnswer> {
         let at = if let Some(path) = path {
             let candidates = self.by_path.get(path)?;
             let next = candidates.partition_point(|&at| at < self.next);
@@ -107,13 +106,17 @@ impl PageAnswers {
                 .find(|&at| self.answers[at].path.is_none() && self.answers[at].args == args)
         }?;
         self.next = at + 1;
-        self.taken[at] = true;
+        self.taken.push((row, at));
         Some(&self.answers[at])
     }
 
     /// How many of the answers an element took.
     pub(super) fn taken(&self) -> usize {
-        self.taken.iter().filter(|taken| **taken).count()
+        self.taken
+            .iter()
+            .map(|(_, at)| at)
+            .collect::<HashSet<_>>()
+            .len()
     }
 }
 
@@ -155,7 +158,7 @@ impl<D: DataSource> Runner<D> {
         let path = self.owned_row(i).map(|o| o.path.clone());
         let page = self.resources[family].page_answers.as_mut()?;
         let store_revision = page.store_revision;
-        let answer = page.take(path.as_deref(), args)?;
+        let answer = page.take(i, path.as_deref(), args)?;
         let (value, again, reads) = (answer.value.clone(), answer.again, answer.reads);
         self.seed_reads(i, reads);
         if again && self.source_ready(self.plan.str(self.resource_row(i).source)) {
@@ -163,6 +166,7 @@ impl<D: DataSource> Runner<D> {
             force.push(i);
         } else if again {
             self.resources[i].stale = true;
+            self.note_boot_ask(i);
         }
         Some(super::ResourceState {
             inspection_generation: 0,
@@ -289,10 +293,9 @@ impl<D: DataSource> Runner<D> {
 
     /// A member of family `i` for the element `item` keyed `key`: a copy of
     /// the family's row that asks for one element and answers its type. It
-    /// takes the row of a member whose element left, when one has no
-    /// request in flight (a child a tool started can outlive its element,
-    /// LLP 1133.007 D13), so a family keeps no more rows than the elements
-    /// one settlement holds: those that stay, leave and join.
+    /// reuses a departed member's row to bound growth across settlements,
+    /// unless a request still holds it (LLP 1133.007 D13). A member a pass
+    /// leaves unlisted keeps its row until the settlement stands.
     fn add_member(&mut self, i: usize, key: String, item: Value) -> usize {
         let free =
             (self.resources.iter().map(|row| &row.member).enumerate()).position(|(m, row)| {
@@ -316,6 +319,7 @@ impl<D: DataSource> Runner<D> {
         };
         if let Some(m) = free {
             self.refresh_next.retain(|r| *r != m);
+            self.launch.retain(|r| *r != m);
             self.forget_resource_row(m);
             self.resources[m] = resource;
             m
@@ -361,14 +365,16 @@ impl<D: DataSource> Runner<D> {
         for &m in leaving {
             self.forget(Target::Resource(m));
             let mut member = self.resources[m].member.take().expect("a member");
+            if let Some(page) = self.resources[member.family].page_answers.as_mut() {
+                page.taken.retain(|(row, _)| *row != m);
+            }
             member.gone = true;
             self.resources[m] = super::resources::ResourceRow {
                 member: Some(member),
                 ..Default::default()
             };
-            self.refresh_next.retain(|r| *r != m);
+            self.reconciling.retain(|r| *r != m);
         }
-        self.forget_member_writes(leaving);
         self.sync_pending_flags();
     }
 
@@ -384,58 +390,5 @@ impl<D: DataSource> Runner<D> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Answer, DataError, Store};
-    use exact_kernel::Kernel;
-    /// `look(u)` answers at once, with `u` as the phase.
-    struct Look;
-
-    impl DataSource for Look {
-        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-            Err(DataError::UnknownSource(source.into()))
-        }
-
-        fn answer(&mut self, _: &mut Store, _: &str, args: &[Value]) -> Result<Answer, DataError> {
-            Ok(Answer::Now(Value::record(vec![args[0].clone()])))
-        }
-    }
-
-    /// A member whose element left is a row a later element takes: a window
-    /// moved half a window at a time, many times over and back again, keeps as
-    /// many rows as one move has elements (those that stay, leave and join). The
-    /// list reads a resource declared after it, so its elements are read in a
-    /// later sweep than the members whose elements left.
-    #[test]
-    fn a_list_whose_elements_change_keeps_rows_for_the_elements_live() {
-        let plan = contract::compile(
-        "shape Got\n  phase: string\ncomponent App\n  state ids: string[] = []\n  resource got = look(u) for u in ids.filter(x => x != skip.phase) as shape Got\n  resource skip = look(\"none\") as shape Got\n  action show(xs: string[])\n    ids = xs\n  derive phases = got.map(g => g.phase).join(\",\")\n  view\n    text phases\n",
-    )
-    .unwrap();
-        let mut r = Runner::boot(
-            plan,
-            Look,
-            Kernel::with_monospace(),
-            Default::default(),
-            "/",
-        )
-        .unwrap();
-        let declared = r.declared_resources().len();
-        let mut most = 0;
-        for round in 0..300 {
-            // Pages 0, 1, 0, 1, 2, 1, 2, 3, 2…: keys leave and return.
-            let page = round / 3 + usize::from(round % 3 == 1);
-            let ids: Vec<String> = (page * 25..page * 25 + 50).map(|n| n.to_string()).collect();
-            let list = Value::list(ids.iter().map(|s| Value::str(s)).collect());
-            r.act("show", vec![list]).unwrap();
-            let phases = r.derive("phases").unwrap().as_str().unwrap().to_string();
-            assert_eq!(phases, ids.join(","), "round {round}");
-            most = most.max(r.resources.len());
-        }
-        assert_eq!(r.declared_resources().len(), declared);
-        assert!(
-            most <= declared + 75,
-            "{most} rows for 50 elements live and 25 joining"
-        );
-    }
-}
+#[path = "each_tests.rs"]
+mod tests;

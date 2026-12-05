@@ -33,6 +33,21 @@ extension NodeView {
     /// focusable element hears these (a clipboard event goes to the focus).
     static let focusEvents: Set<String> = ["focus", "blur", "key", "keyup", "copy", "cut", "paste"]
 
+    /// Whether this node's handlers make it focusable. The first root hears
+    /// a key and the clipboard with nothing focused (`Presenter.keyRoot`),
+    /// so those handlers alone do not make it so: as a Tab stop it would
+    /// take the focus at every click on the page's text. Beside a `press`,
+    /// `focus` or `blur` handler they count as on any node, and the root is
+    /// the stop the web's `tab_stop` makes it
+    /// (host/web/src/element_semantic.rs). Not on tvOS, where a node hears
+    /// the remote only as the focus.
+    var hearsFocusEvents: Bool {
+        #if !os(tvOS)
+        if presenter?.keyRoot === self, handlers.isDisjoint(with: ["focus", "blur", "press"]) { return false }
+        #endif
+        return !handlers.isDisjoint(with: Self.focusEvents)
+    }
+
     /// The event an edit action is, and the node that hears it here. A
     /// field's or text area's is its editor's (`fieldClipboard`).
     func clipboardTarget(_ action: Selector) -> (kind: UInt32, node: NodeView)? {
@@ -66,10 +81,10 @@ extension NodeView {
     /// and `board`'s in their place. True when an action called
     /// `preventDefault()`: the editor skips its own cut, copy or paste, as
     /// the DOM's default is cancelled.
-    func fieldClipboard(_ action: Selector, text: String? = nil, board: Pasteboard? = nil) -> Bool {
+    func fieldClipboard(_ action: Selector, text: String? = nil, board: Pasteboard? = nil, files: [String]? = nil) -> Bool {
         guard let presenter, let (kind, node) = clipboardHearer(action) else { return false }
         presenter.defaultPrevented = false
-        if kind == 34 { node.sendPaste(text: text, board: board ?? (text == nil ? Self.generalPasteboard : nil)) } else { presenter.clipboard(node.id, kind, "") }
+        if kind == 34 { node.sendPaste(text: text, board: board ?? (text == nil ? Self.generalPasteboard : nil), files: files) } else { presenter.clipboard(node.id, kind, "") }
         let prevented = presenter.defaultPrevented
         presenter.defaultPrevented = false
         return prevented
@@ -81,8 +96,8 @@ extension NodeView {
 
     /// An editor's `action` (its copy, cut or paste): the event first, then
     /// `perform`, the editor's own, unless an action prevented it.
-    static func fieldEdit(_ owner: NodeView?, _ action: Selector, _ perform: () -> Void) {
-        if cutting || owner?.fieldClipboard(action) != true {
+    static func fieldEdit(_ owner: NodeView?, _ action: Selector, board: Pasteboard? = nil, files: [String]? = nil, _ perform: () -> Void) {
+        if cutting || owner?.fieldClipboard(action, board: board, files: files) != true {
             let outer = cutting
             cutting = cutting || action == #selector(cut(_:))
             defer { cutting = outer }
@@ -163,13 +178,29 @@ extension NodeView {
         return super.canPerformAction(action, withSender: sender)
     }
     #if os(iOS)
+    /// Whether this field or text area accepts edits (neither disabled nor read-only).
+    var fieldIsEditable: Bool {
+        !disabled && props["editable"] != "false" && (field?.isEnabled ?? true) && (textArea?.isEditable ?? true)
+    }
     /// A paste listener can receive images or file URLs that a plain editor cannot insert.
-    func pastesFiles(_ action: Selector) -> Bool {
-        guard [#selector(UIResponderStandardEditActions.paste(_:)), #selector(UIResponderStandardEditActions.pasteAndMatchStyle(_:))].contains(action),
-              clipboardHearer(#selector(paste(_:))) != nil else { return false }
-        let board = UIPasteboard.general
-        // UIKit writes both web and file URLs as public.url.
-        return board.hasImages || (board.hasURLs && board.urls?.contains(where: \.isFileURL) == true)
+    /// Query only metadata (`hasImages`, `hasURLs`); reading `urls` while validating the edit
+    /// menu triggers iOS's paste alert before the person pastes. UIKit writes both web and
+    /// file URLs as `public.url`, so file URLs are separated at the paste itself (`pasteClaim`).
+    /// https://developer.apple.com/documentation/uikit/uipasteboard#Using-pasteboards
+    func pastesFiles(_ action: Selector, on board: UIPasteboard? = nil) -> Bool {
+        guard isPasteAction(action), clipboardHearer(#selector(paste(_:))) != nil else { return false }
+        let board = board ?? .general
+        return board.hasImages || board.hasURLs
+    }
+    /// Metadata-only check for attachments a read-only single-line field can decline
+    /// without blocking web links (images, including image+text, and `public.file-url`).
+    func pastesDeclaredAttachment(_ action: Selector, on board: UIPasteboard? = nil) -> Bool {
+        guard isPasteAction(action), clipboardHearer(#selector(paste(_:))) != nil else { return false }
+        let board = board ?? .general
+        return board.hasImages || (board.hasURLs && board.types(forItemSet: nil)?.contains(where: { $0.contains("public.file-url") }) == true)
+    }
+    private func isPasteAction(_ action: Selector) -> Bool {
+        [#selector(UIResponderStandardEditActions.paste(_:)), #selector(UIResponderStandardEditActions.pasteAndMatchStyle(_:))].contains(action)
     }
     private var hasSelectedText: Bool { presenter?.textSelection.hasSelection(in: self) == true }
     private var canSelectAllText: Bool { presenter?.textSelection.canSelectAll(in: self) == true }
@@ -315,7 +346,7 @@ extension Agent {
             if !v.fieldClipboard(action, text: text ?? "", board: board), edit == "paste" {
                 v.presenter?.fieldSelections.withIntent(v, "insertFromPaste") { v.insertAtFieldSelection(text ?? "") }
             }
-            return ["typed": Int(v.id), "clipboard": edit, "delivery": "recognized", "value": v.fieldText]
+            return ["typed": Int(v.id), "clipboard": edit, "delivery": "recognized", "value": Agent.shownValue(v.fieldText, of: v)]
         }
         v.clipboard(action, text: text ?? "", board: board)
         return ["typed": Int(v.id), "clipboard": edit, "delivery": "recognized"]

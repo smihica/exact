@@ -6,33 +6,36 @@ import { withLook, appleColors } from '../look.mjs';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { glueCase, glueDeclarations, hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 import { decodePng } from '../../../scripts/png.mjs';
-import { readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { EXE } from '../../../scripts/paths.mjs';
 import { engineTests } from '../../../scripts/coverage.mjs';
 
 const engineTest = await engineTests();
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const shell = read('../index.html'), neutral = read('../neutral.css');
-// How both runtimes draw a symbol: its mask in its tint, `--exact-tint`.
-const symbolStyle = JSON.parse(read('../glue.js').match(/symbolStyle\.textContent = ("(?:[^"\\]|\\.)*")/)[1]);
 // The neutral look alone, its roles the neutral column's: the Apple colours a build lays over it, in every
 // browser, are apple-colors.test.mjs's
 const sheet = () => withLook(shell).match(/<style>([\s\S]*?)<\/style>/)[1].replace(appleColors(), '');
+// A fixture's script sets `window.ready` as it ends. One that throws, or does not parse, fails the test with its error.
+// The promise resolves to the errors the page reports after that, for a test to find empty at its end.
+const ready = (page, html, errors = []) => Promise.race([page.setContent(html).then(() => page.waitForFunction('window.ready === true')).then(() => errors),
+  new Promise((_, reject) => page.on('pageerror', (error) => { errors.push(String(error)); reject(error); }))]);
 
 test('a build composes the neutral sheet, then Apple\'s colours, after the browser resets', () => {
   expect(withLook(shell)).toBe(shell.replace('</style>', () => neutral + appleColors() + '</style>'));
 });
 
-test('route header geometry is the schema\'s neutral default', () => {
+test('route header geometry is the schema\'s neutral default, its top padded by the route\'s inset', () => {
   const rows = JSON.parse(read('../../../kernel/tables/schema.json')).metrics;
   const value = (name) => rows.find(([n]) => n === `header-${name}`).at(-1);
   const px = (name) => value(name) === 0 ? '0' : `${value(name)}px`;
   const rule = shell.match(/:where\(#exact-root [^\n{]+ > header:where\(:not\(\[data-exact-site\], \[data-exact-said~="appearance"\]\)\)\) \{([^}]+)\}/)[1];
   const declarations = Object.fromEntries([...rule.matchAll(/([\w-]+):\s*([^;]+);/g)].map((m) => [m[1], m[2]]));
-  expect(declarations).toEqual({ position: value('position'), top: px('top'), 'min-height': px('min-height'), padding: `${px('padding-block')} ${px('padding-inline')}` });
+  expect(declarations).toEqual({ position: value('position'), top: px('top'), 'min-height': px('min-height'), padding: `calc(${px('padding-block')} + var(--exact-safe-area-inset-top)) ${px('padding-inline')} ${px('padding-block')}` });
+  expect([...shell.matchAll(/ > header:where\(:not\(\[data-exact-site\], \[data-exact-said~="appearance"\]\)\)\) \{ padding-top: ([^;]+); \}/g)].map((m) => m[1])).toEqual([px('padding-block'), px('padding-block')]); // the bars that pad by no band: a `navigationBar="none"` route's, a browser popover's
 });
 
 test('the neutral sheet\'s colours are the role table\'s neutral column', () => {
@@ -67,18 +70,18 @@ test('the neutral sheet\'s lengths and ratios are the metric table\'s neutral co
   const length = (name) => { const v = value.get(name); return typeof v === 'number' ? `${v}px` : v.replace(/^0\./, '.'); };
   // The properties each length is written on.
   const WHERE = {
-    'control-height': ['min-height', 'min-width', 'height', 'padding-inline-end'], 'control-height-coarse': ['min-height', 'min-width', 'height'],
+    'control-height': ['min-height', 'height', 'padding-inline-end', '--exact-button-floor'], 'control-height-coarse': ['min-height', 'height', '--exact-button-floor'],
     'control-radius': ['border-radius'], 'surface-radius': ['border-radius'], 'sheet-wide-radius': ['border-radius'], 'mark-radius': ['border-radius'], 'segment-radius': ['border-radius'],
-    'control-line': ['border', 'border-top', 'border-bottom', 'border-inline-end', '--exact-raised', '--exact-modal', 'box-shadow'], // a list row's separator is a line in its box
+    'control-line': ['border', 'border-top', 'border-bottom', 'border-inline-start', 'border-inline-end', 'border-block-width', 'border-inline-width', '--exact-raised', '--exact-modal', 'box-shadow'], // a list row's separator is a line in its box
     'focus-ring-offset': ['outline-offset'],
     'mark-size': ['width', 'height', 'background'], 'mark-size-coarse': ['width', 'height'],
     'switch-width': ['width'], 'switch-height': ['height'], 'range-height': ['height'], 'range-track': ['height'], 'range-thumb-line': ['border'],
-    'button-padding-block': ['padding'], 'button-padding-inline': ['padding'], 'button-padding-inline-symbol': ['padding-inline'],
+    'button-padding-block': ['padding-block'], 'button-padding-inline': ['padding', 'padding-inline'], 'button-padding-inline-symbol': ['padding-inline'],
     'field-padding-block': ['padding'], 'field-padding-block-coarse': ['padding-block'], 'field-padding-inline': ['padding'],
     'file-padding-block': ['padding'], 'file-gap': ['margin-inline-end'],
-    'segmented-padding': ['padding'], 'segment-padding-block': ['padding'], 'segment-padding-inline': ['padding'], 'segment-height-coarse': ['min-height'],
+    'segmented-padding': ['padding'], 'segment-padding-block': ['padding-block'], 'segment-padding-inline': ['padding-inline'], 'segment-height-coarse': ['min-height'],
     'segment-shadow-y': ['box-shadow'], 'segment-shadow-blur': ['box-shadow'],
-    'tabbar-height': ['min-height'], 'tabbar-padding-block': ['padding'], 'tabbar-padding-inline': ['padding'], 'tabbar-font': ['font-size'],
+    'tabbar-height': ['min-height'], 'tabbar-padding-block': ['padding-block', 'min-height', '--exact-tab-padding-block'], 'tabbar-padding-inline': ['padding-inline'], 'tabbar-clearance': ['--exact-tab-bar-lift'], 'tabbar-font': ['font-size'],
     'tabbar-badge-height': ['min-width', 'height'], 'tabbar-badge-padding': ['padding-inline', 'margin-inline-start'], 'tabbar-badge-font': ['font-size'],
     'button-image-gap': ['--exact-button-column-gap', '--exact-button-row-gap'],
     'tabbar-symbol': ['width', 'height'], 'tabbar-gap': ['--exact-button-space-height'],
@@ -86,8 +89,8 @@ test('the neutral sheet\'s lengths and ratios are the metric table\'s neutral co
     'back-padding-start': ['padding'], 'back-padding-end': ['padding'], 'bar-symbol-size': ['font-size'],
     'alert-width': ['width'], 'alert-margin': ['width'], 'alert-padding': ['padding'], 'alert-gap': ['gap'], 'alert-action-gap': ['gap'],
     'alert-title': ['font-size'], 'alert-message-gap': ['margin-bottom', 'margin-top'], 'alert-scroll-gutter': ['padding-inline-end'],
-    'menu-min-width': ['min-width'], 'menu-max-width': ['max-width'], 'menu-margin': ['max-width'], 'menu-padding': ['padding'], 'menu-offset': ['margin'], 'popover-padding': ['padding'], 'popover-margin': ['margin', 'margin-left'],
-    'menu-row-height': ['min-height'], 'menu-row-padding-block': ['padding'], 'menu-row-padding-inline': ['padding', 'padding-inline-start'], 'menu-row-gap': ['--exact-button-space-width', 'margin-inline-end', 'padding-inline-start', 'margin-inline-start'],
+    'menu-min-width': ['min-width'], 'menu-max-width': ['max-width'], 'menu-margin': ['max-width', 'max-height'], 'menu-padding': ['padding'], 'menu-offset': ['margin'], 'popover-padding': ['padding'], 'popover-margin': ['margin', 'margin-left'],
+    'menu-row-height': ['min-height'], 'menu-row-padding-block': ['padding', 'padding-block'], 'menu-row-padding-inline': ['padding', 'padding-inline', 'padding-inline-start'], 'menu-row-gap': ['--exact-button-space-width', 'margin-inline-end', 'padding-inline-start', 'margin-inline-start'],
     'sheet-wide': ['@media'], 'sheet-width': ['width'], 'sheet-height': ['height', 'max-height'], 'sheet-margin': ['width', 'height', 'max-height', '--exact-sheet-stack-room'], 'sheet-top': ['inset', 'max-height', 'top'], 'sheet-stack-offset': ['top', '--exact-sheet-stack-offset', '--exact-sheet-step-rise', 'grid-template-rows'], 'sheet-wide-step-inset': ['--exact-sheet-step-scale'], 'sheet-compact-height': ['@media'],
     'sheet-padding': ['padding', 'margin', 'margin-inline-end', 'padding-inline-end'], 'sheet-gap': ['padding', 'margin'], 'sheet-action-gap': ['margin'],
     'list-row-inset': ['padding-left', 'padding-right'],
@@ -100,6 +103,7 @@ test('the neutral sheet\'s lengths and ratios are the metric table\'s neutral co
   // The large title's size at the web's 16 px root, from the text style table.
   const largeTitle = schema.textStyles.find(([name]) => name === 'large-title')[5][schema.textStyleBodies.indexOf(16)];
   const DERIVED = {
+    '@media': [`${2 * value.get('sheet-wide')}px`], // two wide widths: a folded window under them has a segment that is not wide
     'min-height': [`${2 * value.get('segmented-padding')}px`], // a segment is the control's height less the track's padding either side
     'border-radius': ['1em', half('range-track', 'px'), `${parseFloat(value.get('tabbar-badge-height')) / 2}rem`.replace(/^0\./, '.')], // the switch and a tab's badge are pills (any radius of half its height or more); the track's ends are round
     'margin-top': [half('range-track', 'px'), '.625em'], // a range's thumb is centred on its track: half the track less half the thumb
@@ -107,17 +111,17 @@ test('the neutral sheet\'s lengths and ratios are the metric table\'s neutral co
     'box-shadow': ['64px'], // a hovered row's wash reaches the card's edge, past any inset a row has
     'font-size': ['1em'], // an alert's message is the body size
     'margin-block': [`${largeTitle / 16}rem`], // a bar's level-1 title takes the large title's line
-    'margin': ['.5em', '1rem', '1em'], '--exact-symbol-away': ['.5em'], '--exact-symbol-toward': ['.5em'], // a button's symbol overhangs its 1em place by half its growth (a bar item's, its 1rem place)
-    'padding-block': ['.125em'], // a written height keeps room for a titled button's symbol's ink past its place
+    'margin': ['.5em', '1rem', '1em', half('menu-margin', 'px')], '--exact-symbol-away': ['.5em'], '--exact-symbol-toward': ['.5em'], // a button's symbol overhangs its 1em place by half its growth (a bar item's, its 1rem place); a menu keeps half its viewport margin on each side
+    '--exact-button-block-inset': ['.125em'], // a written height keeps room for a titled button's symbol's ink past its place
     'width': ['1em'], 'height': ['1em'], // a bar item's symbol is its em square times its scale, as a button face's is
     'overflow-clip-margin': ['.5em'], // a generated sheet title keeps the same ink margin as a text title
     'mask': ['1em'], // a checked menu row's checkmark is drawn in its font's em square
-    'padding-inline-start': ['1em'], 'margin-inline-start': ['1em'], 'top': ['.5em'], // a raster row reserves the mark's square and centres it vertically
+    'padding-inline-start': ['1em'], 'margin-inline-start': ['1em'], 'top': ['.5em', half('menu-margin', 'px')], 'right': [half('menu-margin', 'px')], 'bottom': [half('menu-margin', 'px')], // a raster row reserves the mark's square and centres it vertically; clamped menus keep half their viewport margin off each edge
   };
   const lengths = (text) => [...text.matchAll(/(?<![\w.#])(\d*\.?\d+)(px|rem|em)\b/g)].map((m) => m[0]).filter((token) => parseFloat(token) !== 0);
   const declarations = (css) => [...css.replace(/\/\*[\s\S]*?\*\//g, '').replace(/url\("[^"]*"\)/g, '').matchAll(/\{([^{}]*)\}/g)]
     .flatMap((body) => [...body[1].matchAll(/(?:^|;)\s*([-\w]+)\s*:\s*([^;]+)/g)].map((m) => [m[1], m[2]]))
-    .concat([...css.matchAll(/@media \(([^)]*)\)/g)].map((m) => ['@media', m[1]]));
+    .concat([...css.matchAll(/@media\s+([^{}]+)\{/g)].map((m) => ['@media', m[1]]));
   const census = (css, where) => {
     const allowed = new Map(), written = new Set(), stray = [];
     for (const [name, properties] of Object.entries(where)) for (const p of properties) allowed.set(p, [...(allowed.get(p) ?? []), [name, length(name)]]);
@@ -273,8 +277,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
   try {
     for (const scheme of ['light', 'dark']) {
       const page = await (await browser.newContext({ viewport: { width: 700, height: 500 }, colorScheme: scheme })).newPage();
-      await page.setContent(`<style>${sheet()}</style>${checkMenus}<script>${helpers}</script><script>for (const id of ['checks', 'outer', 'inner', 'outer2', 'inner2']) document.getElementById(id).showPopover(); window.ready = true;</script>`);
-      await page.waitForFunction('window.ready === true');
+      await ready(page, `<style>${sheet()}</style>${checkMenus}<script>${helpers}</script><script>for (const id of ['checks', 'outer', 'inner', 'outer2', 'inner2']) document.getElementById(id).showPopover(); window.ready = true;</script>`);
       const at = (name) => [engine, scheme, name];
       // The rows are a radio's and a checkbox's, each with one role.
       expect([at('roles'), await page.evaluate(() => ['on', 'box'].map((id) => [document.getElementById(id).getAttribute('role'), document.getElementById(id).outerHTML.split(' role=').length - 1]))])
@@ -303,8 +306,7 @@ engineTest.chromium('chromium: a checked menu row keeps its mark under forced co
   const browser = await launch('chromium');
   try {
     const page = await (await browser.newContext({ viewport: { width: 700, height: 500 }, forcedColors: 'active' })).newPage();
-    await page.setContent(`<style>${sheet()}</style>${checkMenus}<script>${helpers}</script><script>document.getElementById('checks').showPopover(); window.ready = true;</script>`);
-    await page.waitForFunction('window.ready === true');
+    await ready(page, `<style>${sheet()}</style>${checkMenus}<script>${helpers}</script><script>document.getElementById('checks').showPopover(); window.ready = true;</script>`);
     const look = await checkLook(page, ['on', 'off', 'dim']);
     expect([look.on.painted, look.off.painted, look.dim.painted]).toEqual([true, false, true]);
     expect([look.on.ink, look.dim.ink]).toEqual(await page.evaluate(() => [rgba('ButtonText'), rgba('GrayText')]));
@@ -473,8 +475,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
       const context = await browser.newContext({ viewport: { width: 1000, height: 700 }, colorScheme: scheme });
       const page = await context.newPage();
       // The navigation glue's `contextAt`, which both runtimes open a context menu through.
-      await page.setContent(`<style>${sheet()}</style>${fixture}<script>${helpers}</script><script type="module">${read('../navigation.js')}\nwindow.contextAt = contextAt; window.ready = true;</script>`);
-      await page.waitForFunction('window.ready === true');
+      await ready(page, `<style>${sheet()}</style>${fixture}<script>${helpers}</script><script type="module">${read('../navigation.js')}\nwindow.contextAt = contextAt; window.ready = true;</script>`);
       const at = (name) => [engine, scheme, name];
       const got = await page.evaluate(() => ({
         page: [color('exact-root'), rgba(getComputedStyle(document.documentElement).backgroundColor)],
@@ -587,13 +588,13 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
       // one, with no wash, hovered or not; glass takes a white wash. An authored press (a paint, a scale) adds to the
       // highlight, as on iOS (NativeButtonsIOS.swift highlights whatever press is written); a disabled button takes
       // none, and a menu's or a chooser's row keeps its own look.
-      await page.evaluate((symbols) => {
-        document.head.insertAdjacentHTML('beforeend', `<style>${symbols} #exact-root#exact-root .own-tint { --exact-tint: rgb(52, 199, 89); }</style>`);
+      await page.evaluate(() => {
+        document.head.insertAdjacentHTML('beforeend', `<style>#exact-root#exact-root .own-tint { --exact-tint: rgb(52, 199, 89); }</style>`);
         const symbol = (id, own = '') => `<img data-symbol-path="M0 0h1v1H0z" alt="" id="${id}" ${own}>`;
         document.getElementById('item').insertAdjacentHTML('afterend', '<button type="button" data-native data-button-style="plain" id="item-plain" style="display:grid"><span data-exact-text>Plain</span></button><button type="button" data-native data-button-style="filled" id="item-filled" style="display:grid"><span data-exact-text>Filled</span></button>');
         document.getElementById('said').insertAdjacentHTML('beforeend', `<div data-exact-chooser id="choices"><button type="button" data-native data-button-style="plain" data-exact-on="press" id="choice-plain" style="display:grid"><span data-exact-text>Plain</span></button></div><div id="held-looks"><button type="button" data-native data-button-style="filled" id="opaque" style="display:grid;--exact-accent:var(--exact-secondary-grouped-background)"><span data-exact-text>Lock</span></button><button type="button" data-native data-button-style="filled" id="translucent" style="display:grid;--exact-accent:var(--exact-quaternary-fill)"><span data-exact-text>Lock Trunk</span>${symbol('unsaid')}${symbol('own-inline', 'style="--exact-tint:rgb(52, 199, 89)"')}${symbol('own-class', 'class="own-tint"')}</button><button type="button" data-native data-button-style="glass" id="glass" style="display:grid"><span data-exact-text>Last Parked</span></button><button type="button" data-native data-button-style="filled" id="filled-own" style="display:grid;--exact-accent:var(--exact-secondary-grouped-background);--exact-press-opacity:.5"><span data-exact-text>Own</span></button><button type="button" data-native data-button-style="tinted" id="tinted" style="display:grid"><span data-exact-text>Tinted</span></button></div>`);
         document.querySelector('#sheet > header').insertAdjacentHTML('beforeend', '<button type="button" data-native data-button-style="plain" aria-label="Cancel" id="sheet-cancel"><img data-symbol-source="symbol:sf/xmark" alt=""></button>');
-      }, symbolStyle);
+      });
       // A button's fill, its image's colour ('none' for none), its opacity and its face's (its first child's, or the
       // name its `::after` draws), and its symbols' ink, at rest and held.
       const highlight = (id, pseudo) => page.evaluate(([id, pseudo]) => {
@@ -728,7 +729,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
       // one placed at an inset point takes no inline margin. Each is what it measured, or why it could not.
       const edge = await page.evaluate(() => {
         if (!CSS.supports('position-area', 'block-end')) return 'no anchor positioning';
-        document.getElementById('exact-root').insertAdjacentHTML('beforeend', '<button id="wide-invoker" style="display: block; width: 100%">Open</button>' + ['ltr', 'rtl'].map(dir => `<div popover id="long-${dir}" dir="${dir}">` + 'A popover long enough to fill the line. '.repeat(6) + '</div>').join('') + '<div popover id="inset-popover" style="--exact-inset-x: 40px; --exact-inset-y: 40px">Inset</div>');
+        document.getElementById('exact-root').insertAdjacentHTML('beforeend', '<button id="wide-invoker" style="display: block; width: 100%">Open</button>' + ['ltr', 'rtl'].map(dir => `<div popover id="long-${dir}" dir="${dir}">` + 'A popover long enough to fill the line. '.repeat(6) + '</div>').join('') + '<div popover id="inset-popover" data-exact-inset-point style="--exact-inset-x: 40px; --exact-inset-y: 40px">Inset</div>');
         const invoker = document.getElementById('wide-invoker').getBoundingClientRect();
         const placed = ['ltr', 'rtl'].map(dir => {
           const pop = document.getElementById(`long-${dir}`);
@@ -885,17 +886,20 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
 
 // As it closes, it slides back down (navigation.js `sheetLeaves`): the route a commit removes stays, out of input,
 // accessibility and the routes, until it is off the window; under reduced motion it is gone at once.
-// The wasm runtime's commit (glue.js `apply`), with the host pieces a destroy and a reorder do not reach inert.
+// The wasm runtime's commit (glue.js `apply`, with its record of the head it settled and its GPU surface cleanup), with
+// the host pieces a destroy and a reorder do not reach inert. `apply` reports an op it cannot run to the console and
+// goes on, so here that report fails the test.
 const glueApply = `(() => {
   globalThis.exact ??= {};
   const views = window.glueViews = new Map(), retiredViews = new WeakSet(), root = document.getElementById('exact-root'), log = () => {};
   const presence = { live: null }, listSelection = null, page = null, agentMode = false, agentKeepsStore = false, inputReady = false, inputHandlers = null;
   const motion = { destroy() {} }, arrange = { destroy() {} }, collections = { commit() {}, restyled() {}, jump() {} };
-  const pieces = { canvas2d() {} };
+  const pieces = { canvas2d() {} }, pageSaid = () => [];
   const followedScrolls = new Map(), pendingScrolls = new Map(), lists = new WeakSet(), messageFrames = new WeakMap(), messageViews = new Map();
   const viewFor = (_, id) => views.get(id), prepareContexts = () => {}, forgetList = () => {}, followScroll = () => {}, settleFollow = () => {}, settleValue = () => {};
   const refreshSymbols = () => {}, syncLists = () => {}, focusAutofocus = () => {}, positionContexts = () => {}, markScrollDocument = () => {}, rememberScroll = () => {};
-  ${glueDeclarations(read('../glue.js'), ['apply'])}
+  const console = { error: (...said) => { throw new Error(said.join(' ')); } };
+  ${glueDeclarations(read('../glue.js'), ['headOp', 'headTitle', 'headAddress', 'dropSurface', 'apply'])}
   return apply;
 })()`;
 const closing = `<div id="exact-root"><main id="nav" navigationKey="1" navigationBack="back" style="position:relative;height:600px">
@@ -908,7 +912,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
     for (const reducedMotion of ['no-preference', 'reduce']) {
       const context = await browser.newContext({ viewport: { width: 400, height: 700 }, reducedMotion });
       const page = await context.newPage();
-      await page.setContent(`<style>${sheet()}</style>${closing}<script type="module">${read('../navigation.js')}
+      const errors = await ready(page, `<style>${sheet()}</style>${closing}<script type="module">${read('../navigation.js')}
         const host = document.getElementById('exact-root');
         navigation.connect(host, () => false, () => {});
         window.select = (key) => { document.getElementById('nav').setAttribute('navigationKey', key); navigation.project(host, () => {}); };
@@ -919,7 +923,6 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
         window.finish = (...routes) => { for (const r of routes) for (const a of r.getAnimations()) a.finish(); };
         window.tick = () => new Promise((r) => setTimeout(r));
         select('2'); window.ready = true;</script>`);
-      await page.waitForFunction('window.ready === true');
       // The commit removes the sheet once it has risen, asking first, as a runtime does, and names the route beneath.
       await page.evaluate(() => { const route = document.getElementById('leaving'); for (const a of document.getAnimations()) a.finish(); leave(route); select('1'); });
       // It stays where it was, whole (its ids, so its gradient and `use` still resolve), and moves from where it stood
@@ -1111,6 +1114,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
         return r.isConnected;
       });
       expect([engine, reducedMotion, clocked]).toEqual([engine, reducedMotion, false]);
+      expect([engine, reducedMotion, errors]).toEqual([engine, reducedMotion, []]);
       await context.close();
     }
   } finally {
@@ -1119,18 +1123,19 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
 }, 90000);
 
 // A bar's level-1 title takes at least the large title's line, 33 px at 1.2 (neutral.css): the bar keeps that height
-// with a smaller title, a tighter line or no text, and the title stays centred beside a button. The sheet reads the
-// role and level, not the tag: the JS target makes a level chosen between literals an `h2`.
+// with a smaller title, a tighter line or no text, and a word in a button beside the title shares its x-height's middle.
+// The sheet reads the role and level, not the tag: the JS target makes a level chosen between literals an `h2`.
 for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a bar's level-1 title keeps the large title's line`, async () => {
   const browser = await launch(engine);
   try {
     const page = await browser.newPage({ viewport: { width: 600, height: 2400 }, colorScheme: 'light' });
     const title = (tag, level, style = 'font-size:27px', text = 'Inbox') => `<${tag} role="heading" aria-level="${level}" style="${style};font-weight:700">${text}</${tag}>`;
     const route = (id, header, attributes = '', before = '') => `<div navigationKey="${id}" id="${id}"${attributes}>${before}<header>${header}</header></div>`;
-    // A row as a bar with a button lays it out (`display: flex`, centred). Each text's baseline is the bottom of the
-    // empty inline-block after it.
-    const mark = '<i style="display:inline-block"></i>';
-    const row = (id, style) => `<div navigationKey="${id}" id="${id}"><header style="display:flex;align-items:center;gap:8px">${title('h1', 1, style, `Inbox${mark}`)}<button style="font-size:17px">Edit${mark}</button></header></div>`;
+    // A row as a bar with a button lays it out (`display: flex`, centred), the bar navigation.js marks. Each text's
+    // x-height is the inline-block 1ex tall after it, which stands on its baseline.
+    const mark = '<i style="display:inline-block;height:1ex"></i>';
+    const face = (text) => text ? `<span data-exact-text>${text}${mark}</span>` : '<img data-symbol-path="M0 0h1v1H0z" alt="">';
+    const row = (id, style, word = 'Edit', attributes = '', header = '', before = '') => `<div navigationKey="${id}" id="${id}"${attributes}><header data-exact-bar${header} style="display:flex;align-items:center;gap:8px">${before}${title('h1', 1, style, `Inbox${mark}`)}<button type="button" data-native data-button-style="bordered">${face(word)}</button></header></div>`;
     const clamp = 'font-size:27px;width:80px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden';
     const routes = [
       route('page', title('h1', 1)), route('computed', title('h2', 1)),
@@ -1141,6 +1146,11 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
       route('own', title('h1', 1, 'font-size:27px;margin:0')), route('short', title('h1', 1, 'font-size:27px;height:20px;overflow:hidden')), route('second', title('h2', 2)), route('later', title('h1', 1), '', '<div></div>'),
       route('dialog', `<dialog open>${title('h1', 1)}</dialog>`), route('popover', `<div popover>${title('h1', 1)}</div>`),
       row('row-large', 'font-size:33px'), row('row-page', 'font-size:27px'), row('row-small', 'font-size:17px'),
+      row('row-symbol', 'font-size:27px', ''), row('row-moved', 'font-size:27px;translate:0 2px'),
+      row('row-modal', 'font-size:27px', 'Edit', ' navigationPresentation="modal"'),
+      // The Back the bar draws shows a word (navigation.js marks the header); the author's Back control the bar hides is none
+      row('row-back', 'font-size:27px', '', '', ' data-exact-back-word'),
+      row('row-hidden-back', 'font-size:27px', '', '', '', '<button type="button" data-exact-bar-back=""><span data-exact-text>Back</span></button>'),
     ];
     // Each presented route and the routes pushed after it are a stack of their own.
     const presented = ['modal', 'fullscreen'].map((p) => `<div>${route(p, title('h1', 1), ` navigationPresentation="${p}"`)}${route(`${p}-pushed`, title('h1', 1))}</div>`).join('')
@@ -1149,19 +1159,25 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
     // In standards mode, as the shell's page is.
     await page.setContent(`<!doctype html><style>${sheet()}</style><div id="exact-root"><main navigationKey="page">${routes.join('')}</main>
       ${presented}<div id="line" style="font-size:27px;font-weight:700">Inbox</div></div>`);
-    // Each bar's height, its heading's height and top margin, and the centre of each cap height in the bar from its
-    // top (a cap height is 0.7 of the size).
+    // Each bar's height, its heading's height, top margin, rise and translation, and the middle of each x-height in the
+    // bar from its top.
     const got = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('[id] > header')].map((bar) => {
       const top = bar.getBoundingClientRect().top, heading = bar.querySelector('[role="heading"]'), round = (v) => Math.round(v * 10) / 10;
-      const caps = [...bar.querySelectorAll('i')].map((i) => i.getBoundingClientRect().bottom - top - 0.35 * parseFloat(getComputedStyle(i).fontSize));
-      return [bar.parentElement.id, { bar: round(bar.getBoundingClientRect().height), heading: round(heading.getBoundingClientRect().height), margin: getComputedStyle(heading).marginTop, caps }];
+      const middles = [...bar.querySelectorAll('i')].map((i) => { const r = i.getBoundingClientRect(); return (r.top + r.bottom) / 2 - top; });
+      const own = getComputedStyle(heading);
+      return [bar.parentElement.id, { bar: round(bar.getBoundingClientRect().height), heading: round(heading.getBoundingClientRect().height), margin: own.marginTop, rise: own.getPropertyValue('--exact-title-rise'), translate: own.translate, middles }];
     })));
     const line = await page.evaluate(() => Math.round(document.getElementById('line').getBoundingClientRect().height * 10) / 10);
     // The shell's bar is 6 px of padding either side of its line and a 1 px edge; the large title's line is 33 px at 1.2.
     const large = Math.round((33 * 1.2 + 13) * 10) / 10;
     for (const id of ['page', 'computed', 'small', 'tight', 'boxed', 'empty', 'space', 'clamped', 'tapped', 'after-leaving', 'row-page', 'row-small']) expect([engine, id, got[id].bar]).toEqual([engine, id, large]);
-    // Beside a button the title's caps stay centred on the button's, within the pixel a 33 px title's are.
-    for (const id of ['row-large', 'row-page', 'row-small']) expect([engine, id, Math.abs(got[id].caps[0] - got[id].caps[1]) <= 1]).toEqual([engine, id, true]);
+    // Beside a word in a button the title rises so that their x-heights share a middle, to within 0.6 px (centred by
+    // their boxes, a 33 px title's is 2 px lower), and beside the words of the Back the bar draws. A bar with only a
+    // symbol or the Back control the bar hides, a modal route's bar and a title whose author moved it keep their places.
+    for (const id of ['row-large', 'row-page', 'row-small']) expect([engine, id, Math.abs(got[id].middles[0] - got[id].middles[1]) <= 0.6]).toEqual([engine, id, true]);
+    expect([engine, ['row-symbol', 'row-hidden-back', 'row-modal'].map((id) => [got[id].rise, got[id].translate])]).toEqual([engine, [['0px', 'none'], ['0px', 'none'], ['0px', 'none']]]);
+    expect([engine, got['row-back'].rise]).toEqual([engine, got['row-page'].rise]);
+    expect([engine, got['row-moved'].translate]).toEqual([engine, '0px 2px']);
     // The heading's box is its own but at least a line: one clamped line, the author's 44 px, a line for 20 px.
     expect([engine, got.clamped.heading, got.tall.heading, got.short.heading]).toEqual([engine, line, 44, line]);
     // The rest are the shell's bar around one line of their own.
@@ -1230,10 +1246,11 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
 }, 90000);
 
 engineTest.chromium('chromium: painted route titles match the web at several root sizes', async () => {
-  // Build outside the test: cargo test -p exact-painted --test route_titles --no-run.
-  const deps = resolve(process.env.CARGO_TARGET_DIR ?? fileURLToPath(new URL('../../../target', import.meta.url)), 'debug/deps');
-  const binary = readdirSync(deps).filter(name => /^route_titles-[0-9a-f]+(?:\.exe)?$/.test(name))
-    .map(name => resolve(deps, name)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+  const cargo = spawnSync('cargo', ['metadata', '--no-deps', '--format-version', '1'], { cwd: resolve(import.meta.dir, '../../..'), encoding: 'utf8' });
+  expect([cargo.status, cargo.stderr]).toEqual([0, '']);
+  const units = resolve(JSON.parse(cargo.stdout).build_directory, 'debug/build/exact-painted');
+  const binary = (existsSync(units) ? readdirSync(units) : []).filter(hash => /^[0-9a-f]{16}$/.test(hash))
+    .map(hash => resolve(units, hash, 'out', `route_titles-${hash}${EXE}`)).filter(existsSync).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
   if (!binary) throw new Error('build the headless fixture: cargo test -p exact-painted --test route_titles --no-run');
   const linux = spawnSync(binary, ['--exact', 'route_titles_keep_the_large_title_line', '--nocapture'], { encoding: 'utf8', timeout: 60000 });
   expect([linux.status, linux.stderr]).toEqual([0, '']);
@@ -1449,7 +1466,8 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
         el('primary').removeAttribute('data-pressed');
         const restored = [shadow('cell'), shadow('previous')];
         el('native').setAttribute('data-pressed', ''); const native = background('native-cell'); el('native').removeAttribute('data-pressed');
-        el('authored').setAttribute('data-pressed', ''); const authored = background('authored-cell'); el('authored').removeAttribute('data-pressed');
+        for (const mark of ['data-pressed', 'data-exact-press-own']) el('authored').setAttribute(mark, '');
+        const authored = [background('authored-cell'), background('authored')].join(); el('authored').removeAttribute('data-pressed');
         el('nested').setAttribute('data-pressed', ''); const nested = [background('nested'), background('outer-cell')]; el('nested').removeAttribute('data-pressed');
         const own = shadow('shadow'); el('after-shadow').setAttribute('data-pressed', '');
         const kept = shadow('shadow'); el('after-shadow').removeAttribute('data-pressed');
@@ -1466,7 +1484,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
       expect([seen.cell.fill, seen.cell.separator, seen.cell.above]).toEqual(['none', 'none', 'none']);
       expect(seen.cell.below).not.toBe('none');
       expect(seen.restored.every(value => value !== 'none')).toBe(true);
-      expect([seen.native, seen.authored, seen.nested[1]]).toEqual(['none', 'none', 'none']);
+      expect([seen.native, seen.authored, seen.nested[1]]).toEqual(['none', 'none,none', 'none']);
       expect(seen.nested[0]).toStartWith('linear-gradient(');
       expect(seen.kept).toBe(seen.own);
       for (const control of [seen.accessory, seen.card]) {

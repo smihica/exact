@@ -8,7 +8,6 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
-import android.os.HandlerThread
 import android.os.Looper
 import android.view.View
 import android.widget.FrameLayout
@@ -38,8 +37,6 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.util.ReflectionHelpers
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -69,14 +66,11 @@ class HeadlessLaunchTest {
             var bootResult = true
             var bootEntered: CountDownLatch? = null
             var releaseBoot: CountDownLatch? = null
-            var paint: ByteBuffer? = null
+            var paint: IntArray? = null
             var chrome: IntArray? = null
 
-            fun rectangle(color: Int, top: Float = 8f): ByteBuffer {
-                val words = intArrayOf(2, color, 8f.toBits(), top.toBits(), 16f.toBits(), 8f.toBits()) + IntArray(8)
-                return ByteBuffer.allocate(words.size * 4).order(ByteOrder.LITTLE_ENDIAN)
-                    .apply { asIntBuffer().put(words) }
-            }
+            fun rectangle(color: Int, top: Float = 8f): IntArray =
+                intArrayOf(2, color, 8f.toBits(), top.toBits(), 16f.toBits(), 8f.toBits()) + IntArray(8)
 
             @JvmStatic @Implementation fun __staticInitializer__() {}
             @JvmStatic @Implementation fun start(width: Int, height: Int, scale: Float, dir: String, store: String, live: Boolean): Boolean {
@@ -108,11 +102,11 @@ class HeadlessLaunchTest {
                     chrome = intArrayOf(0, 16, width, height - 16, Color.TRANSPARENT, 0)
                 }
             }
-            @JvmStatic @Implementation fun frame(vsync: Boolean): ByteBuffer? {
+            @JvmStatic @Implementation fun frame(vsync: Boolean): IntArray? {
                 told += "frame"
                 return paint.also { paint = null }
             }
-            @JvmStatic @Implementation fun pendingPictures() = IntArray(0)
+            @JvmStatic @Implementation fun pendingPictures(): IntArray? = null
             @JvmStatic @Implementation fun chrome(): IntArray? = chrome.also { chrome = null }
             @JvmStatic @Implementation fun drew(): Boolean { turns += "drew"; return false }
             @JvmStatic @Implementation fun dataActive(unshown: Boolean): Int { turns += "dataActive $unshown"; return 1 }
@@ -137,6 +131,8 @@ class HeadlessLaunchTest {
             }
             @JvmStatic @Implementation fun background(applying: Boolean): Double { turns += "background"; return -1.0 }
             @JvmStatic @Implementation fun nextDue() = -1.0
+            val keyboardProgressDepths = CopyOnWriteArrayList<Int>()
+            @JvmStatic @Implementation fun keyboardProgress(depth: Int) { keyboardProgressDepths += depth }
         }
     }
 
@@ -159,8 +155,10 @@ class HeadlessLaunchTest {
 
     private val main = shadowOf(Looper.getMainLooper())
     private val made = ArrayList<org.robolectric.android.controller.ActivityController<Reader>>()
+    private var savedTimeZone: java.util.TimeZone? = null
 
     @Before fun setup() {
+        savedTimeZone = java.util.TimeZone.getDefault()
         Host.told.clear(); Host.turns.clear(); Host.windowFolds.clear(); Host.environment.clear(); Environment.values.clear()
         Host.pageHidden = false; Host.bootResult = true; Host.bootEntered = null; Host.releaseBoot = null
         Host.paint = null; Host.chrome = null
@@ -171,11 +169,12 @@ class HeadlessLaunchTest {
     @After fun finish() {
         made.forEach { it.pause().stop().destroy() }
         Exact.owner?.let { owner ->
-            val thread = Owner::class.java.getDeclaredField("thread").apply { isAccessible = true }.get(owner) as HandlerThread
+            val thread = Owner::class.java.getDeclaredField("thread").apply { isAccessible = true }.get(owner) as LooperThread
             thread.quitSafely(); thread.join(5000)
         }
         Exact.owner = null; Exact.reader = null; Exact.live = false; Exact.unshown = false
         ReflectionHelpers.setStaticField(Exact::class.java, "pageHidden", null)
+        savedTimeZone?.let { java.util.TimeZone.setDefault(it) }
     }
 
     /** The host's thread has done what it was asked so far, and the main thread what that posted. */
@@ -444,6 +443,25 @@ class HeadlessLaunchTest {
         assertTrue(Host.turns.indexOf("environment") in 0 until Host.turns.indexOf("start"))
     }
 
+    @Test fun theApksVersionNameAndCodeReachTheHostForObserve() {
+        val app = RuntimeEnvironment.getApplication()
+        val info = shadowOf(app.packageManager).getInternalMutablePackageInfo(app.packageName)
+        info.versionName = "1.2.0"
+        info.longVersionCode = 4_294_967_338
+        headless()
+        assertEquals("1.2.0", Host.environment["EXACT_ANDROID_VERSION_NAME"])
+        assertEquals("4294967338", Host.environment["EXACT_ANDROID_VERSION_CODE"])
+    }
+
+    @Test fun theEasBuildIdReachesTheHostForObserve() {
+        val app = RuntimeEnvironment.getApplication()
+        val info = shadowOf(app.packageManager).getInternalMutablePackageInfo(app.packageName).applicationInfo!!
+        val id = "0b4c5a1e-3f0d-4c62-9d1a-7e2f8b6c4d10"
+        info.metaData = Bundle().apply { putString("dev.exact.eas_build_id", id) }
+        headless()
+        assertEquals(id, Host.environment["EXACT_EAS_BUILD_ID"])
+    }
+
     @Test fun aLoopSelectionBelongsToOneInstallAndDrivesCanOverrideIt() {
         val app = RuntimeEnvironment.getApplication()
         val saved = "http://127.0.0.1:8765/"
@@ -478,7 +496,18 @@ class HeadlessLaunchTest {
         assertEquals("a=b é", Host.environment["EXACT_AGENT_STORAGE"])
         assertEquals(stored, Host.environment["EXACT_AGENT_STORED"])
         assertEquals("1234", Host.environment["EXACT_AGENT_EPOCH"])
+        assertEquals("UTC", Host.environment["TZ"])
+        assertEquals("UTC", java.util.TimeZone.getDefault().id)
         assertTrue(Host.turns.indexOf("environment") in 0 until Host.turns.indexOf("start"))
+    }
+
+    @Test fun aDriverLaunchAppliesExplicitAgentTimeZoneBeforeBoot() {
+        development(true)
+        activity(Intent(Intent.ACTION_MAIN).putExtra("x_agent", "1")
+            .putExtra("x_agent_time_zone", "America/Los_Angeles"))
+        assertEquals("America/Los_Angeles", Host.environment["EXACT_AGENT_TIME_ZONE"])
+        assertEquals("America/Los_Angeles", Host.environment["TZ"])
+        assertEquals("America/Los_Angeles", java.util.TimeZone.getDefault().id)
     }
 
     @Test fun aProductionLaunchDoesNotTransferDriverExtras() {
@@ -578,5 +607,43 @@ class HeadlessLaunchTest {
         activity(Intent(Intent.ACTION_MAIN))
         assertTrue(beforeTheFirstFrame().isEmpty())
         assertTrue(Host.told.none { it.startsWith("launch") || it.startsWith("open") || it.startsWith("share") })
+    }
+
+    @Test @Config(sdk = [30]) fun api30ChromeInstallsAndClearsKeyboardProgressCallback() {
+        Host.keyboardProgressDepths.clear()
+        val controller = start(Intent(Intent.ACTION_MAIN))
+        settle()
+        val reader = controller.get()
+        val root = ReflectionHelpers.getField<Root>(reader, "root")
+        fun installedCallback(): android.view.WindowInsetsAnimation.Callback? {
+            val info = ReflectionHelpers.getField<Any>(root, "mListenerInfo") ?: return null
+            return ReflectionHelpers.getField(info, "mWindowInsetsAnimationCallback")
+        }
+        assertNull(installedCallback())
+        // Chrome bit 6 requests keyboard progress: installs KeyboardProgress on API 30 and forwards progress/end.
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            reader, "chrome",
+            ReflectionHelpers.ClassParameter.from(IntArray::class.java, intArrayOf(0, 0, 400, 800, 0, 1 shl 6)),
+        )
+        val callback = installedCallback()
+        assertTrue("expected KeyboardProgress on API 30", callback is KeyboardProgress)
+        val anim = android.view.WindowInsetsAnimation(android.view.WindowInsets.Type.ime(), null, 250)
+        val insets = android.view.WindowInsets.Builder()
+            .setInsets(android.view.WindowInsets.Type.ime(), android.graphics.Insets.of(0, 0, 0, 240))
+            .build()
+        callback!!.onProgress(insets, mutableListOf(anim))
+        callback.onEnd(anim)
+        Exact.owner?.ask { }
+        assertEquals(listOf(240, -1), Host.keyboardProgressDepths.toList())
+        // Clearing chrome bit 6 mid-animation (without onEnd) removes the callback and emits -1 so host clears progress.
+        Host.keyboardProgressDepths.clear()
+        callback.onProgress(insets, mutableListOf(anim))
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            reader, "chrome",
+            ReflectionHelpers.ClassParameter.from(IntArray::class.java, intArrayOf(0, 0, 400, 800, 0, 0)),
+        )
+        Exact.owner?.ask { }
+        assertNull(installedCallback())
+        assertEquals(listOf(240, -1), Host.keyboardProgressDepths.toList())
     }
 }

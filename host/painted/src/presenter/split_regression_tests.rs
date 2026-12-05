@@ -196,6 +196,34 @@ fn split_detail_text_damages_only_the_pane() {
     }
 }
 
+/// A claim that comes to the list's scroller in the frame a detail's text changes is painted in full: the text's
+/// damage alone would leave the list's pane as it was.
+#[test]
+fn split_detail_text_damage_with_a_claim_on_the_list_paints_in_full() {
+    let source = APP.replace("SPLIT", "")
+        .replace("position=\"absolute\" inset=0", "position=\"absolute\" inset=0 overflow-y=\"auto\"")
+        .replace("list testId=", "list min-height=1200 flex-shrink=0 testId=")
+        .replace(
+            "            input value=value change=change",
+            "            text value width=250 height=40 flex-shrink=0\n            box height=1200 flex-shrink=0",
+        );
+    let mut p = boot_source(1200., &source);
+    tap(&mut p, "a");
+    p.pointer = None;
+    p.blur();
+    p.frame();
+    act(&mut p, "change", vec![Value::str("A changed detail")]);
+    assert!(p.set_scroll_claim(split(&p).root, Some(([30., 0., 0., 0.], [0.; 4]))));
+    let partial = p.frame();
+    p.brush.colors_changed();
+    p.dirty = true;
+    assert_eq!(
+        partial.data(),
+        p.frame().data(),
+        "partial repaint matches a full repaint"
+    );
+}
+
 #[test]
 fn split_detail_text_damage_includes_resized_and_removed_scrollbars() {
     let source = APP
@@ -473,7 +501,7 @@ fn split_recycled_action_row_forgets_the_previous_selection() {
         .find("            box navigationSplit")
         .unwrap()
         + start;
-    source.replace_range(start..end, "            list virtualized=true height=240 testId=\"rows\"\n              for x in items key=x\n                box press=open(x) height=48 testId=`row-${x}`\n                  text x\n");
+    source.replace_range(start..end, "            list virtualized=true height=240 estimated-item-height=48 testId=\"rows\"\n              for x in items key=x\n                box press=open(x) height=48 testId=`row-${x}`\n                  text x\n");
     let mut p = boot_source(1200., &source);
     p.host.runner_mut().set_row_reuse(true);
     assert_eq!(p.settle_collections(), None);
@@ -493,22 +521,26 @@ fn split_recycled_action_row_forgets_the_previous_selection() {
 }
 
 #[test]
-fn split_row_recycled_by_its_own_press_is_not_selected() {
-    // The runner recycles rows as they scroll, so a press whose commits
-    // recycle its own row is staged: the press is captured, its row renewed,
-    // then the route it pushed is associated.
+fn split_row_renewed_before_its_press_commits_is_not_selected() {
+    // A staged renewal: the press is captured, its row renewed as the host's
+    // commit processing renews a row the runner recycles (`State::renewed`),
+    // then the route its own commit opened is credited without the row.
     let mut p = boot(1200., "");
     let row = id(&p, "a");
-    let press = p.capture_split_row(row);
-    assert!(press.is_some());
+    let receipt = p.capture_split_row(row);
+    assert!(receipt.is_some());
     let key = p.host.kernel().node(row).unwrap().key;
     let mut state = std::mem::take(&mut p.host.navigation.split);
     state.renewed(p.host.kernel(), &[key]);
     p.host.navigation.split = state;
-    act(&mut p, "open", vec![Value::str("a")]);
-    p.associate_split_row(press);
+    let at = p.host.now();
+    assert_eq!(
+        p.host.dispatch_at_with(row, Event::Press, at, receipt),
+        None
+    );
     assert_eq!(p.after_commit(), None);
     let item = id(&p, "route-item");
+    assert!(p.host.navigation.split.actions[&item].row.is_none());
     assert_eq!(split(&p).base, Some(item));
     assert_eq!(split(&p).row, None);
 }
@@ -801,7 +833,7 @@ component App"#;
         )
 }
 
-fn after(p: &mut Presenter<()>, ms: f64) {
+pub(super) fn after(p: &mut Presenter<()>, ms: f64) {
     let now = p.host.now() + ms;
     p.tick(now);
     p.frame();

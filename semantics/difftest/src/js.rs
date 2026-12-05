@@ -2,18 +2,20 @@
 //! (host/web-js, LLP 1071), run headless by `js/drive.mjs` under Bun and
 //! compared with the runner line for line.
 //!
-//! Each case's program is compiled by `exact-web-js` (the build's own
-//! compiler), its module bundled with the runtime and run in a fresh VM
+//! Each distinct program is compiled once by `exact-web-js` (the build's
+//! own compiler) and its module bundled with the runtime, in the driver's
+//! `--prepare` process; each case runs its program's bundle in a fresh VM
 //! context over a small DOM. Its data sources answer from the runner's
 //! oracle transcript, synchronously as the runner's do, so a call the JS
 //! target makes that the runner did not is a divergence. A program
 //! `exact-web-js` refuses is outside the JS target, not a failure.
 
+use crate::observe;
 use crate::oracle::Oracle;
 use crate::script::{Case, Event};
-use crate::{compile, observe};
 use exact_plan::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -27,8 +29,12 @@ pub enum JsVerdict {
     },
     /// The compiler refused the program (the runner never ran it).
     Refused(String),
-    /// `exact-web-js` refused it: outside the JS target.
-    Outside(String),
+    /// The comparison ends before a runner list refusal, or JS cannot run the program.
+    Outside {
+        why: String,
+        /// The JS observation through the last compared step.
+        js: Vec<String>,
+    },
     /// The observations differ at line `at` (0-based, `#` lines skipped).
     Diverge {
         /// Index of the first difference.
@@ -142,50 +148,134 @@ fn event(e: &Event) -> String {
     }
 }
 
+/// What the driver needs of a case the runner ran, but its program: the
+/// events, and what the oracle answered and held when the run ended. The
+/// oracle is one thread's, so a run is recorded on the thread that made it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recorded {
+    json: String,
+    missing_at_boot: BTreeSet<String>,
+}
+
+/// A case the runner has run already: its observation and its record.
+pub(crate) type Run<'a> = (&'a [String], &'a Recorded);
+
 /// A case run on the runner, ready for the driver.
 struct Ready {
     rust: Vec<String>,
-    json: String,
-    /// The runner's `sin` and `cos` of each input the JS target asked for,
-    /// by `sin:`/`cos:` and the input's bits, as the driver keys them.
-    trig: BTreeMap<String, String>,
+    json: Recorded,
+    /// The case's program ([`program_files`]).
+    file: PathBuf,
 }
+
+/// The runner's `sin` and `cos` of each input the JS target asked for, by
+/// `sin:`/`cos:` and the input's bits, as the driver keys them.
+type Trig = BTreeMap<String, String>;
 
 impl Ready {
     /// The case's line of the driver's batch, with its `trig` answers.
-    fn line(&self) -> String {
-        let answers: Vec<String> = self
-            .trig
+    fn line(&self, trig: &Trig) -> String {
+        let answers: Vec<String> = trig
             .iter()
             .map(|(k, v)| format!("{}:{}", string(k), string(v)))
             .collect();
-        let open = self.json.strip_suffix('}').expect("the case is an object");
-        format!("{open},\"trig\":{{{}}}}}", answers.join(","))
+        let open = self
+            .json
+            .json
+            .strip_suffix('}')
+            .expect("the case is an object");
+        format!(
+            "{open},\"file\":{},\"trig\":{{{}}}}}",
+            string(&self.file.display().to_string()),
+            answers.join(",")
+        )
     }
 }
 
-/// Run `case` on the runner and write its half of a batch; the program goes
-/// to `dir` unless it is its own file, unchanged (its `use`s resolve there).
-fn prepare(case: &Case, dir: &Path, index: usize) -> Result<Ready, JsVerdict> {
-    if case.prerendered {
-        return Err(JsVerdict::Outside(
-            "a prerendered page: the driver boots the agent's way, every tab panel waiting".into(),
-        ));
+/// Each case's program file: its own where that holds the case's source
+/// unchanged (its `use`s resolve there), else the copy in `dir` that every
+/// case of that source shares.
+fn program_files(cases: &[Case], dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut own: BTreeMap<&Path, Option<String>> = BTreeMap::new();
+    let mut copies: BTreeMap<&str, PathBuf> = BTreeMap::new();
+    let mut files = Vec::with_capacity(cases.len());
+    for case in cases {
+        let unchanged = case.path.as_deref().filter(|p| {
+            own.entry(p)
+                .or_insert_with(|| std::fs::read_to_string(p).ok())
+                .as_deref()
+                == Some(case.source.as_str())
+        });
+        files.push(match (unchanged, copies.get(case.source.as_str())) {
+            (Some(p), _) => p.to_path_buf(),
+            (None, Some(copy)) => copy.clone(),
+            (None, None) => {
+                let copy = dir.join(format!("program-{}.contract", copies.len()));
+                std::fs::write(&copy, &case.source)
+                    .map_err(|e| format!("{}: {e}", copy.display()))?;
+                copies.insert(&case.source, copy.clone());
+                copy
+            }
+        });
     }
-    let plan = compile(case).map_err(JsVerdict::Refused)?;
-    let events = &case.events;
-    let (rust, data) = observe::run(plan.clone(), Oracle::for_case(&plan, case), events);
-    let data = data.expect("the oracle comes back");
-    let file = match &case.path {
-        Some(p) if std::fs::read_to_string(p).ok().as_deref() == Some(case.source.as_str()) => {
-            p.clone()
+    Ok(files)
+}
+
+/// The runner's half of `case`, whose program is `file`: `run`, where the
+/// case has run already, else a run here.
+fn prepare(
+    case: &Case,
+    file: &Path,
+    plan: Option<&exact_plan::Plan>,
+    run: Option<Run>,
+) -> Result<Ready, JsVerdict> {
+    if case.prerendered {
+        return Err(JsVerdict::Outside {
+            why: "a prerendered page: the driver boots the agent's way, every tab panel waiting"
+                .into(),
+            js: Vec::new(),
+        });
+    }
+    let (rust, json) = match run {
+        Some((rust, recorded)) => (rust.to_vec(), recorded.clone()),
+        None => {
+            let plan = crate::plan_of(case, plan).map_err(JsVerdict::Refused)?;
+            let (rust, data) =
+                observe::run(plan.clone(), Oracle::for_case(&plan, case), &case.events);
+            let recorded = record(&plan, case, &data.expect("the oracle comes back"), &rust);
+            (rust, recorded)
         }
-        _ => {
-            let f = dir.join(format!("case-{index}.contract"));
-            std::fs::write(&f, &case.source)
-                .map_err(|e| JsVerdict::Error(format!("{}: {e}", f.display())))?;
-            f
+    };
+    if let Some((_, reason)) = crate::list_boundary(&rust)
+        .filter(|(prefix, _)| !prefix.iter().any(|line| line.starts_with("== ")))
+    {
+        return Err(JsVerdict::Outside {
+            why: crate::list_refusal_reason(reason),
+            js: Vec::new(),
+        });
+    }
+    Ok(Ready {
+        rust,
+        json,
+        file: file.to_path_buf(),
+    })
+}
+
+/// The record of `case`'s run on `plan`, which ended with `data`.
+pub(crate) fn record(
+    plan: &exact_plan::Plan,
+    case: &Case,
+    data: &Oracle,
+    observation: &[String],
+) -> Recorded {
+    // JS folds due work into its input. Count only complete inputs so a
+    // refusal in due work cuts off the input that would run it as well.
+    let events = match crate::list_boundary(observation) {
+        Some((prefix, _)) => {
+            let completed = crate::event_steps(prefix).len().saturating_sub(1);
+            &case.events[..completed]
         }
+        None => &case.events,
     };
     let answers: Vec<String> = data
         .transcript
@@ -211,22 +301,32 @@ fn prepare(case: &Case, dir: &Path, index: usize) -> Result<Ready, JsVerdict> {
     let events: Vec<String> = events.iter().map(event).collect();
     // The device's store at launch, and the persisted states whose `store`
     // lines follow the slots (LLP 1116 D5).
-    let stored: Vec<String> = data
-        .snapshot()
+    let snapshot = data.snapshot();
+    let stored: Vec<String> = snapshot
         .iter()
         // Persisted states, which are text
         .map(|(k, v)| format!("{}:{}", string(k), string(&String::from_utf8_lossy(v))))
         .collect();
+    let mut missing_at_boot = BTreeSet::new();
     let persisted: Vec<String> = plan
         .slots
         .iter()
         .filter(|s| s.is_persisted())
         .map(|s| {
-            format!(
-                "[{},{}]",
-                string(plan.str(s.name)),
-                s.persist == exact_plan::PersistScope::Window
-            )
+            let name = plan.str(s.name);
+            let window = s.persist == exact_plan::PersistScope::Window;
+            let prefix = if window {
+                exact_runner::Store::WINDOW_STATE
+            } else {
+                exact_runner::Store::STATE
+            };
+            if !snapshot
+                .iter()
+                .any(|(key, _)| key.strip_prefix(prefix) == Some(name))
+            {
+                missing_at_boot.insert(name.to_owned());
+            }
+            format!("[{},{window}]", string(name))
         })
         .collect();
     let launch_answers: Vec<_> = case.answers.iter().map(|(name, _)| name.as_str()).collect();
@@ -240,59 +340,125 @@ fn prepare(case: &Case, dir: &Path, index: usize) -> Result<Ready, JsVerdict> {
             .iter()
             .copied()
             .chain(changes)
-            .filter(|s| crate::oracle::platform_source(&plan, s)),
+            .filter(|s| crate::oracle::platform_source(plan, s)),
     );
     let hosts: Vec<_> = host_sources.into_iter().map(string).collect();
     let launch_answers: Vec<_> = launch_answers.into_iter().map(string).collect();
+    let command_types: Vec<String> = data
+        .command_types
+        .borrow()
+        .iter()
+        .map(|step| {
+            let cmds: Vec<String> = step
+                .iter()
+                .map(|(name, args)| format!("[{},[{}]]", string(name), args.join(",")))
+                .collect();
+            format!("[{}]", cmds.join(","))
+        })
+        .collect();
+    let platform_field = case
+        .launch
+        .platform
+        .map(|p| format!(",\"platform\":{}", string(p.name())))
+        .unwrap_or_default();
     let json = format!(
-        "{{\"hostSources\":[{}],\"launchAnswers\":[{}],\"file\":{},\"events\":[{}],\"answers\":[{}],\"facts\":{{{}}},\"stored\":{{{}}},\"persisted\":[{}]}}",
+        "{{\"hostSources\":[{}],\"launchAnswers\":[{}],\"events\":[{}],\"answers\":[{}],\"facts\":{{{}}},\"stored\":{{{}}},\"persisted\":[{}],\"commandTypes\":[{}]{}}}",
         hosts.join(","),
         launch_answers.join(","),
-        string(&file.display().to_string()),
         events.join(","),
         answers.join(","),
         facts.join(","),
         stored.join(","),
-        persisted.join(",")
+        persisted.join(","),
+        command_types.join(","),
+        platform_field
     );
-    Ok(Ready {
-        rust,
+    Recorded {
         json,
-        trig: BTreeMap::new(),
-    })
+        missing_at_boot,
+    }
 }
 
-/// One driver process over `ready`; each case's result line.
-fn drive(compiler: &Path, dir: &Path, ready: &[&Ready]) -> Result<Vec<String>, String> {
-    let cases: Vec<String> = ready.iter().map(|r| r.line()).collect();
-    let batch = format!(
-        "{{\"compiler\":{},\"work\":{},\"cases\":[{}]}}",
-        string(&compiler.display().to_string()),
-        string(&dir.join("runtime").display().to_string()),
-        cases.join(",\n")
-    );
-    let file = dir.join("batch.json");
-    std::fs::write(&file, batch).map_err(|e| format!("{}: {e}", file.display()))?;
+/// What a driver process printed, and whether it exited well.
+struct Ran {
+    ok: bool,
+    out: String,
+    err: String,
+}
+
+/// A driver process over its arguments: [`bun_driver`], or a test's stand-in.
+type Driver<'a> = &'a (dyn Fn(&[&OsStr]) -> Result<Ran, String> + Sync);
+
+/// `bun js/drive.mjs` over `args`.
+fn bun_driver(args: &[&OsStr]) -> Result<Ran, String> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("js/drive.mjs");
     let out = Command::new(bun())
         .arg(&script)
-        .arg(&file)
+        .args(args)
         .output()
         .map_err(|e| format!("bun {}: {e} (is Bun installed?)", script.display()))?;
-    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::to_string)
+    Ok(Ran {
+        ok: out.status.success(),
+        out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+/// One driver process over `input`, written to `file`: the line it prints
+/// for each of the input's `count` programs or cases.
+fn driven(
+    driver: Driver,
+    flag: Option<&str>,
+    file: &Path,
+    input: String,
+    count: usize,
+) -> Result<Vec<String>, String> {
+    std::fs::write(file, input).map_err(|e| format!("{}: {e}", file.display()))?;
+    let args: Vec<&OsStr> = flag
+        .map(OsStr::new)
+        .into_iter()
+        .chain([file.as_os_str()])
         .collect();
-    if !out.status.success() || lines.len() != ready.len() {
+    let ran = driver(&args)?;
+    let lines: Vec<String> = ran.out.lines().map(str::to_string).collect();
+    if !ran.ok || lines.len() != count {
         return Err(format!(
-            "{}: the driver printed {} of {} cases:\n{}",
+            "{}: the driver printed {} of {count} {}:\n{}",
             file.display(),
             lines.len(),
-            ready.len(),
-            String::from_utf8_lossy(&out.stderr)
+            if flag.is_some() { "programs" } else { "cases" },
+            ran.err
         ));
     }
     Ok(lines)
+}
+
+/// The driver's `--prepare` process over `files`, working in `dir`: each
+/// file's line, which names its bundle or says why it has none.
+fn bundle(
+    driver: Driver,
+    compiler: &Path,
+    dir: &Path,
+    files: &[&Path],
+) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| string(&f.display().to_string()))
+        .collect();
+    let spec = format!(
+        "{{\"compiler\":{},\"work\":{},\"files\":[{}]}}",
+        string(&compiler.display().to_string()),
+        string(&dir.display().to_string()),
+        names.join(",")
+    );
+    driven(
+        driver,
+        Some("--prepare"),
+        &dir.join("programs.json"),
+        spec,
+        files.len(),
+    )
 }
 
 /// A driver line's field `name`: its strings (`lines`), or its one string
@@ -310,45 +476,97 @@ fn field(line: &serde_json::Value, name: &str) -> Option<Vec<String>> {
     }
 }
 
-fn verdict(rust: Vec<String>, text: &str) -> JsVerdict {
+fn verdict(rust: &[String], text: &str, missing_at_boot: &BTreeSet<String>) -> JsVerdict {
     // The JS module exposes no commit trace. Compare configurations and
     // outcomes, omitting `ran` lines on both sides (LLP 1148 D3), with the
     // runner's `due` steps folded into their inputs', as the JS target
     // prints them.
-    let rust: Vec<String> = crate::fold_due(&rust)
-        .into_iter()
-        .filter(|l| !l.starts_with("ran "))
-        .collect();
+    let (rust, list) = match crate::list_boundary(rust) {
+        Some((prefix, reason)) => (prefix, Some(crate::list_refusal_reason(reason))),
+        None => (rust, None),
+    };
+    let rust = crate::fold_due(rust);
     let line: serde_json::Value = match serde_json::from_str(text) {
         Ok(l) => l,
         Err(e) => return JsVerdict::Error(format!("{e}: {text}")),
     };
     let line = &line;
     if let Some(why) = field(line, "outside") {
-        return JsVerdict::Outside(why.concat());
+        return JsVerdict::Outside {
+            why: why.concat(),
+            js: Vec::new(),
+        };
     }
     let Some(js) = field(line, "lines") else {
         return JsVerdict::Error(
             field(line, "error").map_or_else(|| text.to_string(), |e| e.concat()),
         );
     };
-    let js: Vec<String> = js.into_iter().filter(|l| !l.starts_with("ran ")).collect();
-    let keep = |v: &[String]| -> Vec<String> {
-        v.iter().filter(|l| !l.starts_with('#')).cloned().collect()
+    let mut js: Vec<String> = js.into_iter().filter(|l| !l.starts_with("ran ")).collect();
+    if list.is_some() {
+        js.truncate(crate::step_prefix(&js, &rust).len());
+    }
+    let compared = |l: &String| {
+        !l.starts_with('#') && !l.starts_with("ran ") && l != "untraced configuration moved"
     };
-    let (r, j) = (keep(&rust), keep(&js));
+    let keep =
+        |v: &[String]| -> Vec<String> { v.iter().filter(|l| compared(l)).cloned().collect() };
+    let r = keep(&rust);
+    // The JS target compiles a text with no value as it compiles `text ""`,
+    // so its driver cannot tell which the program wrote and says `-|""`
+    // (drive.mjs): the runner's line for that view, whichever of the two.
+    for (b, a) in js.iter_mut().filter(|l| compared(l)).zip(&r) {
+        let either = b
+            .strip_suffix(" -|\"\"")
+            .and_then(|view| a.strip_prefix(view));
+        if matches!(either, Some(" -" | " \"\"")) {
+            b.clone_from(a);
+        }
+    }
+    let j = keep(&js);
+    // The runner saves initial values at boot. JS may leave those keys absent.
+    let initial_store: BTreeMap<_, _> = r
+        .iter()
+        .skip(1)
+        .take_while(|line| !line.starts_with("== "))
+        .filter_map(|line| {
+            let (name, _) = line.strip_prefix("store ")?.split_once(' ')?;
+            missing_at_boot.contains(name).then_some((name, line))
+        })
+        .collect();
     // A question the runner never asked shows as a `#` note; it counts only
     // where the lines differ (inside a commit both refuse, the order of
     // what each evaluates before refusing is not observable).
-    let at = r.iter().zip(&j).position(|(a, b)| a != b);
-    match at {
-        None if r.len() == j.len() => JsVerdict::Agree { js },
-        None => JsVerdict::Diverge {
-            at: r.len().min(j.len()),
-            rust,
+    // Once JS stores a key, later steps must keep it present; only `getItem() === null`
+    // emits `store <name> -` (drive.mjs `observeStore`), so corrupt bytes never match.
+    let mut present = BTreeSet::new();
+    let first = r
+        .iter()
+        .zip(&j)
+        .position(|(a, b)| {
+            if let Some((name, val)) = b.strip_prefix("store ").and_then(|s| s.split_once(' ')) {
+                if val != "-" {
+                    present.insert(name);
+                } else if !present.contains(name) && initial_store.get(name) == Some(&a) {
+                    return false;
+                }
+            }
+            a != b
+        })
+        .or_else(|| (r.len() != j.len()).then(|| r.len().min(j.len())));
+    if let Some(why) = list.filter(|_| first.is_none()) {
+        return JsVerdict::Outside { why, js };
+    }
+    match first {
+        None => JsVerdict::Agree { js },
+        Some(at) => JsVerdict::Diverge {
+            at,
+            rust: rust
+                .into_iter()
+                .filter(|l| !l.starts_with("ran ") && l != "untraced configuration moved")
+                .collect(),
             js,
         },
-        Some(at) => JsVerdict::Diverge { at, rust, js },
     }
 }
 
@@ -388,66 +606,122 @@ pub fn check(
     batch: usize,
     tag: &str,
 ) -> Result<Vec<JsVerdict>, String> {
+    check_with(compiler, cases, batch, tag, None)
+}
+
+/// [`check`] over `plan`, where every case is the one program it compiles
+/// to ([`crate::plan_of`]).
+pub fn check_with(
+    compiler: &Path,
+    cases: &[Case],
+    batch: usize,
+    tag: &str,
+    plan: Option<&exact_plan::Plan>,
+) -> Result<Vec<JsVerdict>, String> {
+    check_driven(&bun_driver, compiler, cases, batch, tag, plan, None)
+}
+
+/// [`check`] of cases the runner has run already, `runs` by case: the JS
+/// target is compared with those runs, and the runner runs nothing here.
+pub(crate) fn check_recorded(
+    compiler: &Path,
+    cases: &[Case],
+    runs: &[Run],
+    batch: usize,
+    tag: &str,
+) -> Result<Vec<JsVerdict>, String> {
+    check_driven(&bun_driver, compiler, cases, batch, tag, None, Some(runs))
+}
+
+fn check_driven(
+    driver: Driver,
+    compiler: &Path,
+    cases: &[Case],
+    batch: usize,
+    tag: &str,
+    plan: Option<&exact_plan::Plan>,
+    runs: Option<&[Run]>,
+) -> Result<Vec<JsVerdict>, String> {
     let root = crate::work_dir()
         .join("js")
         .join(format!("{tag}-{}", std::process::id()));
-    let chunks: Vec<&[Case]> = cases.chunks(batch.max(1)).collect();
-    let jobs = std::env::var("DIFFTEST_JOBS")
-        .ok()
-        .and_then(|j| j.parse::<usize>().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1))
-        });
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    type Done = Result<Vec<JsVerdict>, String>;
-    let results: Vec<std::sync::Mutex<Option<Done>>> =
-        chunks.iter().map(|_| std::sync::Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..jobs.min(chunks.len()) {
-            scope.spawn(|| loop {
-                let b = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let Some(chunk) = chunks.get(b) else { break };
-                let r = run_chunk(compiler, chunk, &root.join(b.to_string()));
-                *results[b].lock().expect("result slot") = Some(r);
-            });
-        }
+    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let (batch, jobs) = (batch.max(1), crate::jobs());
+    let files = program_files(cases, &root)?;
+    let prepared = crate::side_by_side(cases.len(), jobs, |i| {
+        prepare(&cases[i], &files[i], plan, runs.map(|r| r[i]))
     });
-    let mut out = Vec::new();
-    for r in results {
-        out.extend(
-            r.into_inner()
-                .expect("result slot")
-                .expect("every batch ran")?,
-        );
+    // Each program a ready case runs is compiled and bundled once, at most
+    // `batch` programs to a process.
+    let mut seen = BTreeSet::new();
+    let programs: Vec<&Path> = prepared
+        .iter()
+        .flatten()
+        .map(|r| r.file.as_path())
+        .filter(|f| seen.insert(*f))
+        .collect();
+    let groups: Vec<&[&Path]> = programs.chunks(batch).collect();
+    let mut bundles: BTreeMap<&Path, String> = BTreeMap::new();
+    for (k, lines) in crate::side_by_side(groups.len(), jobs, |k| {
+        bundle(
+            driver,
+            compiler,
+            &root.join(format!("programs-{k}")),
+            groups[k],
+        )
+    })
+    .into_iter()
+    .enumerate()
+    {
+        bundles.extend(groups[k].iter().copied().zip(lines?));
     }
-    Ok(out)
+    let chunks: Vec<Vec<&Ready>> = prepared
+        .chunks(batch)
+        .map(|chunk| chunk.iter().flatten().collect())
+        .collect();
+    let mut driven = crate::side_by_side(chunks.len(), jobs, |b| {
+        run_chunk(driver, &root.join(b.to_string()), &bundles, &chunks[b])
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>, String>>()?
+    .into_iter()
+    .flatten();
+    Ok(prepared
+        .iter()
+        .map(|p| match p {
+            Ok(_) => driven.next().expect("a verdict for each ready case"),
+            Err(v) => v.clone(),
+        })
+        .collect())
 }
 
-fn run_chunk(compiler: &Path, chunk: &[Case], dir: &Path) -> Result<Vec<JsVerdict>, String> {
+/// Drive `ready`, one batch, whose programs `bundles` holds the driver's
+/// lines for: each case's verdict.
+fn run_chunk(
+    driver: Driver,
+    dir: &Path,
+    bundles: &BTreeMap<&Path, String>,
+    ready: &[&Ready],
+) -> Result<Vec<JsVerdict>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let prepared: Vec<Result<Ready, JsVerdict>> = chunk
-        .iter()
-        .enumerate()
-        .map(|(i, c)| prepare(c, dir, i))
-        .collect();
-    let mut ready: Vec<Ready> = Vec::new();
-    let mut slots: Vec<Result<usize, JsVerdict>> = Vec::new();
-    for p in prepared {
-        slots.push(p.map(|r| {
-            ready.push(r);
-            ready.len() - 1
-        }));
-    }
+    let files: BTreeSet<&Path> = ready.iter().map(|r| r.file.as_path()).collect();
+    let programs: Vec<&str> = files.iter().map(|f| bundles[f].as_str()).collect();
     // Drive every case, then again each that asked for `sin` or `cos` of an
     // input the harness had not answered, with those answered.
+    let mut trig: Vec<Trig> = vec![Trig::new(); ready.len()];
     let mut lines: Vec<String> = vec![String::new(); ready.len()];
     let mut pending: Vec<usize> = (0..ready.len()).collect();
     for _ in 0..TRIG_ROUNDS {
         if pending.is_empty() {
             break;
         }
-        let batch: Vec<&Ready> = pending.iter().map(|&i| &ready[i]).collect();
-        let driven = drive(compiler, dir, &batch)?;
+        let cases: Vec<String> = pending.iter().map(|&i| ready[i].line(&trig[i])).collect();
+        let batch = format!(
+            "{{\"programs\":[{}],\"cases\":[{}]}}",
+            programs.join(","),
+            cases.join(",\n")
+        );
+        let driven = driven(driver, None, &dir.join("batch.json"), batch, pending.len())?;
         let mut again = Vec::new();
         for (&i, line) in pending.iter().zip(driven) {
             let keys = asked(&line);
@@ -457,26 +731,25 @@ fn run_chunk(compiler: &Path, chunk: &[Case], dir: &Path) -> Result<Vec<JsVerdic
             }
             for k in keys {
                 if let Some(v) = libm(&k) {
-                    ready[i].trig.insert(k, v);
+                    trig[i].insert(k, v);
                 }
             }
             again.push(i);
         }
         pending = again;
     }
-    let mut ready: Vec<Option<Ready>> = ready.into_iter().map(Some).collect();
-    Ok(slots
-        .into_iter()
-        .map(|s| match s {
-            Ok(i) if pending.contains(&i) => JsVerdict::Error(format!(
-                "sin or cos inputs still unanswered after {TRIG_ROUNDS} drives: {}",
-                asked(&lines[i]).join(" ")
-            )),
-            Ok(i) => {
-                let r = ready[i].take().expect("each case once");
-                verdict(r.rust, &lines[i])
+    Ok(ready
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            if pending.contains(&i) {
+                JsVerdict::Error(format!(
+                    "sin or cos inputs still unanswered after {TRIG_ROUNDS} drives: {}",
+                    asked(&lines[i]).join(" ")
+                ))
+            } else {
+                verdict(&r.rust, &lines[i], &r.json.missing_at_boot)
             }
-            Err(v) => v,
         })
         .collect())
 }
@@ -532,7 +805,7 @@ pub fn report(
                     println!("REFUSED {}: {e}", case.name);
                 }
             }
-            JsVerdict::Outside(why) => {
+            JsVerdict::Outside { why, .. } => {
                 outside += 1;
                 if verbose_outside {
                     println!(
@@ -623,32 +896,26 @@ mod tests {
             prerendered: false,
         };
         let verdicts = [JsVerdict::Refused("syntax error".into())];
-        assert_eq!(
-            report(
-                Path::new("/unused"),
-                std::slice::from_ref(&case),
-                &verdicts,
-                None,
-                false,
-                true,
-                true,
-            )
-            .unwrap(),
-            false
-        );
-        assert_eq!(
-            report(
-                Path::new("/unused"),
-                std::slice::from_ref(&case),
-                &verdicts,
-                None,
-                false,
-                true,
-                false,
-            )
-            .unwrap(),
-            true
-        );
+        assert!(!report(
+            Path::new("/unused"),
+            std::slice::from_ref(&case),
+            &verdicts,
+            None,
+            false,
+            true,
+            true,
+        )
+        .unwrap());
+        assert!(report(
+            Path::new("/unused"),
+            std::slice::from_ref(&case),
+            &verdicts,
+            None,
+            false,
+            true,
+            false,
+        )
+        .unwrap());
     }
 
     #[test]
@@ -663,7 +930,7 @@ mod tests {
             "slot ready false".into(),
         ];
         let json = serde_json::json!({ "lines": lines.iter().filter(|l: &&String| !l.starts_with("ran ")).collect::<Vec<_>>() });
-        let JsVerdict::Agree { js } = verdict(lines, &json.to_string()) else {
+        let JsVerdict::Agree { js } = verdict(&lines, &json.to_string(), &BTreeSet::new()) else {
             panic!("configurations agree")
         };
         let properties =
@@ -672,6 +939,177 @@ mod tests {
         let report = crate::property::evaluate(&properties, &js);
         assert_eq!(report.failures.len(), 1);
         assert_eq!(report.failures[0].step, 1);
+    }
+
+    /// The driver's `-|""` is a static text with no text in it, which the
+    /// program wrote as `text ""` or with no value: either of the runner's
+    /// lines for that view, and no other.
+    #[test]
+    fn verdict_takes_a_static_empty_text_as_empty_or_unvalued() {
+        let js = serde_json::json!({
+            "lines": ["== boot", "outcome ok", "view \"t\" -|\"\""]
+        })
+        .to_string();
+        let rust = |line: &str| -> Vec<String> {
+            vec!["== boot".into(), "outcome ok".into(), line.into()]
+        };
+        for line in ["view \"t\" -", "view \"t\" \"\""] {
+            let JsVerdict::Agree { js } = verdict(&rust(line), &js, &BTreeSet::new()) else {
+                panic!("{line}");
+            };
+            assert_eq!(js[2], line);
+        }
+        for line in ["view \"t\" \"x\"", "view \"u\" -"] {
+            assert!(
+                matches!(
+                    verdict(&rust(line), &js, &BTreeSet::new()),
+                    JsVerdict::Diverge { at: 2, .. }
+                ),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_ignores_untraced_configuration_moved_marker() {
+        let rust = vec![
+            "== boot".into(),
+            "outcome ok".into(),
+            "== land".into(),
+            "outcome ok".into(),
+            crate::observe::OMITTED_COMMIT.into(),
+            "untraced configuration moved".into(),
+            "slot playing true".into(),
+        ];
+        let json = serde_json::json!({
+            "lines": ["== boot", "outcome ok", "== land", "outcome ok", "slot playing true"]
+        });
+        assert!(matches!(
+            verdict(&rust, &json.to_string(), &BTreeSet::new()),
+            JsVerdict::Agree { .. }
+        ));
+    }
+
+    #[test]
+    fn web_store_allows_absence_only_for_a_missing_key_at_its_initial_value() {
+        let rust = [
+            "== boot",
+            "store enabled false",
+            "store seeded true",
+            "== clock +20",
+            "store enabled false",
+            "store seeded true",
+            "== clock +10",
+            "store enabled true",
+            "store seeded true",
+            "== clock +10",
+            "store enabled false",
+            "store seeded true",
+        ]
+        .map(str::to_owned);
+        let missing = BTreeSet::from(["enabled".to_owned()]);
+        let compare = |js: &[String]| {
+            verdict(
+                &rust,
+                &serde_json::json!({ "lines": js }).to_string(),
+                &missing,
+            )
+        };
+        let mut js = rust.clone();
+        js[1] = "store enabled -".into();
+        assert!(matches!(compare(&js), JsVerdict::Agree { .. }));
+        for (index, line) in [
+            (1, "store enabled ?\"{\""),
+            (2, "store seeded -"),
+            (4, "store enabled true"),
+            (7, "store enabled -"),
+            (7, "store different true"),
+            (10, "store enabled -"),
+        ] {
+            let mut js = js.clone();
+            js[index] = line.into();
+            assert!(matches!(compare(&js), JsVerdict::Diverge { at, .. } if at == index));
+        }
+    }
+
+    /// Compiling is the `--prepare` process's alone: a stand-in for the
+    /// driver counts one over both programs of five cases, and three
+    /// batches that each name only their own cases' programs.
+    #[test]
+    fn one_prepare_compiles_the_programs_every_batch_drives() {
+        let case = |label: &str| Case {
+            name: label.into(),
+            seed: None,
+            path: None,
+            source: format!("component App\n  view\n    text \"{label}\" testId=\"label\"\n"),
+            events: Vec::new(),
+            answers: Vec::new(),
+            stored: false,
+            launch: Default::default(),
+            prerendered: false,
+        };
+        let cases = ["a", "b", "a", "b", "a"].map(case);
+        let (prepared, batches) = (
+            std::sync::Mutex::new(Vec::new()),
+            std::sync::Mutex::new(Vec::new()),
+        );
+        let driver = |args: &[&OsStr]| {
+            let input = std::fs::read_to_string(args.last().unwrap()).unwrap();
+            let input: serde_json::Value = serde_json::from_str(&input).unwrap();
+            let files = |items: &serde_json::Value, key: Option<&str>| -> Vec<String> {
+                let item =
+                    |i: &serde_json::Value| key.map_or(i, |k| &i[k]).as_str().unwrap().into();
+                items.as_array().unwrap().iter().map(item).collect()
+            };
+            let lines: Vec<String> = if args[0] == "--prepare" {
+                let programs = files(&input["files"], None);
+                prepared.lock().unwrap().push(programs.len());
+                programs
+                    .iter()
+                    .map(|f| serde_json::json!({ "file": f, "outside": f }).to_string())
+                    .collect()
+            } else {
+                let (programs, of_cases) = (
+                    files(&input["programs"], Some("file")),
+                    files(&input["cases"], Some("file")),
+                );
+                assert_eq!(
+                    programs.iter().collect::<BTreeSet<_>>(),
+                    of_cases.iter().collect::<BTreeSet<_>>()
+                );
+                batches.lock().unwrap().push(of_cases.len());
+                of_cases
+                    .iter()
+                    .map(|f| serde_json::json!({ "outside": f }).to_string())
+                    .collect()
+            };
+            Ok(Ran {
+                ok: true,
+                out: lines.join("\n"),
+                err: String::new(),
+            })
+        };
+        let verdicts = check_driven(
+            &driver,
+            Path::new("/unused"),
+            &cases,
+            2,
+            "one-prepare",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(*prepared.lock().unwrap(), [2]);
+        batches.lock().unwrap().sort_unstable();
+        assert_eq!(*batches.lock().unwrap(), [1, 2, 2]);
+        // Each case was driven with its own source's program.
+        let program = |v: &JsVerdict| match v {
+            JsVerdict::Outside { why, .. } => why.clone(),
+            other => panic!("{other:?}"),
+        };
+        let of: Vec<String> = verdicts.iter().map(program).collect();
+        assert_eq!([&of[2], &of[4], &of[3]], [&of[0], &of[0], &of[1]]);
+        assert_ne!(of[0], of[1]);
     }
 
     /// The driver's key for `sin(4)` answers the runner's bits, which
@@ -683,12 +1121,123 @@ mod tests {
         assert_eq!(libm("tan:3fe0000000000000"), None);
         let ready = Ready {
             rust: Vec::new(),
-            json: "{\"file\":\"a\"}".into(),
-            trig: BTreeMap::from([(key, "bfe837b9dddc1eae".to_string())]),
+            json: Recorded {
+                json: "{\"events\":[]}".into(),
+                missing_at_boot: BTreeSet::new(),
+            },
+            file: PathBuf::from("a"),
         };
         assert_eq!(
-            ready.line(),
-            "{\"file\":\"a\",\"trig\":{\"sin:4010000000000000\":\"bfe837b9dddc1eae\"}}"
+            ready.line(&Trig::from([(key, "bfe837b9dddc1eae".to_string())])),
+            "{\"events\":[],\"file\":\"a\",\"trig\":{\"sin:4010000000000000\":\"bfe837b9dddc1eae\"}}"
+        );
+    }
+
+    #[test]
+    fn verdict_marks_runner_list_refusal_outside_js_and_keeps_other_divergences() {
+        let js_ok = serde_json::json!({
+            "lines": ["== boot", "outcome ok", "== tap \"go\"", "outcome ok"]
+        })
+        .to_string();
+        let rust_list = vec![
+            "== boot".into(),
+            "outcome ok".into(),
+            "== tap \"go\"".into(),
+            "outcome poisoned".into(),
+            "# Poisoned".into(),
+            "ran task openBad poisoned".into(),
+            "# Instance(Collection(\"estimated item height must be positive and finite\")) in view 5 (site 4)".into(),
+        ];
+        let none = BTreeSet::new();
+        assert!(matches!(
+            verdict(&rust_list, &js_ok, &none),
+            JsVerdict::Outside { js, .. } if js == ["== boot", "outcome ok"]
+        ));
+        let mut rust_due = rust_list[..2].to_vec();
+        rust_due.push("== due".into());
+        rust_due.extend_from_slice(&rust_list[5..]);
+        rust_due.extend_from_slice(&rust_list[2..5]);
+        assert!(matches!(
+            verdict(&rust_due, &js_ok, &none),
+            JsVerdict::Outside { js, .. } if js == ["== boot", "outcome ok"]
+        ));
+        let js_refuses_at_boot = serde_json::json!({
+            "lines": ["== boot", "outcome refused"]
+        })
+        .to_string();
+        assert!(matches!(
+            verdict(&rust_list, &js_refuses_at_boot, &none),
+            JsVerdict::Diverge { at: 1, .. }
+        ));
+        let js_extra_view_at_boot = serde_json::json!({
+            "lines": ["== boot", "outcome ok", "view \"extra\" -", "== tap \"go\"", "outcome ok"]
+        })
+        .to_string();
+        assert!(matches!(
+            verdict(&rust_list, &js_extra_view_at_boot, &none),
+            JsVerdict::Diverge { at: 2, .. }
+        ));
+
+        let rust_opt = vec![
+            "== boot".into(),
+            "outcome refused".into(),
+            "# Instance(Trap(RangeCount { pc: 3, non_finite: false })) in view 1 (site 0) list option scrollBehavior".into(),
+        ];
+        assert!(matches!(
+            verdict(&rust_opt, &js_ok, &none),
+            JsVerdict::Outside { js, .. } if js.is_empty()
+        ));
+
+        let rust_other = vec![
+            "== boot".into(),
+            "outcome ok".into(),
+            "== tap \"go\"".into(),
+            "outcome refused".into(),
+            "# Trap(UnwrapNone { pc: 0 })".into(),
+        ];
+        assert!(matches!(
+            verdict(&rust_other, &js_ok, &none),
+            JsVerdict::Diverge { .. }
+        ));
+    }
+
+    #[test]
+    fn replay_omits_the_refusing_input_and_its_suffix() {
+        let source = r#"component App
+  state open = false
+  state neg = -1
+  action show
+    open = true
+  view
+    column
+      button "Show" testId="show" press=show
+      button "Disabled" testId="disabled" disabled=true press=show
+      if open
+        list virtualized=true height=range(neg).length
+          for x in [1, 2, 3] key=x
+            text `${x}`
+"#;
+        let case = Case {
+            name: "list refusal".into(),
+            seed: None,
+            path: None,
+            source: source.into(),
+            events: vec![
+                Event::Clock(10.0),
+                Event::Tap("show".into()),
+                Event::InputLand,
+                Event::Tap("disabled".into()),
+            ],
+            answers: Vec::new(),
+            stored: false,
+            launch: Default::default(),
+            prerendered: false,
+        };
+        let ready = prepare(&case, Path::new("app.contract"), None, None).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&ready.json.json).unwrap();
+        assert_eq!(
+            json["events"],
+            serde_json::json!([{"clock": {"$": "4024000000000000"}}])
         );
     }
 }

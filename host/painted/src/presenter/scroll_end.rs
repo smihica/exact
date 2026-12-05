@@ -37,7 +37,7 @@ pub(super) struct State {
     reader_previous: BTreeMap<ViewId, Pending>,
     /// The scrollers a reader's finger is dragging, or its fling is moving
     /// (`scroll_drag.rs`): their samples owe no completion until it is over.
-    held: BTreeMap<ViewId, Option<NodeKey>>,
+    pub(super) held: BTreeMap<ViewId, Option<NodeKey>>,
     command_work: bool,
 }
 
@@ -53,6 +53,10 @@ impl State {
 }
 
 impl<D: DataSource> Presenter<D> {
+    pub(super) fn has_active_scroll_end(&self) -> bool {
+        !self.scroll_end.pending.is_empty() || !self.scroll_end.model.is_empty()
+    }
+
     pub(super) fn scroll_activity(&self) -> bool {
         self.contact.is_some()
             || self.pointer_held.is_some()
@@ -281,6 +285,8 @@ impl<D: DataSource> Presenter<D> {
     /// Keep that stamp without advancing the Host or sampling its clock again.
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn scroll_end_reader_sampled(&mut self, view: ViewId, at: f64) {
+        self.host.reveal_cause = None;
+        self.images.cancel_reveal();
         if let Some(previous) = self.scroll_end.reader_previous.remove(&view) {
             if previous.due <= at {
                 self.scroll_end
@@ -336,6 +342,7 @@ impl<D: DataSource> Presenter<D> {
             .into_iter()
             .chain(self.scroll_end_due())
             .chain(self.wheel_snap_due())
+            .chain(self.wheel_zoom_due())
             .chain(self.held_tap_due())
             .reduce(f64::min)
     }
@@ -415,13 +422,20 @@ impl<D: DataSource> Presenter<D> {
         self.snap_motion_landed(view);
         self.dirty |= self.snap_probe_needed();
         let now = self.host.now();
+        let animating = self.zoom_animating(view);
         if let Some(p) = self
             .scroll_end
             .pending
             .get_mut(&view)
             .filter(|p| p.kind == Completion::Reader)
         {
-            p.due = now;
+            // A held write that animates is still moving the container: the
+            // scroll ends with it (LLP 1057.001.000 D2).
+            if animating {
+                p.kind = Completion::Glide;
+            } else {
+                p.due = now;
+            }
         }
     }
 

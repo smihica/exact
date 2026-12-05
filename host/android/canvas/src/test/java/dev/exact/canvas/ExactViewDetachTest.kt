@@ -38,7 +38,7 @@ class ExactViewDetachTest {
         companion object {
             @JvmStatic @Implementation fun __staticInitializer__() {}
             @JvmStatic @Implementation fun displayFrame(vsync: Long, arrival: Long, fastest: Long, thermal: Int, period: Long) {}
-            @JvmStatic @Implementation fun frame(vsync: Boolean): java.nio.ByteBuffer? = null
+            @JvmStatic @Implementation fun frame(vsync: Boolean): IntArray? = null
             @JvmStatic @Implementation fun requests(): IntArray? = null
             @JvmStatic @Implementation fun timerObservation(a: Boolean, b: Boolean, c: Boolean, d: Boolean) = false
             var due = -1.0
@@ -198,6 +198,50 @@ class ExactViewDetachTest {
                 view.detach()
             }
             assertTrue(worker.isShutdown)
+        }
+    }
+
+    @Test fun aDeferredReplacementDrawsItsPredecessorUntilItIsMade() {
+        val view = view()
+        val owner = Owner(false, false, 0) { "0" }
+        val thread = Owner::class.java.getDeclaredField("thread").apply { isAccessible = true }
+            .get(owner) as LooperThread
+        try {
+            view.owner = owner
+            val width = 200f.toBits()
+            val height = 80f.toBits()
+            val old = IntBuffer.wrap(intArrayOf(15, 5, 0, width, height, 1, 16))
+            view.call("makeRow", old, 0, true)
+            val player = view.get<Player>("main")
+            val before = checkNotNull(player.row(5))
+            val placed = intArrayOf(17, 21, 0, 10_000f.toBits())
+            val stream = intArrayOf(15, 21, 5, width, height, 1, 16) + placed + intArrayOf(18, 5)
+            view.call("applyStream", IntBuffer.wrap(stream))
+            val wait = view.get<Map<Int, Structure.Later>>("laterRows").getValue(21)
+            assertSame(before, player.row(21))
+
+            view.call("applyStream", IntBuffer.wrap(placed))
+            assertSame("the retirement waits for the deferred drawing", before, player.row(21))
+            view.call("makeOne", wait, true)
+            assertEquals(false, view.get<Map<Int, Structure.Later>>("laterRows").containsKey(21))
+            assertSame(checkNotNull(view.get<Map<Int, RenderNode>>("rows")[21]), player.row(21))
+
+            view.call("applyStream", IntBuffer.wrap(placed))
+            assertNull("the retired id goes away after the drawing is made", player.row(5))
+
+            val neverDrawn = intArrayOf(15, 31, 0, width, height, 1, 16)
+            val replacesIt = intArrayOf(15, 32, 31, width, height, 1, 16, 18, 31)
+            view.call("applyStream", IntBuffer.wrap(neverDrawn))
+            view.call("applyStream", IntBuffer.wrap(replacesIt))
+            view.call("applyStream", IntBuffer.allocate(0))
+            val pending = view.get<Map<Int, Int?>>("pending")
+            assertNull("a row with no drawing supplies no predecessor", pending.getValue(32))
+            assertFalse(pending.containsKey(31))
+        } finally {
+            view.detach()
+            thread.quitSafely()
+            thread.join(5000)
+            assertFalse(thread.isAlive)
         }
     }
 

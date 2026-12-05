@@ -15,8 +15,11 @@
   var door = global.__exact_bytes; // natively; prelude.js takes it from the global
   var StreamBody = global.__exact_stream_body || global.Response;
   delete global.__exact_stream_body;
+  var ReadableStreamCtor = global.ReadableStream;
   var streamLocked =
-    global.ReadableStream && Object.getOwnPropertyDescriptor(global.ReadableStream.prototype, "locked").get;
+    ReadableStreamCtor && Object.getOwnPropertyDescriptor(ReadableStreamCtor.prototype, "locked").get;
+  var streamGetReader = ReadableStreamCtor && ReadableStreamCtor.prototype.getReader;
+  var streamCancel = ReadableStreamCtor && ReadableStreamCtor.prototype.cancel;
   function isReadableStream(value) {
     return value !== null && typeof value === "object" && streamLocked && holds(streamLocked, value);
   }
@@ -62,14 +65,14 @@
     }
     return n;
   }
-  // A stream message's `data`: the bytes the host fills, base64 where they
-  // crossed as JSON (the web's module realm, a worker's turn), or text.
+  function bytesFromHost(size) {
+    var buffer = new ArrayBuffer(size);
+    door(9, "", buffer);
+    return buffer;
+  }
+  // A stream message's `data`: bytes filled by the host, base64 carried as JSON in the browser, or text.
   function messageData(message) {
-    if (message.size !== undefined) {
-      var bytes = new ArrayBuffer(message.size);
-      door(9, "", bytes);
-      return bytes;
-    }
+    if (message.size !== undefined) return bytesFromHost(message.size);
     return message.binary !== undefined ? fromBase64(message.binary).buffer : message.data;
   }
   // LLP 1133.003 §9's gate, until `VideoDecoder`: a chunk's bytes copied
@@ -192,7 +195,7 @@
       return e;
     }
     function named(e) {
-      var m = /^(InvalidAccessError|NotSupportedError): /.exec(e && e.message);
+      var m = /^(InvalidAccessError|NotSupportedError|NotReadableError): /.exec(e && e.message);
       return m ? as(e, m[1]) : e;
     }
     function call(op, name, options) {
@@ -235,7 +238,11 @@
       },
       has: function (name) {
         refuse("store.has()");
-        return host(18, String(name), "") === "1";
+        try {
+          return host(18, String(name), "") === "1";
+        } catch (e) {
+          throw named(e);
+        }
       },
       locked: function (name) {
         refuse("store.locked()");
@@ -318,6 +325,32 @@
         return 0;
       }
     }
+    function bufferedMessages(owner) {
+      if (owner.listen || owner.event) return 0;
+      try {
+        return Number(host(15, String(owner.ticket), "messages")) || 0;
+      } catch (e) {
+        return 0;
+      }
+    }
+    function isOpen(owner, byMutation) {
+      if (owner.state !== 1) return false;
+      if (!owner.listen && !owner.event && !byMutation) {
+        try {
+          if (host(15, String(owner.ticket), "open") === "0") {
+            owner.state = 3;
+            return false;
+          }
+        } catch (e) {}
+      }
+      return true;
+    }
+    function isDataFrame(op) {
+      return op.op === "text" || op.op === "binary";
+    }
+    function countsAsFrame(op) {
+      return op.op !== "close" && op.op !== "notifyWhenLow";
+    }
     function turn(owner) {
       var m = env.mapping();
       return m && m.owner === owner ? m : env.current();
@@ -347,32 +380,47 @@
             (owner.listen ? "listener" : "socket") +
             "'s own mapper or an answer in flight"
         );
-      if (owner.state !== 1 || target.state !== 1 || (answer && byMutation)) throw closed(what);
+      if (!isOpen(owner, byMutation) || target.state !== 1 || (answer && byMutation)) throw closed(what);
       if (mapper && owner.listen && mapping.connection !== target) throw closed(what);
       if (answer) return sendNow(owner, target, call, op);
       if (!mapper && call.tickets.length) {
         call.socketConflict = true;
         throw new Error(env.conflict);
       }
-      // Fails a mapper's snapshot, caught or not.
-      var over = function (what) {
-        var e = quota(what);
-        if (mapper) call.overload = e;
-        return e;
-      };
       var ops = call.socketOps || (call.socketOps = []),
         bytes = op.size,
         mine = op.size,
+        frames = 0,
+        mineFrames = 0,
         kind = mapper ? "mapper call" : "mutation";
-      if (ops.length >= SOCKET_OPS) throw over("socket " + kind + " exceeds 256 operations");
       for (var i = 0; i < ops.length; i++) {
         if (ops[i].target === target && ops[i].ends) throw closed(what);
+        if (countsAsFrame(ops[i])) frames++;
         bytes += ops[i].size;
-        if (ops[i].owner === owner) mine += ops[i].size;
+        if (ops[i].owner === owner) {
+          mine += ops[i].size;
+          if (isDataFrame(ops[i])) mineFrames++;
+        }
       }
-      // The turn's payload as a whole; this socket's buffer with what it stages on it.
-      if (bytes > SOCKET_BYTES) throw over("socket " + kind + " exceeds 1 MiB");
-      if (buffered(owner) + mine > SOCKET_BYTES) throw over("socket buffer exceeds 1 MiB");
+      if (op.op === "notifyWhenLow") {
+        for (var j = 0; j < ops.length; j++) {
+          if (ops[j].owner === owner && ops[j].op === "notifyWhenLow") {
+            ops[j].threshold = Math.max(ops[j].threshold, op.threshold);
+            return;
+          }
+        }
+        op.owner = owner;
+        op.target = target;
+        ops.push(op);
+        return;
+      }
+      if (countsAsFrame(op)) {
+        if (frames >= SOCKET_OPS) throw quota("socket " + kind + " exceeds 256 operations");
+        if (bytes > SOCKET_BYTES) throw quota("socket " + kind + " exceeds 1 MiB");
+        if (buffered(owner) + mine > SOCKET_BYTES) throw quota("socket buffer exceeds 1 MiB");
+        if (isDataFrame(op) && bufferedMessages(owner) + mineFrames >= SOCKET_OPS)
+          throw quota("socket buffer exceeds 256 frames");
+      }
       op.owner = owner;
       op.target = target;
       ops.push(op);
@@ -381,18 +429,29 @@
     function sendNow(owner, target, call, op) {
       var sent = call.socketSent || (call.socketSent = { ops: 0, bytes: 0, closed: [] });
       if (sent.closed.indexOf(target) >= 0) throw closed(owner.listen ? "connection" : "socket");
-      if (sent.ops >= SOCKET_OPS) throw quota("socket answer exceeds 256 operations");
-      if (sent.bytes + op.size > SOCKET_BYTES) throw quota("socket answer exceeds 1 MiB");
-      if (buffered(owner) + op.size > SOCKET_BYTES) throw quota("socket buffer exceeds 1 MiB");
-      sent.ops++;
-      sent.bytes += op.size;
+      if (countsAsFrame(op)) {
+        if (sent.ops >= SOCKET_OPS) throw quota("socket answer exceeds 256 operations");
+        if (sent.bytes + op.size > SOCKET_BYTES) throw quota("socket answer exceeds 1 MiB");
+        if (buffered(owner) + op.size > SOCKET_BYTES) throw quota("socket buffer exceeds 1 MiB");
+        if (isDataFrame(op) && bufferedMessages(owner) >= SOCKET_OPS)
+          throw quota("socket buffer exceeds 256 frames");
+        sent.ops++;
+        sent.bytes += op.size;
+      }
       if (op.ends) sent.closed.push(target);
       host(17, String(owner.ticket), wire(op));
     }
     // `op.wire`: a child's operation as js/src/process.js spells it.
     function wire(op) {
       return JSON.stringify(
-        op.wire || { op: op.op, data: op.data, code: op.code, reason: op.reason, connection: op.connection }
+        op.wire || {
+          op: op.op,
+          data: op.data,
+          code: op.code,
+          reason: op.reason,
+          connection: op.connection,
+          threshold: op.threshold,
+        }
       );
     }
     function socketOwner(ticket, byMutation) {
@@ -411,7 +470,7 @@
       owner.amount = amount;
       owner.handle = Object.freeze({
         get readyState() {
-          return owner.state;
+          return isOpen(owner, byMutation) ? 1 : owner.state;
         },
         get bufferedAmount() {
           return amount();
@@ -432,6 +491,12 @@
           if (typeof reason !== "string" || utf8Length(reason) > 123)
             throw new SyntaxError("socket close reason exceeds 123 UTF-8 bytes");
           stage(owner, owner, { op: "close", code: code, reason: reason, size: 0, ends: true }, byMutation);
+        },
+        notifyWhenLow: function (threshold) {
+          if (threshold === undefined) threshold = 0;
+          if (typeof threshold !== "number" || !Number.isInteger(threshold) || threshold < 0 || threshold > SOCKET_BYTES)
+            throw new RangeError("socket.notifyWhenLow threshold must be an integer from 0 to 1048576");
+          stage(owner, owner, { op: "notifyWhenLow", threshold: threshold, size: 0 }, byMutation);
         },
       });
       return owner;
@@ -514,17 +579,32 @@
   // the web's module realm is unhardened.
   // `step(holder, key, item)` is the prelude's own replacer (its large-string capture), run as JSON would.
   var isFrozen = Object.isFrozen,
+    isExtensible = Object.isExtensible,
     protoOf = Object.getPrototypeOf,
-    names = Object.getOwnPropertyNames;
+    names = Object.getOwnPropertyNames,
+    ownKeys = Reflect.ownKeys,
+    objectKeys = Object.keys,
+    arrayIsArray = Array.isArray;
   var symbols = Object.getOwnPropertySymbols,
     describe = Object.getOwnPropertyDescriptor;
-  var unbox = Function.prototype.call.bind(String.prototype.valueOf),
-    hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
-  var PLAIN = [Object.prototype, Array.prototype, null],
-    keptJson = new WeakMap();
+  var ObjectProto = Object.prototype,
+    ArrayProto = Array.prototype,
+    FunctionProto = Function.prototype;
+  var fnCall = FunctionProto.call,
+    rawToString = ObjectProto.toString,
+    rawLookupGetter = ObjectProto.__lookupGetter__;
+  var unbox = fnCall.bind(String.prototype.valueOf),
+    objectTag = fnCall.bind(rawToString),
+    hasOwn = Object.hasOwn || fnCall.bind(ObjectProto.hasOwnProperty),
+    boundLookupGetter = typeof rawLookupGetter === "function" ? fnCall.bind(rawLookupGetter) : null;
+  var toStringTag = typeof Symbol === "function" ? Symbol.toStringTag : undefined;
+  var PLAIN = [ObjectProto, ArrayProto, null],
+    keptJson = new WeakMap(),
+    REPLY_STRING_LIMIT = 65536;
   // Every Proxy made from here on, natively (the prelude's, then the app's): a trap can answer a later read
   // differently from what the keep check saw, and no JS check tells a Proxy apart, so these are never kept.
-  var proxies = new WeakSet();
+  var proxies = new WeakSet(),
+    anyProxy = false;
   if (door && typeof global.Proxy === "function")
     (function (Native) {
       // Proxies over the engine's own, so construction, calls and properties are the engine's (a Proxy with
@@ -535,6 +615,7 @@
         apply = Reflect.apply,
         revocable = Native.revocable;
       var made = function (proxy) {
+        anyProxy = true;
         proxies.add(proxy);
         return proxy;
       };
@@ -560,12 +641,12 @@
     SPELLED = /^\u0000\d+$/;
   function frozenData(v, depth) {
     if (v === null) return true;
-    if (typeof v === "string") return v.length < 65536; // a large string is captured
+    if (typeof v === "string") return v.length < REPLY_STRING_LIMIT;
     if (typeof v !== "object") return typeof v !== "function"; // a function's own toJSON would be read
     // Own symbols: a wrapper's own Symbol.toPrimitive would be read (its prototype's are hardened intrinsics).
     // JSON reads an object's own names and its `toJSON`: an own one is a function (refused below), and its
     // prototypes, hardened intrinsics, have none; only a Proxy could answer differently later.
-    if (depth > 64 || proxies.has(v) || !isFrozen(v) || PLAIN.indexOf(protoOf(v)) < 0 || symbols(v).length)
+    if (depth > 64 || (anyProxy && proxies.has(v)) || !isFrozen(v) || PLAIN.indexOf(protoOf(v)) < 0 || symbols(v).length)
       return false;
     var own = names(v);
     for (var i = 0; i < own.length; i++) {
@@ -575,8 +656,133 @@
     }
     return true;
   }
+  // Once Object.prototype and Array.prototype are frozen, check once whether the fast
+  // descriptor-free preflight invariants hold: no enumerable properties, toJSON, or
+  // Symbol.toStringTag on either prototype, and `__lookupGetter__` available.
+  var plainEnvState = 0; // 0 = unchecked, -1 = always false, 1 = descriptor fallback, 2 = bound helpers, 3 = direct .call
+  function hasIndexProp(obj) {
+    var own = names(obj);
+    for (var i = 0; i < own.length; i++) {
+      var c = own[i].charCodeAt(0);
+      if (c >= 48 && c <= 57) return true;
+    }
+    return false;
+  }
+  function plainEnv() {
+    if (plainEnvState) return plainEnvState;
+    if (
+      "toJSON" in ObjectProto ||
+      "toJSON" in ArrayProto ||
+      (toStringTag && toStringTag in ObjectProto)
+    ) {
+      return (plainEnvState = -1);
+    }
+    if (
+      !boundLookupGetter ||
+      objectKeys(ObjectProto).length !== 0 ||
+      objectKeys(ArrayProto).length !== 0 ||
+      hasIndexProp(ArrayProto) ||
+      hasIndexProp(ObjectProto)
+    ) {
+      return (plainEnvState = 1);
+    }
+    return (plainEnvState =
+      isFrozen(FunctionProto) &&
+      FunctionProto.call === fnCall &&
+      isFrozen(rawToString) &&
+      isFrozen(rawLookupGetter)
+        ? 3
+        : 2);
+  }
+  function plainReplySlow(value) {
+    var remaining = 250000;
+    function container(v, depth, arrayItem) {
+      if (depth > 64 || (anyProxy && proxies.has(v)) || (arrayItem && !isExtensible(v))) return false;
+      var array = arrayIsArray(v),
+        proto = protoOf(v);
+      if (proto !== null && proto !== (array ? ArrayProto : ObjectProto)) return false;
+      if (array && hasOwn(v, "toJSON")) return false;
+      var keys = array ? null : ownKeys(v),
+        length = array ? v.length : keys.length;
+      remaining -= length;
+      if (remaining < 0) return false;
+      for (var i = 0; i < length; i++) {
+        var key = array ? i : keys[i];
+        if (key === "toJSON" || typeof key === "symbol") return false;
+        var d = describe(v, key);
+        if (!d || !("value" in d)) return false;
+        var item = d.value,
+          type = typeof item;
+        if (type === "string" && item.length >= REPLY_STRING_LIMIT) return false;
+        if (type === "function" || type === "bigint") return false;
+        if (type === "object" && item !== null && !container(item, depth + 1, array)) return false;
+      }
+      // A box can be given a plain prototype. The symbol check above makes this brand read inert.
+      return array || objectTag(v) === "[object Object]";
+    }
+    var type = typeof value;
+    if (type === "string") return value.length < REPLY_STRING_LIMIT;
+    if (type === "object") return value === null || container(value, 0, false);
+    return type !== "function" && type !== "bigint";
+  }
+  var plainRem = 0;
+  function plainObjDirect(v, depth, arrayItem) {
+    if (depth > 64 || (anyProxy && proxies.has(v)) || (arrayItem && !isExtensible(v))) return false;
+    var proto = protoOf(v);
+    if (proto !== ObjectProto && proto !== null) return false;
+    if ("toJSON" in v || (toStringTag && toStringTag in v)) return false;
+    // A box can be given a plain prototype. The Symbol.toStringTag check above makes this brand read inert.
+    if (rawToString.call(v) !== "[object Object]") return false;
+    for (var key in v) {
+      if (--plainRem < 0 || rawLookupGetter.call(v, key) !== undefined) return false;
+      var item = v[key], type = typeof item;
+      if (type === "string") {
+        if (item.length >= REPLY_STRING_LIMIT) return false;
+      } else if (type === "object") {
+        if (item !== null && !(arrayIsArray(item) ? plainArrDirect(item, depth + 1, false) : plainObjDirect(item, depth + 1, false))) return false;
+      } else if (type === "function" || type === "bigint") return false;
+    }
+    return true;
+  }
+  function plainArrDirect(v, depth, arrayItem) {
+    if (depth > 64 || (anyProxy && proxies.has(v)) || (arrayItem && !isExtensible(v))) return false;
+    var proto = protoOf(v);
+    if (proto !== ArrayProto && proto !== null) return false;
+    if ("toJSON" in v) return false;
+    var length = v.length;
+    plainRem -= length;
+    if (plainRem < 0) return false;
+    for (var i = 0; i < length; i++) {
+      if (rawLookupGetter.call(v, i) !== undefined) return false;
+      var item = v[i];
+      if (item === undefined && !(i in v)) return false;
+      var type = typeof item;
+      if (type === "object") {
+        if (item !== null && !(arrayIsArray(item) ? plainArrDirect(item, depth + 1, true) : plainObjDirect(item, depth + 1, true))) return false;
+      } else if (type === "string") {
+        if (item.length >= REPLY_STRING_LIMIT) return false;
+      } else if (type === "function" || type === "bigint") return false;
+    }
+    return true;
+  }
+  function plainReply(value) {
+    // The fallback runs the serializer's hooks once. A preflight may inspect only data descriptors.
+    // Every value must be checked before writing inline. A late string can exhaust the heap.
+    var env = plainEnv();
+    if (env < 0) return false;
+    if (env < 3) return plainReplySlow(value);
+    var type = typeof value;
+    if (type === "string") return value.length < REPLY_STRING_LIMIT;
+    if (type === "object") {
+      if (value === null) return true;
+      plainRem = 250000;
+      return arrayIsArray(value) ? plainArrDirect(value, 0, false) : plainObjDirect(value, 0, false);
+    }
+    return type !== "function" && type !== "bigint";
+  }
   function keptReply(reply, step) {
     var keeps = !!door && isFrozen(Object.prototype) && isFrozen(Array.prototype);
+    if (keeps && plainReply(reply.value)) return JSON.stringify(reply);
     // Every token in the text, and every string or key spelled like one, in the order JSON writes them: a
     // kept text, or null where the text stays as written.
     var texts = [],
@@ -753,7 +959,7 @@
   // redirect's and a fetched reply's take no change ("immutable"). `to` is the
   // fetch's `exactBodyTo` path; the reply's `exactBodyTo` is `{path, bytes}`
   // once the host wrote the body there.
-  function responses(blob) {
+  function responses(blob, isNativeHost) {
     // ibex2's Headers takes Fetch's guard, through the hooks the runtime publishes for this prelude alone; a browser
     // realm's (the wasm target's module-glue.js and module-worker.js) are the platform's, which take none from data
     // code, so there they go unguarded
@@ -790,9 +996,9 @@
       if (!s) throw new TypeError("not a Response");
       return s;
     }
-    function headersOf(init, kind) {
+    function headersOf(init, kind, keepSetCookie) {
       var headers = new Headers(init);
-      if (kind === "immutable") {
+      if (kind === "immutable" && !keepSetCookie) {
         // Forbidden response-header names (WHATWG Fetch §2.2.2), matching Response().
         headers["delete"]("set-cookie");
         headers["delete"]("set-cookie2");
@@ -985,8 +1191,43 @@
       enumerable: true,
       configurable: true,
     });
+    Object.defineProperty(Response.prototype, "body", {
+      get: function () {
+        var s = state(this);
+        if (s.body === null) return null;
+        if (isStreamBody(s.body)) return slot(streamBody, s.body);
+        if (s.deadStream !== undefined) return s.deadStream;
+        if (!ReadableStreamCtor || !StreamBody) return null;
+        if (s.used) {
+          var dead = new ReadableStreamCtor({
+            start: function (controller) {
+              controller.close();
+            },
+          });
+          if (streamCancel) {
+            var settled = reflectApply(streamCancel, dead, []);
+            if (settled && settled.catch) settled.catch(function () {});
+          }
+          if (streamGetReader) reflectApply(streamGetReader, dead, []);
+          s.deadStream = dead;
+          return dead;
+        }
+        var source = s.body;
+        var stream = new ReadableStreamCtor({
+          pull: function (controller) {
+            var bytes = new Bytes(bodyBuffer(source, "Response.body"));
+            if (bytes.byteLength > 0) controller.enqueue(bytes);
+            controller.close();
+          },
+        });
+        s.body = new StreamBody(stream);
+        return slot(streamBody, s.body);
+      },
+      enumerable: true,
+      configurable: true,
+    });
     // Fetch's "consume body": a body is read once; none reads as empty, as often as asked. An app's body is bytes or a
-    // stream; a host reply's, its bytes in base64 and their UTF-8 text, as the host decoded it. `read` makes the
+    // stream; a host reply's is UTF-8 text, bytes, or both in the browser's envelope. `read` makes the
     // reader's value from it, and the promise is resolved with that value alone: the body held stays out of reach. As
     // Fetch consumes one, a body is marked read now and read in a later turn, and none is read now, so its promise is
     // settled already, rejected if `read` throws.
@@ -1003,6 +1244,10 @@
           });
         s.used = true;
         body = s.body;
+        // Release the body payload once claimed so large response strings/buffers
+        // do not stay pinned by Response state while the parsed result is processed;
+        // keep a non-null sentinel so `bodyUsed`, `body`, and `clone` stay exact.
+        s.body = true;
       } catch (e) {
         return Promise.reject(e);
       }
@@ -1010,16 +1255,24 @@
         return read(body);
       });
     }
+    var encoder = new TextEncoder(),
+      decoder = new TextDecoder(),
+      encode = encoder.encode.bind(encoder),
+      decode = decoder.decode.bind(decoder);
+    function bodyBuffer(body, api) {
+      if (typeof body === "string") return slot(viewSlots[0], encode(body));
+      if (body instanceof Bytes) return copyBytes(body, api);
+      if (body.base64 !== undefined) return fromBase64(body.base64).buffer;
+      return copyBytes(body.bytes, api);
+    }
     Response.prototype.arrayBuffer = function () {
       return consumed(this, function (body) {
-        return body instanceof Uint8Array ? copyBytes(body, "Response.arrayBuffer()") : fromBase64(body.base64).buffer;
+        return bodyBuffer(body, "Response.arrayBuffer()");
       });
     };
     Response.prototype.bytes = function () {
       return consumed(this, function (body) {
-        return new Uint8Array(
-          body instanceof Uint8Array ? copyBytes(body, "Response.bytes()") : fromBase64(body.base64).buffer
-        );
+        return new Bytes(bodyBuffer(body, "Response.bytes()"));
       });
     };
     Response.prototype.blob = function () {
@@ -1031,14 +1284,19 @@
       }
       var type = (s.headers.get("content-type") || "").trim();
       return consumed(this, function (body) {
-        var buf = body instanceof Uint8Array ? copyBytes(body, "Response.blob()") : fromBase64(body.base64).buffer;
-        return new global.Blob([buf], { type: type });
+        return new global.Blob([bodyBuffer(body, "Response.blob()")], { type: type });
       });
     };
-    // A body UTF-8 decoded, a leading byte order mark dropped (Fetch's "UTF-8 decode")
+    // Fetch's UTF-8 decode drops a leading byte order mark (RFC 3629 §6). Byte readers keep it.
     function decoded(body) {
-      if (body instanceof Uint8Array) return new TextDecoder().decode(body);
-      return body.text.charCodeAt(0) === 0xfeff ? body.text.slice(1) : body.text;
+      if (body instanceof Bytes) return decode(body);
+      if (typeof body !== "string" && body.base64 === undefined) {
+        // Clones share the host body. Decode and strip its BOM once.
+        if (body.text === undefined) body.text = decode(body.bytes);
+        return body.text;
+      }
+      var text = typeof body === "string" ? body : body.text;
+      return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
     }
     Response.prototype.text = function () {
       return consumed(this, decoded);
@@ -1091,17 +1349,22 @@
         guard: "immutable",
       });
     };
-    // A host reply. A HEAD's, and one whose status has no body, has none (Fetch, "HTTP-network fetch").
-    function reply(r, to, head) {
+    function hostBody(r, text) {
+      if (r.body !== undefined || text === undefined) return { base64: r.bodyBase64 || "", text: r.body || "" };
+      return r.bodySize === undefined ? text : { bytes: new Bytes(bytesFromHost(r.bodySize)), text: undefined };
+    }
+    // Fetch has a null body for HEAD, 204, 205 and 304 (RFC 9110 §§9.3.2, 15.3.5, 15.3.6 and 15.4.5).
+    function reply(r, to, head, text) {
       var written = to === undefined ? undefined : bodyWritten(r),
-        empty = head || r.status === 204 || r.status === 205 || r.status === 304;
+        empty = head || r.status === 204 || r.status === 205 || r.status === 304,
+        keepCookies = !isNativeHost || isNativeHost();
       return made({
         status: r.status,
         statusText: "",
-        headers: headersOf(r.headers, "immutable"),
+        headers: headersOf(r.headers, "immutable", keepCookies),
         guard: "immutable",
         used: false,
-        body: empty ? null : { base64: r.bodyBase64 || "", text: r.body || "" },
+        body: empty ? null : hostBody(r, text),
         exactBodyTo: written === undefined ? null : { path: to, bytes: written },
       });
     }
@@ -1109,7 +1372,7 @@
       Response: Response,
       reply: reply,
       headers: function (pairs) {
-        return headersOf(pairs, "immutable");
+        return headersOf(pairs, "immutable", !isNativeHost || isNativeHost());
       },
     };
   }
@@ -1132,6 +1395,7 @@
     requestBody: requestBody,
     sendRequest: sendRequest,
     keptReply: keptReply,
+    replyStringLimit: REPLY_STRING_LIMIT,
     responses: responses,
     copyBytes: copyBytes,
     fileRefusal: fileRefusal,
@@ -1153,6 +1417,24 @@
     toBase64: toBase64,
     utf8Length: utf8Length,
     messageData: messageData,
+    messageEvent: function (m) {
+      if (m.event === "bufferedamountlow")
+        return {
+          type: "bufferedamountlow",
+          data: "",
+          lastEventId: "",
+          coalesced: 0,
+          protocol: m.protocol,
+          bufferedAmount: Number(m.data) || 0,
+        };
+      return {
+        type: m.event || "message",
+        data: messageData(m),
+        lastEventId: m.id,
+        coalesced: m.coalesced,
+        protocol: m.protocol,
+      };
+    },
     gateDecode: door ? gateDecode : undefined,
     longPollOf: longPollOf,
     uploadOf: uploadOf,

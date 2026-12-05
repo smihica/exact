@@ -24,12 +24,12 @@ fn fixed_painted_size(kind: exact_kernel::ControlKind) -> Option<(f32, f32)> {
 
 /// Whether the kernel sizes `kind` from the look's rows as it lays it out,
 /// with nothing reported over that: under the neutral look a mark, sized by
-/// its font (LLP 1115.000 D17), and under the Material look its checkbox
-/// and radio, Material's (`paint/material.rs`).
+/// its font (LLP 1115.000 D17), and under the Material look its checkbox,
+/// radio and switch, Material's (`paint/material.rs`).
 fn kernel_sized(kind: exact_kernel::ControlKind) -> bool {
     use exact_kernel::ControlKind::{Checkbox, Radio, Range, Switch};
     (crate::paint::look::neutral() && matches!(kind, Checkbox | Radio | Switch | Range))
-        || (crate::paint::look::material() && matches!(kind, Checkbox | Radio))
+        || (crate::paint::look::material() && matches!(kind, Checkbox | Radio | Switch))
 }
 
 impl<D: DataSource> Presenter<D> {
@@ -323,9 +323,10 @@ impl<D: DataSource> Presenter<D> {
     }
 
     /// `value` chosen at control `id`: each of `kinds`, HTML's `input` and
-    /// `change` in that order, where the node hears it; then the choice
-    /// kept until the bound value changes. The agent's answer, or the
-    /// dispatch's error.
+    /// `change` in that order, where the node hears it. An action of these
+    /// that assigns what the bound value reads shows that value, an equal
+    /// one too; otherwise the choice is kept until the bound value changes
+    /// (LLP 1069.001 D4). The agent's answer, or the dispatch's error.
     pub(crate) fn commit_control_value(
         &mut self,
         id: ViewId,
@@ -334,12 +335,18 @@ impl<D: DataSource> Presenter<D> {
     ) -> Result<String, String> {
         self.close_menu();
         let now = self.host.now();
+        let before = self.chosen.get(&id).cloned();
+        // Watched from here: a commit of these actions that writes the value ends the watch.
+        self.host.values.watch(id, Some(self.bound_text(id)));
         let mut error = None;
         let mut dispatched = false;
+        // What `change` carries: the value the control shows after its
+        // `input`, as the web's `change` reads the element that action left.
+        let mut carried = std::borrow::Cow::Borrowed(value);
         for &kind in kinds {
             let event = match kind {
                 EventKind::Input => Event::Input(value.into()),
-                _ => Event::Change(value.into()),
+                _ => Event::Change((&*carried).into()),
             };
             // A control its input disabled loses the focus before its change.
             if dispatched {
@@ -348,24 +355,21 @@ impl<D: DataSource> Presenter<D> {
             if self.host.runner().handlers_of(id).contains(&kind) {
                 error = error.or(self.host.dispatch_at(id, event, now));
                 dispatched = true;
+                if kind == EventKind::Input && !self.host.values.watching(id) {
+                    carried = self.bound_text(id).into();
+                }
             }
         }
         let after = self.after_commit();
+        let committed = !self.host.values.watching(id);
         if let Some(e) = error.or(after) {
             return Err(e);
         }
-        let mut shown = self
-            .host
-            .kernel()
-            .node(id)
-            .and_then(|n| n.props.str(PropId::Value).map(str::to_owned))
-            .unwrap_or_default();
-        // A date, range or select keeps the choice until its bound value
-        // changes, as the web build's does (`paint::control::choice`; LLP
-        // 1069.001 D4, amended 2026-10-04; kanban2 #5).
-        self.forget_replaced_choices();
-        let before = self.chosen.get(&id).cloned();
-        if shown != value {
+        let mut shown = self.bound_text(id);
+        // A date, range or select keeps a choice its actions did not commit
+        // until its bound value changes, as the web build's does
+        // (`paint::control::choice`; kanban2 #5).
+        if shown != value && !committed {
             self.host.values.watch(id, Some(shown.clone()));
             self.chosen.insert(id, (value.to_owned(), shown.clone()));
             shown = value.to_owned();
@@ -392,13 +396,19 @@ impl<D: DataSource> Presenter<D> {
     /// menu longer than the room on either side takes the roomier and
     /// scrolls, as WinUI's `ComboBox` and Android's `Spinner` hold theirs to
     /// the window.
-    fn menu_geometry(&self) -> Option<(ViewId, crate::paint::control::MenuPaint)> {
+    pub(super) fn menu_geometry(
+        &self,
+    ) -> Option<(crate::paint::control::MenuPaint, display_frame::WitnessMenu)> {
         use crate::paint::control::{accent, MenuPaint, MENU_PAD};
         let id = self.menu?;
-        let node = self.host.kernel().node(id)?;
+        if !self.select_list_allowed(id) {
+            return None;
+        }
+        let kernel = self.host.kernel();
+        let node = kernel.node(id)?;
         let b = self.boxes.iter().find(|b| b.id == id)?;
         let style = node.computed_style(exact_kernel::StyleMask::INHERITED);
-        let choices = self.host.kernel().select_choices(id);
+        let choices = kernel.select_choices(id);
         let mut text = self.text.borrow_mut();
         let mut width = b.rect.2;
         let mut row = 0f32;
@@ -430,46 +440,44 @@ impl<D: DataSource> Presenter<D> {
             height = full.min(self.viewport.1);
         }
         let top = top.clamp(0.0, (self.viewport.1 - height).max(0.0));
-        Some((
-            id,
-            MenuPaint {
-                rect: (x.min(self.viewport.0 - width).max(0.0), top, width, height),
-                row,
-                offset: self.menu_scroll.clamp(0.0, full - height),
-                chosen: self.menu_row.or_else(|| self.selected_row(id)),
-                rows: choices.into_iter().map(|c| (c.label, c.disabled)).collect(),
-                // In the select's scheme (LLP 1034 §8), else the app's.
-                accent: accent(&node, node.color_scheme_dark().unwrap_or(self.brush.dark)),
-                style,
-            },
-        ))
+        let left = x.min(self.viewport.0 - width).max(0.0);
+        let offset = self.menu_scroll.clamp(0.0, full - height);
+        let rect = (left, top, width, height);
+        let witness = display_frame::WitnessMenu {
+            select: id,
+            key: node.key,
+            rect,
+            row,
+            offset,
+            rows: choices
+                .iter()
+                .map(|c| (c.view, kernel.node(c.view).expect("choice node exists").key))
+                .collect(),
+        };
+        let paint = MenuPaint {
+            rect,
+            row,
+            offset,
+            chosen: self.menu_row.or_else(|| self.selected_row(id)),
+            rows: choices.into_iter().map(|c| (c.label, c.disabled)).collect(),
+            // In the select's scheme (LLP 1034 §8), else the app's.
+            accent: accent(&node, node.color_scheme_dark().unwrap_or(self.brush.dark)),
+            style,
+        };
+        Some((paint, witness))
     }
 
     pub(crate) fn menu_paint(&self) -> Option<crate::paint::control::MenuPaint> {
-        self.menu_geometry().map(|(_, m)| m)
+        self.menu_geometry().map(|(menu, _)| menu)
     }
 
-    /// A press while a menu is open: a row chooses it, anywhere else only
-    /// closes the menu, as a light-dismiss popup does. `None` when no menu
-    /// is open.
-    pub(crate) fn menu_press(&mut self, x: f32, y: f32) -> Option<ViewId> {
-        let (id, menu) = self.menu_geometry().or_else(|| {
-            self.close_menu();
-            None
-        })?;
+    /// Activate a painted option or dismiss its list.
+    pub(crate) fn menu_press(&mut self, choice: Option<exact_kernel::Choice>) -> Option<ViewId> {
+        let id = self.live_painted_menu()?;
         self.close_menu();
-        let (mx, my, mw, mh) = menu.rect;
-        let row = ((y - my - crate::paint::control::MENU_PAD + menu.offset) / menu.row).floor();
-        let inside = x >= mx && x < mx + mw && y >= my && y < my + mh;
-        if inside && row >= 0.0 && (row as usize) < menu.rows.len() {
-            let (_, disabled) = &menu.rows[row as usize];
-            if !disabled {
-                let value = self.host.kernel().select_choices(id)[row as usize]
-                    .value
-                    .clone();
-                if let Err(e) = self.set_control_value(id, &value) {
-                    self.host.log(format!("select: {e}"));
-                }
+        if let Some(choice) = choice {
+            if let Err(e) = self.set_control_value(id, &choice.value) {
+                self.host.log(format!("select: {e}"));
             }
         }
         Some(id)
@@ -737,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_control_defaults_keep_the_nearest_press_and_autofocus() {
+    fn mouse_control_defaults_keep_press_order_and_focus() {
         use super::*;
         let mut actual = Vec::new();
         let mut expected = Vec::new();
@@ -822,10 +830,12 @@ mod tests {
                         .str(PropId::Text)
                         .unwrap()
                         .to_string();
-                    actual.push((kind, own, feedback, seen, own.then(|| p.focus())));
+                    let check_focus = own || kind == "link";
+                    actual.push((kind, own, feedback, seen, p.focus().filter(|_| check_focus)));
                     let events = match kind {
                         "range" => "input change press ",
                         "checkbox" | "radio" => "press input change ",
+                        "link" if !own => "",
                         _ => "press ",
                     };
                     expected.push((
@@ -833,7 +843,7 @@ mod tests {
                         own,
                         feedback,
                         events.to_string(),
-                        own.then_some(Some(editor)),
+                        check_focus.then_some(if own { editor } else { control }),
                     ));
                 }
             }
@@ -1010,7 +1020,7 @@ mod material_type_tests;
 
 #[cfg(test)]
 #[path = "range_tests.rs"]
-mod range_tests;
+pub(super) mod range_tests;
 
 #[cfg(test)]
 #[path = "select_tests.rs"]
@@ -1019,3 +1029,11 @@ mod select_tests;
 #[cfg(test)]
 #[path = "material_touch_tests.rs"]
 mod material_touch_tests;
+
+#[cfg(test)]
+#[path = "material_switch_tests.rs"]
+mod material_switch_tests;
+
+#[cfg(test)]
+#[path = "accent_tests.rs"]
+mod accent_tests;

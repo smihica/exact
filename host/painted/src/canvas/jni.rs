@@ -48,7 +48,6 @@ macro_rules! canvas_jni {
         #[global_allocator]
         static EXACT_ALLOCATOR: $crate::canvas::jni::Allocator = $crate::canvas::jni::Allocator;
 
-        $crate::canvas_jni_tls!();
         mod exact_canvas_jni {
             #![allow(clippy::missing_safety_doc, unsafe_code)]
             use std::cell::RefCell;
@@ -61,6 +60,7 @@ macro_rules! canvas_jni {
             include!(concat!(env!("OUT_DIR"), "/baked.rs"));
             include!(concat!(env!("OUT_DIR"), "/launch.rs"));
             include!(concat!(env!("OUT_DIR"), "/transfers.rs"));
+            $crate::canvas_jni_tls!();
 
             #[no_mangle]
             pub unsafe extern "system" fn Java_dev_exact_canvas_Native_environment(
@@ -117,14 +117,7 @@ macro_rules! canvas_jni {
             /// modified UTF-8, which writes a character beyond the first plane
             /// as two surrogates and a NUL as two bytes.
             unsafe fn string(env: *mut JNIEnv, s: jstring) -> String {
-                let get = (**env).GetStringChars.expect("jni");
-                let release = (**env).ReleaseStringChars.expect("jni");
-                let length = (**env).GetStringLength.expect("jni")(env, s);
-                let p = get(env, s, std::ptr::null_mut());
-                let units = std::slice::from_raw_parts(p, length.max(0) as usize);
-                let out = String::from_utf16_lossy(units);
-                release(env, s, p);
-                out
+                $crate::canvas::field::text(env, s)
             }
 
             $crate::canvas_jni_extensions!();
@@ -338,25 +331,26 @@ macro_rules! canvas_jni {
                 arr
             }
 
-            /// A new op stream as a direct ByteBuffer over Rust memory (valid until
-            /// the next call), or null when nothing changed.
+            /// A new op stream copied directly into a Java `IntArray`, or null
+            /// when nothing changed.
             #[no_mangle]
             pub unsafe extern "system" fn Java_dev_exact_canvas_Native_frame(
                 env: *mut JNIEnv,
                 _class: jclass,
                 vsync: jboolean,
-            ) -> jobject {
+            ) -> jintArray {
                 // The first frame the booting thread painted; then what a driver's
                 // request painted and the reader has not taken (`canvas/agent.rs`);
                 // then the host's own turn.
                 let primed = PRIMED.with(|p| p.borrow_mut().take());
-                let waiting = primed.or_else($crate::canvas::agent::next_stream);
+                let waiting = if ADMIT_AGENT { primed.or_else($crate::canvas::agent::next_stream) } else { primed };
                 // The host's own turn is the frame a scrub frame's trace waits
                 // for (EXACT_SCRUB_TRACE), its stream or none (a view of the
                 // app's own took it), never a stream queued before.
                 let own = waiting.is_none();
                 let ops = waiting.or_else(|| {
-                    $crate::canvas::agent::after_turn(with(|h| h.frame(vsync == JNI_TRUE)).flatten())
+                    let frame = with(|h| h.frame(vsync == JNI_TRUE)).flatten();
+                    if ADMIT_AGENT { $crate::canvas::agent::after_turn(frame) } else { frame }
                 });
                 if own {
                     $crate::presenter::preferences::scrub_frame_drawn();
@@ -364,11 +358,16 @@ macro_rules! canvas_jni {
                 let Some(ops) = ops else {
                     return std::ptr::null_mut();
                 };
-                let new = (**env).NewDirectByteBuffer.expect("jni");
                 STREAM.with(|s| {
                     let mut s = s.borrow_mut();
-                    match s.emit(ops) {
-                        Some(buf) => new(env, buf.as_mut_ptr().cast(), (buf.len() * 4) as i64),
+                    match with(|h| h.reader_stream(&mut s, ops)).flatten() {
+                        Some(buf) => {
+                            let words = std::slice::from_raw_parts(
+                                buf.as_ptr().cast::<i32>(),
+                                buf.len(),
+                            );
+                            ints(env, words)
+                        }
                         None => std::ptr::null_mut(),
                     }
                 })
@@ -413,7 +412,7 @@ macro_rules! canvas_jni {
             ) -> jboolean {
                 let vsync_only = vsync_only == JNI_TRUE;
                 // A stream a driver's request left is owed a turn to be taken in.
-                let waiting = !vsync_only && $crate::canvas::agent::waiting();
+                let waiting = ADMIT_AGENT && !vsync_only && $crate::canvas::agent::waiting();
                 flag(waiting || with(|h| h.animating(vsync_only)).unwrap_or(false))
             }
 
@@ -427,6 +426,9 @@ macro_rules! canvas_jni {
                 _class: jclass,
                 line: $crate::canvas::jni_sys::jbyteArray,
             ) -> $crate::canvas::jni_sys::jbyteArray {
+                if !ADMIT_AGENT {
+                    return $crate::canvas::jni::bytes(env, br#"{"error":"this launch does not carry the agent"}"#);
+                }
                 let line = $crate::canvas::jni::utf8(env, line);
                 let reply = with(|h| $crate::canvas::jni::jni_agent::run(env, h, &line));
                 let reply = reply.unwrap_or_else(|| r#"{"error":"no host on this thread"}"#.into());
@@ -469,13 +471,15 @@ macro_rules! canvas_jni {
                 env: *mut JNIEnv,
                 _class: jclass,
             ) -> jintArray {
-                let mut fds = with(|h| h.fds()).unwrap_or([-1, -1]).to_vec();
-                fds.push(with(|h| h.acquire_fd()).unwrap_or(-1));
-                fds.push(with(|h| h.update_fd()).unwrap_or(-1));
-                fds.push(with(|h| h.surface_wake_fd()).unwrap_or(-1));
-                let arr = ((**env).NewIntArray.expect("jni"))(env, fds.len() as i32);
-                ((**env).SetIntArrayRegion.expect("jni"))(env, arr, 0, fds.len() as i32, fds.as_ptr());
-                arr
+                let [a, b] = with(|h| h.fds()).unwrap_or([-1, -1]);
+                let fds = [
+                    a,
+                    b,
+                    with(|h| h.acquire_fd()).unwrap_or(-1),
+                    with(|h| h.update_fd()).unwrap_or(-1),
+                    with(|h| h.surface_wake_fd()).unwrap_or(-1),
+                ];
+                ints(env, &fds)
             }
 
             #[no_mangle]
@@ -491,13 +495,15 @@ macro_rules! canvas_jni {
                 // SAFETY: `env` is the JNI call's; the region is `words`.
                 unsafe {
                     let arr = ((**env).NewIntArray.expect("jni"))(env, words.len() as i32);
-                    ((**env).SetIntArrayRegion.expect("jni"))(
-                        env,
-                        arr,
-                        0,
-                        words.len() as i32,
-                        words.as_ptr(),
-                    );
+                    if !arr.is_null() && !words.is_empty() {
+                        ((**env).SetIntArrayRegion.expect("jni"))(
+                            env,
+                            arr,
+                            0,
+                            words.len() as i32,
+                            words.as_ptr(),
+                        );
+                    }
                     arr
                 }
             }
@@ -741,9 +747,9 @@ macro_rules! canvas_jni {
                 y: jfloat,
                 tool: jint,
                 at: jlong,
-                primary_x: jfloat, primary_y: jfloat,
+                peer: jint, primary_x: jfloat, primary_y: jfloat,
             ) {
-                with(|h| h.finger(action, id, x, y, tool, at, (primary_x,primary_y)));
+                with(|h| h.finger(action, id, x, y, tool, at, peer, (primary_x,primary_y)));
             }
 
             /// What happened in the window the reader made for surface
@@ -1039,28 +1045,24 @@ macro_rules! canvas_jni {
             $crate::canvas_jni_pad!();
             $crate::canvas_jni_frames!();
 
-            /// Pictures announced and not yet fetched, as id, width, height triples:
-            /// a reader on its own thread makes them before the stream that draws
-            /// them reaches its main thread.
+            /// Pictures announced and not yet fetched, as id, width, height triples,
+            /// or null when none are pending: a reader on its own thread makes them
+            /// before the stream that draws them reaches its main thread.
             #[no_mangle]
             pub unsafe extern "system" fn Java_dev_exact_canvas_Native_pendingPictures(
                 env: *mut JNIEnv,
                 _class: jclass,
             ) -> jintArray {
-                let flat: Vec<i32> = $crate::canvas::pending_pictures()
-                    .into_iter()
-                    .flatten()
-                    .map(|n| n as i32)
-                    .collect();
-                let arr = ((**env).NewIntArray.expect("jni"))(env, flat.len() as i32);
-                ((**env).SetIntArrayRegion.expect("jni"))(
-                    env,
-                    arr,
-                    0,
-                    flat.len() as i32,
-                    flat.as_ptr(),
+                let pending = $crate::canvas::pending_pictures();
+                if pending.is_empty() {
+                    return std::ptr::null_mut();
+                }
+                // SAFETY: `[u32; 3]` is tightly packed with the same layout as `[i32; 3]`.
+                let words = std::slice::from_raw_parts(
+                    pending.as_ptr().cast::<i32>(),
+                    pending.len() * 3,
                 );
-                arr
+                ints(env, words)
             }
 
             /// Run the calling thread on the cores outside the slowest cluster

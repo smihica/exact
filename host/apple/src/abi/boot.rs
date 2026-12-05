@@ -12,12 +12,14 @@ pub(crate) enum TreeBase {
 pub(super) struct PreparedHost<D: DataSource> {
     pub(super) host: crate::host::Host<D>,
     pub(super) batch: String,
+    pub(super) binary: Option<Vec<u8>>,
     pub(super) bindings: Option<ibex2::host::Bindings>,
     pub(super) presence: Option<(exact_runner::presence::Backend, Option<String>)>,
     pub(super) hooks: Hooks,
     pub(super) module: bool,
     pub(super) let_go: bool,
     pub(super) carried_from: Option<exact_runner::Carried>,
+    pub(super) geometry: crate::host::LaunchGeometry,
 }
 
 impl<D: DataSource> Bridge<D> {
@@ -39,7 +41,19 @@ impl<D: DataSource> Bridge<D> {
         }
     }
 
-    pub(super) fn replace_host(&mut self, host: crate::host::Host<D>, batch: String) -> String {
+    pub(super) fn replace_host(&mut self, mut host: crate::host::Host<D>, batch: String) -> String {
+        // As the session stands now: the app's module may have been prepared
+        // while this candidate waited to commit.
+        if self.should_hold_modules() {
+            host.runner_mut().hold_modules();
+        } else {
+            host.runner_mut().release_modules();
+        }
+        if self.host.is_some() {
+            // Bump generation under the lock and signal on the same main-queue
+            // path as reads so no outgoing worker can enqueue behind the reset.
+            self.app_module.replaced(self.bound.is_some());
+        }
         self.clear_view_bindings();
         let batch = crate::host::Host::ending(self.host.replace(host), batch);
         self.rebind();
@@ -61,14 +75,33 @@ impl<D: DataSource> Bridge<D> {
 
     pub(super) fn replace_host_plan(
         &mut self,
-        host: crate::host::Host<D>,
+        mut host: crate::host::Host<D>,
         batch: String,
         carried_from: Option<&exact_runner::Carried>,
     ) -> String {
         if self.host.is_some() && carried_from.is_none_or(|c| c.fresh_state) {
             self.cold_share = None;
             self.launch_facts.shared.clear();
+            self.launch_facts.share_id_tokens.clear();
+            self.launch_facts.share_ids.clear();
             self.launch_facts.claims = None;
+        } else if let Some((claimed, _)) = &self.cold_share {
+            // If a carried reload replaced the route table incompatibly and dropped
+            // the visit holding a pending acknowledged share, release `cold_share`
+            // so `reconcile` frees the inbox lock for redelivery.
+            if let Some(id_token) = claimed.share_id_token.as_deref() {
+                if !exact_runner::share_ack::has_visit(host.runner(), id_token) {
+                    for (tok, _) in &claimed.tokens {
+                        host.runner_mut().clear_shared(tok);
+                    }
+                    exact_runner::share_ack::clear_token(host.runner_mut(), id_token);
+                    self.cold_share = None;
+                    self.launch_facts.shared.clear();
+                    self.launch_facts.share_id_tokens.clear();
+                    self.launch_facts.share_ids.clear();
+                    self.launch_facts.claims = None;
+                }
+            }
         }
         self.replace_host(host, batch)
     }
@@ -115,6 +148,72 @@ impl<D: DataSource> Bridge<D> {
             len
         }
     }
+
+    /// Commit the already-accepted candidate, without decoding or laying it
+    /// out again. The app calls this only after every session prepared.
+    pub fn commit_plan(&mut self) -> u32 {
+        if let Some(refusal) = self.preparation_refusal() {
+            return refusal;
+        }
+        let Some(mut candidate) = self.prepared.take() else {
+            return self.prepare_error("no prepared plan");
+        };
+        self.install_presence(
+            &mut candidate.host,
+            candidate.bindings.as_ref(),
+            candidate.presence.take(),
+        );
+        self.commit_candidate_boot(&mut candidate);
+        if let Some(live) = &self.host {
+            candidate
+                .host
+                .runner_mut()
+                .share_faults(live.runner().faults());
+        }
+        // The old executor lets go of everything, then says which uploads had
+        // begun to go out; the rest never left (LLP 1016.000 D10).
+        if let Some(old) = self.executor.as_deref() {
+            old.forget(&|_| false, false);
+            let started = old.let_go_started(&|_| false);
+            candidate.host.runner_mut().uploads_started(&started);
+        }
+        let executor = self.links.io.map(|io| {
+            (io.start)(
+                candidate.bindings,
+                &candidate.host.grants(),
+                candidate.hooks.wake.map(|w| (w, candidate.hooks.wake_ctx)),
+            )
+        });
+        if let Some(executor) = &executor {
+            if let Some(preloads) = &candidate.host.preloads {
+                preloads.adopt(&**executor);
+            }
+            if let Some(roots) = candidate.host.app_roots() {
+                executor.set_app_roots(roots);
+            }
+            candidate.host.listen_io(&**executor, self.document_owner);
+            self.no_io_waker = None;
+        } else {
+            self.listen_without_io(&mut candidate.host, &candidate.hooks);
+        }
+        self.presenter_hooks(&mut candidate.host, &candidate.hooks);
+        self.wake = candidate.hooks.wake.map(|w| (w, candidate.hooks.wake_ctx));
+        self.executor = executor;
+        self.restore_window.clear();
+        let _mode = crate::batch::bind_wire_mode_only(candidate.binary.is_some());
+        if let Some(bin) = candidate.binary {
+            crate::batch::put_binary_wire(bin);
+        }
+        let batch = self.replace_host_plan(
+            candidate.host,
+            candidate.batch,
+            candidate.carried_from.as_ref(),
+        );
+        self.launch_layout.clear_geometry();
+        self.adopt_app_module();
+        self.parked.clear();
+        self.emit(batch)
+    }
     /// Gallery refresh uses a fresh data seam and an empty, disposable store.
     /// Host activation would reset the running app's picked-file roots.
     /// The previewed configuration's JSON is the input buffer's first
@@ -153,7 +252,7 @@ impl<D: DataSource> Bridge<D> {
                 serde_json::json!({"entryRefresh":"timeline", "timeline":serde_json::from_str::<serde_json::Value>(&json).unwrap()})
             }
             Ok(Answer::Now(_)) => {
-                return self.refuse("entry refresh does not conform to its timeline type")
+                return self.refuse("entry refresh does not conform to its timeline type");
             }
             Ok(Answer::Later(request)) => {
                 if let Some(token) = request.continuation {
@@ -182,19 +281,7 @@ impl<D: DataSource> Bridge<D> {
         if let Some(compat) = self.compat {
             exact_runner::delivery::refuse_analysis(compat).map_err(str::to_string)?;
         }
-        let measurer: Box<dyn TextMeasurer> = match hooks.measure {
-            Some(f) => Box::new(
-                CallbackMeasurer::of(f, &hooks)
-                    .with_field_chrome(self.field_chrome)
-                    .with_button_measure(self.button_measure)
-                    .with_measure_revision(
-                        self.measure_revision
-                            .get_or_insert_with(|| Rc::new(std::cell::Cell::new(0)))
-                            .clone(),
-                    ),
-            ),
-            None => Box::new(MonospaceMeasurer::default()),
-        };
+        let measurer = self.measurer(&hooks);
         // The app's bindings, once (LLP 1016 D6; LLP 1018 D6): the secrets it
         // kept are read into a snapshot before the runner boots, so the first
         // frame is a returning user's; the executor thread takes the same
@@ -232,6 +319,8 @@ impl<D: DataSource> Bridge<D> {
             // A fresh reboot of an already-booted host starts without any prior
             // launch's unlanded cold share tokens or claims.
             launch.shared.clear();
+            launch.share_id_tokens.clear();
+            launch.share_ids.clear();
             launch.claims = None;
         }
         let sequence = self
@@ -243,7 +332,7 @@ impl<D: DataSource> Bridge<D> {
                 plan,
                 data,
                 measurer,
-                self.launch_layout,
+                self.launch_layout.clone(),
                 self.boot_viewport(width, height),
                 sequence.as_ref(),
                 snapshot,
@@ -292,6 +381,9 @@ impl<D: DataSource> Bridge<D> {
                         executor.set_app_roots(roots);
                     }
                     host.listen_io(&**executor, self.document_owner);
+                    self.no_io_waker = None;
+                } else {
+                    self.listen_without_io(&mut host, &hooks);
                 }
                 self.presenter_hooks(&mut host, &hooks);
                 self.wake = hooks.wake.map(|w| (w, hooks.wake_ctx));
@@ -300,10 +392,12 @@ impl<D: DataSource> Bridge<D> {
                 if self.host.is_some() {
                     self.cold_share = None;
                     self.launch_facts.shared.clear();
+                    self.launch_facts.share_id_tokens.clear();
+                    self.launch_facts.share_ids.clear();
                     self.launch_facts.claims = None;
                 }
                 let batch = self.replace_host(host, batch);
-                self.launch_layout.insets = None;
+                self.launch_layout.clear_geometry();
                 self.parked.clear();
                 Ok(batch)
             }

@@ -11,7 +11,9 @@
 //! and what its ancestors reserve (D11); inside a scroller, which takes
 //! the band it overlaps into its content inset on each edge it does not
 //! ignore (D14, D4), it is there only what is reserved at or below the
-//! scroller. A box outside every owner, a
+//! scroller, and on an edge the scroller passes, the area lies against its
+//! content's edge (`area.rs`), as UIKit gives the views inside a scroll
+//! view's one content view. A box outside every owner, a
 //! document top-layer box's content included, observes the session view's
 //! band on the viewport. A box's readings of the keyboard are what UIKit
 //! gives a view as its keyboard guide (D7, `keyboard.rs`), and its layout
@@ -40,7 +42,7 @@ use crate::style::calc::{Components, Family, COMPONENTS};
 
 /// The rounds the solve lays its readers out in before it leaves the ones
 /// still off unsettled (D9).
-const MAX_ROUNDS: usize = 24;
+pub(super) const MAX_ROUNDS: usize = 24;
 
 /// The round from which a reader the secant has not settled takes half a step toward its measurement (D9): a third of
 /// the bound, by when the secant has settled a reader alone, so what is left reads others' inputs as well as its own.
@@ -75,6 +77,9 @@ pub(crate) struct Observations {
     pub(crate) root_effects: IdMap<u32, [f32; 4]>,
     /// The session view's band, in the document's space.
     session: [f32; 4],
+    /// The session's margins, how far its view lies past a fitted document's page area for its safe area
+    /// (D13, "The session's margins"), in the document's space.
+    pub(crate) session_margins: [f32; 4],
     /// Each reader's input, what its lengths resolve against.
     inputs: IdMap<u32, Observed>,
     /// Each reader's last measurement: its readout.
@@ -84,6 +89,9 @@ pub(crate) struct Observations {
     unsettled: Vec<u32>,
     /// The layouts the last solve added.
     pub(crate) rounds: usize,
+    /// The round a root's next solve starts at, where a fit spent rounds before it (LLP 1123 D7, "The rounds"): its
+    /// trial's, and the layout that publishes its value; 0 elsewhere.
+    pub(crate) starts: IdMap<u32, usize>,
     /// Each owner's used size when its readers were last measured, which
     /// its band edges.
     spaces: IdMap<u32, (f32, f32)>,
@@ -103,8 +111,20 @@ pub(crate) struct Observations {
     /// (D4).
     pub(super) takings: ignore::Takings,
     /// The edges on which each scroller that ignores passed the area to its
-    /// content when its readers were last measured.
-    passing: IdMap<u32, [bool; 4]>,
+    /// content when its readers were last measured, and where it carried the
+    /// area on each edge it ignores the container region on (`area::carried`),
+    /// whether the band reaches it there or not, as a reader's `observed-max`
+    /// input measures against a band the live one may stop short of.
+    passing: IdMap<u32, ([bool; 4], [[f32; 2]; 4])>,
+    /// How far each scroller that ignores the container region has its
+    /// scrollable overflow reach past its port on each edge on the last layout
+    /// (`scroll_extent::scroll_ranges`), which every box inside it that
+    /// measures the area reads: measured once per layout, by
+    /// `check_scrollers` before anything measures the area, since every
+    /// layout's solve runs it first, on the publication `ranges_pass` names
+    /// (`NodeArena::last_pass`), so that a read after a later one measures anew.
+    pub(super) ranges: IdMap<u32, [f32; 4]>,
+    pub(super) ranges_pass: u64,
     /// The scrollers that ignore and passed a docked keyboard to their
     /// content when its readers were last measured (D7).
     passing_keyboard: IdSet<u32>,
@@ -147,6 +167,24 @@ impl Observations {
             .unwrap_or([Some(0.0); COMPONENTS])
     }
 
+    /// The inputs of the readers under `root`, which a fitted owner's accepted trial carries to its publication.
+    pub(crate) fn inputs_under(&self, arena: &NodeArena, root: u32) -> Vec<(u32, Observed)> {
+        (self.inputs.iter())
+            .filter(|(s, _)| within(arena, **s, root))
+            .map(|(s, i)| (*s, *i))
+            .collect()
+    }
+
+    /// `inputs` taken as the readers' own, as a trial solved them.
+    pub(crate) fn carry(&mut self, inputs: Vec<(u32, Observed)>) {
+        self.inputs.extend(inputs);
+    }
+
+    /// Whether the last solve left a reader, taker or parent of bars under `root` unsettled.
+    pub(crate) fn unsettled_under(&self, arena: &NodeArena, root: u32) -> bool {
+        self.unsettled.iter().any(|s| within(arena, *s, root))
+    }
+
     pub(crate) fn band(&self, owner: u32) -> Option<[f32; 4]> {
         self.bands.get(&owner).copied().flatten()
     }
@@ -163,9 +201,16 @@ impl Observations {
     /// Measure again the readers of `owner`'s band, the session's for `None`,
     /// and every box that ignores, since a change to a band or a keyboard can
     /// move what any of them takes.
-    pub(super) fn invalidate_band(&mut self, owner: Option<u32>) {
+    pub(crate) fn invalidate_band(&mut self, owner: Option<u32>) {
         self.readouts.retain(|_, r| r.owner != owner);
         self.takings.measured.clear();
+    }
+
+    /// Forget cached readouts for `readers` so the next layout checks them against the current candidate.
+    pub(super) fn forget_readouts(&mut self, readers: &[u32]) {
+        for s in readers {
+            self.readouts.remove(s);
+        }
     }
 
     /// Measure again the boxes that read the keyboard and whose owner,
@@ -215,6 +260,7 @@ impl Observations {
     pub(crate) fn after_reset(&mut self) -> Self {
         Observations {
             session: self.session,
+            session_margins: self.session_margins,
             targets: self.targets.after_reset(),
             keyboards: self.keyboards.after_reset(),
             session_window_map: self.session_window_map,
@@ -260,6 +306,7 @@ impl Observations {
         self.spaces.remove(&slot);
         self.forget_taken(slot);
         self.passing.remove(&slot);
+        self.ranges.remove(&slot);
         self.passing_keyboard.remove(&slot);
         self.bars.forget(slot);
         self.keyboards.forget(slot);
@@ -270,6 +317,7 @@ impl Observations {
         self.window_maps.remove(&slot);
         self.max_bands.remove(&slot);
         self.regions.remove(&slot);
+        self.starts.remove(&slot);
         self.stopped_reading(slot);
     }
 
@@ -455,13 +503,50 @@ impl Kernel {
 
     /// The readers the last layout left unsettled, whose inputs are not
     /// within half a device pixel of their measurements, the boxes whose
-    /// taking of the band had not settled, and the parents whose bars'
-    /// slots had not (D9, D4, D12, `exactSafeAreaUnsettled()`).
+    /// taking of the band had not settled, the parents whose bars'
+    /// slots had not (D9, D4, D12), and the fitted owners whose host's last
+    /// transaction did not settle (D7, `set_fit_unsettled`):
+    /// `exactSafeAreaUnsettled()`.
     pub fn safe_area_unsettled(&self) -> Vec<ViewId> {
         let observations = &self.arena.observations;
-        (observations.unsettled.iter())
-            .map(|&s| self.arena.local_id(s))
+        let fitted = (self.arena.blocks.fit_unsettled.iter())
+            .filter(|s| !observations.unsettled.contains(s));
+        (observations.unsettled.iter().copied())
+            .chain(fitted)
+            .map(|s| self.arena.local_id(s))
             .collect()
+    }
+
+    /// The number of owners holding a pending fit start round from [`Kernel::adopt_fit`].
+    #[doc(hidden)]
+    pub fn pending_fit_starts(&self) -> usize {
+        self.arena.observations.starts.len()
+    }
+
+    /// The observation solve rounds the last layout took.
+    #[doc(hidden)]
+    pub fn observation_rounds(&self) -> usize {
+        self.arena.observations.rounds
+    }
+
+    /// The number of boxes currently marked measured in `takings` (adopted or solved).
+    #[doc(hidden)]
+    pub fn measured_takers(&self) -> usize {
+        self.arena.observations.takings.measured.len()
+    }
+
+    /// Whether anything under `slot` reads its owner: a reader of an observation, a native target or an owner
+    /// segment, a box that ignores, or a parent of bars whose slots the band moves, as a fitted owner's value that
+    /// depends on its candidate asks (LLP 1123 D7, "The candidates").
+    pub(super) fn reads_under(&self, slot: u32) -> bool {
+        let (arena, readers) = (&self.arena, &self.arena.readers);
+        let under = |s: u32| within(arena, s, slot);
+        (readers.observers.iter()).any(under)
+            || (readers.segments.iter()).any(under)
+            || readers.targets.keys().any(|s| under(*s))
+            || (arena.ignoring.iter()).any(under)
+            || super::bar::parents(arena).into_iter().any(under)
+            || (arena.blocks.roots()).any(|s| s != slot && under(s))
     }
 
     /// Solve the readers under `slot` (D9), a root or a block's root, adding
@@ -479,15 +564,36 @@ impl Kernel {
         receipt: &mut LayoutReceipt,
     ) -> Result<(), KernelError> {
         self.arena.observations.rounds = 0;
+        // The owners under `slot` whose solve a fit began (LLP 1123 D7, "The rounds"): what lies under one counts its
+        // rounds from where the fit ended, what lies under none from 0
+        let starts: Vec<(u32, usize)> = (self.arena.observations.starts.iter())
+            .filter(|(o, _)| within(&self.arena, **o, slot))
+            .map(|(o, r)| (*o, (*r).min(MAX_ROUNDS)))
+            .collect();
+        for (o, _) in &starts {
+            self.arena.observations.starts.remove(o);
+        }
+        let begun = |arena: &NodeArena, s: u32| {
+            (starts.iter())
+                .filter(|(o, _)| within(arena, s, *o))
+                .map(|(_, r)| *r)
+                .max()
+                .unwrap_or(0)
+        };
         let arena = &self.arena;
-        let quiet = arena.readers.observers.is_empty() && arena.ignoring.is_empty();
+        let quiet = arena.readers.observers.is_empty()
+            && arena.ignoring.is_empty()
+            && !has_transparent_owner(arena);
         if quiet && !super::bar::slotted(arena) {
             // Nothing under `slot` reads, ignores or has slots past what it observes, so
-            // nothing there is unsettled
+            // nothing there is unsettled, and no scroller passes the area
             let unsettled = &arena.observations.unsettled;
             let others = (unsettled.iter().copied()).filter(|&s| !within(arena, s, slot));
             let others: Vec<u32> = others.collect();
             self.arena.observations.unsettled = others;
+            self.arena.observations.ranges.clear();
+            self.arena.observations.passing.clear();
+            self.arena.observations.passing_keyboard.clear();
             return Ok(());
         }
         let tolerance = 0.5 / self.arena.display_scale.unwrap_or(1.0);
@@ -520,6 +626,7 @@ impl Kernel {
         let mut solving: IdMap<u32, Samples> = IdMap::default();
         let mut off = Vec::new();
         for round in 0..=MAX_ROUNDS {
+            let at = |arena: &NodeArena, s: u32| round + begun(arena, s);
             let mut moved = Vec::new();
             off.clear();
             for &s in &candidates {
@@ -550,7 +657,8 @@ impl Kernel {
                     continue;
                 }
                 off.push(s);
-                if round == MAX_ROUNDS {
+                let round = at(&self.arena, s);
+                if round >= MAX_ROUNDS {
                     continue;
                 }
                 let samples = solving.entry(s).or_default();
@@ -562,9 +670,18 @@ impl Kernel {
             }
             // The boxes that took more or less lay out again with it (D4),
             // and at the bound are left as they are, unsettled
-            let taking = self.check_taken(&takers, round < MAX_ROUNDS);
+            let (spent, live): (Vec<u32>, Vec<u32>) =
+                (takers.iter()).partition(|&&t| at(&self.arena, t) >= MAX_ROUNDS);
+            off.extend(self.check_taken(&spent, false));
+            let taking = self.check_taken(&live, true);
             // And so do the parents whose bars' slots moved (D12)
-            let slotting = self.check_slots(slot, round < MAX_ROUNDS);
+            let bound: Vec<u32> = (super::bar::parents(&self.arena).into_iter())
+                .filter(|&p| at(&self.arena, p) >= MAX_ROUNDS)
+                .collect();
+            let slotting = self.check_slots(slot, &|p| !bound.contains(&p));
+            let (spent, slotting): (Vec<u32>, Vec<u32>) =
+                (slotting.into_iter()).partition(|p| bound.contains(p));
+            off.extend(spent);
             if round == MAX_ROUNDS {
                 off.extend(taking);
                 off.extend(slotting);
@@ -583,7 +700,8 @@ impl Kernel {
             self.check_spaces(&laid);
             self.check_reservations();
             self.check_scrollers();
-            let solving = solving.keys().copied();
+            // The readers being solved, and those off at their bound, which a layout another reader moved may settle
+            let solving: Vec<u32> = solving.keys().copied().chain(off.iter().copied()).collect();
             candidates = self.readers_due(slot, &laid, solving, skip);
             takers = self.takers_due(slot, &laid);
             merge(receipt, laid);
@@ -593,7 +711,39 @@ impl Kernel {
         off.sort_unstable();
         off.dedup();
         self.arena.observations.unsettled.extend(off);
+        #[cfg(debug_assertions)]
+        self.check_settled(slot, skip);
         Ok(())
+    }
+
+    /// Check, in a debug build, that each reader under `slot` the solve left settled holds an
+    /// input within tolerance of what it measures on the final layout: one that measures
+    /// otherwise observes a change the solve did not see, as a scroller's content's edge moving
+    /// with the reader's frame held, so it was never measured again. The readers in `skip` and
+    /// those with no box keep what they hold.
+    #[cfg(debug_assertions)]
+    fn check_settled(&self, slot: u32, skip: &[u32]) {
+        let (arena, observations) = (&self.arena, &self.arena.observations);
+        let readers = (arena.readers.observers.iter()).filter(|&s| {
+            within(arena, s, slot)
+                && !skip.contains(&s)
+                && !observations.unsettled.contains(&s)
+                && !arena.flags(s).has(crate::id::NodeFlags::HIDDEN)
+        });
+        for s in readers {
+            let space = band_at(self, s);
+            let measured = super::observed_max::tracked(arena, s, &space)
+                .map_or_else(|| measure(arena, s, &space), |t| measure(arena, s, &t));
+            let input = observations.input(s);
+            let components = arena.readers.observed[&s];
+            assert!(
+                settled(input, measured.observed, observations.tolerance, components),
+                "reader {} holds {input:?} but measures {:?} on the solve's last layout: a change \
+                 moved what it observes without the solve measuring it again",
+                arena.local_id(s),
+                measured.observed,
+            );
+        }
     }
 
     /// The readers under `slot` to measure after `receipt`'s layout, in
@@ -822,23 +972,61 @@ impl Kernel {
 impl Kernel {
     /// Measure again the readers under each scroller that ignores whose
     /// passing of the area, or of a docked keyboard, to its content changed,
-    /// which moves what they observe though their own frames need not move.
+    /// or where it carries the area on an edge it passes, which moves what
+    /// they observe though their own frames need not move: a row appended
+    /// after the last leaves the last's frame where it was, and a scroller
+    /// that comes to take the band leaves its content's frames where they were.
     fn check_scrollers(&mut self) {
         let arena = &self.arena;
+        let transparent = has_transparent_owner(arena);
+        let mut candidates: Vec<u32> = (arena.ignoring.iter())
+            .filter(|&s| scroll_view(arena, s))
+            .collect();
+        if transparent {
+            for s in arena.reach_slots.0.iter() {
+                if matches!(
+                    super::area::holder(arena, s),
+                    super::area::Holder::Owner(o) if super::block::transparent_bar(arena, o)
+                ) && !candidates.contains(&s)
+                {
+                    candidates.push(s);
+                }
+            }
+        }
+        let container = |s: u32| scroller_container_ignored_candidates(arena, s);
+        let ranges = candidates
+            .iter()
+            .copied()
+            .filter(|&s| container(s).contains(&true))
+            .map(|s| (s, crate::scroll_extent::scroll_ranges(arena, s)));
+        self.arena.observations.ranges = ranges.collect();
+        self.arena.observations.ranges_pass = self.arena.last_pass();
+        let arena = &self.arena;
         let observations = &arena.observations;
-        if arena.ignoring.is_empty()
+        if candidates.is_empty()
             && observations.passing.is_empty()
             && observations.passing_keyboard.is_empty()
         {
             return;
         }
         let (mut moved, mut keyboard) = (Vec::new(), Vec::new());
-        for s in arena.ignoring.iter().filter(|&s| scroll_view(arena, s)) {
+        for &s in &candidates {
             let space = band_at(self, s);
-            let now = space
+            let passes = space
                 .band
                 .map_or([false; 4], |b| passed(arena, s, &space, b));
-            if observations.passing.get(&s).map_or([false; 4], |p| *p) != now {
+            // Every edge it can pass, compared exactly, as small moves on several edges add up
+            // in what a reader observes, which the solve's tolerance then governs
+            let named = scroller_container_ignored(arena, s, &space);
+            let carried = match named.contains(&true) {
+                true => super::area::carried(arena, s, &space),
+                false => [[0.0; 2]; 4],
+            };
+            let now = (
+                passes,
+                std::array::from_fn(|e| if named[e] { carried[e] } else { [0.0; 2] }),
+            );
+            if observations.passing.get(&s).copied().unwrap_or_default() != now {
                 moved.push((s, now));
             }
             let passes = super::keyboard::passing(arena, s, &space);
@@ -847,9 +1035,9 @@ impl Kernel {
             }
         }
         // A scroller that stopped ignoring or scrolling passes nothing
-        let gone = |s: &u32| !arena.ignoring.contains(*s) || !scroll_view(arena, *s);
+        let gone = |s: &u32| !candidates.contains(s);
         let stopped = (observations.passing.keys()).filter(|s| gone(s));
-        moved.extend(stopped.map(|&s| (s, [false; 4])));
+        moved.extend(stopped.map(|&s| (s, Default::default())));
         let stopped = (observations.passing_keyboard.iter()).filter(|s| gone(s));
         keyboard.extend(stopped.map(|&s| (s, false)));
         if moved.is_empty() && keyboard.is_empty() {
@@ -860,9 +1048,9 @@ impl Kernel {
             .collect();
         let observations = &mut self.arena.observations;
         for (s, now) in moved {
-            match now.contains(&true) {
-                true => observations.passing.insert(s, now),
-                false => observations.passing.remove(&s),
+            match now == Default::default() {
+                true => observations.passing.remove(&s),
+                false => observations.passing.insert(s, now),
             };
         }
         for (s, passes) in keyboard {
@@ -958,36 +1146,49 @@ impl Samples {
                 self.last[e] = None;
                 continue;
             };
-            let r = m - x;
-            next[e] = Some(match self.last[e] {
-                // Keep a settled edge's input while another moves
-                _ if r.abs() <= tolerance => x,
-                _ if round >= DAMPED_FROM => (x + 0.5 * r).clamp(0.0, caps[e]),
-                Some((x0, r0)) if x != x0 && r == r0 => match r > 0.0 {
-                    true => caps[e],
-                    false => 0.0,
-                },
-                Some((x0, r0)) if x != x0 => {
-                    let candidate = x - r * (x - x0) / (r - r0);
-                    // Whether the step goes the way the residual points
-                    let ahead = if r > 0.0 {
-                        candidate > x
-                    } else {
-                        candidate < x
-                    };
-                    match (candidate.is_finite(), ahead) {
-                        (true, true) => candidate.clamp(0.0, caps[e]),
-                        // Take the range's end when the line's root lies behind
-                        (true, false) if r > 0.0 => caps[e],
-                        (true, false) => 0.0,
-                        (false, _) => m,
-                    }
-                }
-                _ => m,
-            });
-            self.last[e] = Some((x, r));
+            next[e] = Some(step(x, m, self.last[e], caps[e], tolerance, round));
+            self.last[e] = Some((x, m - x));
         }
         next
+    }
+}
+
+/// One component's next input `x`, measured `m`, from the input and residual of its round before (`last`), within 0
+/// to `cap`, as [`Samples::step`] says; a fitted owner's candidates step by it too (LLP 1123 D7, "The rounds").
+pub(super) fn step(
+    x: f32,
+    m: f32,
+    last: Option<(f32, f32)>,
+    cap: f32,
+    tolerance: f32,
+    round: usize,
+) -> f32 {
+    let r = m - x;
+    match last {
+        // Keep a settled edge's input while another moves
+        _ if r.abs() <= tolerance => x,
+        _ if round >= DAMPED_FROM => (x + 0.5 * r).clamp(0.0, cap),
+        Some((x0, r0)) if x != x0 && r == r0 => match r > 0.0 {
+            true => cap,
+            false => 0.0,
+        },
+        Some((x0, r0)) if x != x0 => {
+            let candidate = x - r * (x - x0) / (r - r0);
+            // Whether the step goes the way the residual points
+            let ahead = if r > 0.0 {
+                candidate > x
+            } else {
+                candidate < x
+            };
+            match (candidate.is_finite(), ahead) {
+                (true, true) => candidate.clamp(0.0, cap),
+                // Take the range's end when the line's root lies behind
+                (true, false) if r > 0.0 => cap,
+                (true, false) => 0.0,
+                (false, _) => m,
+            }
+        }
+        _ => m,
     }
 }
 
@@ -1154,4 +1355,38 @@ pub(super) fn check_band(
         return Err(LayoutError::InvalidEnv.into());
     }
     provenance::check(contributions)
+}
+
+fn has_transparent_owner(arena: &NodeArena) -> bool {
+    arena
+        .blocks
+        .roots()
+        .any(|s| super::block::owns(arena, s) && super::block::transparent_bar(arena, s))
+}
+
+fn scroller_container_ignored_candidates(arena: &NodeArena, slot: u32) -> [bool; 4] {
+    let mut ignored = ignore::edges(arena, slot, crate::generated::SafeAreaIgnore::Container);
+    if matches!(
+        super::area::holder(arena, slot),
+        super::area::Holder::Owner(o) if super::block::transparent_bar(arena, o)
+    ) {
+        ignored[0] = true;
+    }
+    ignored
+}
+
+fn scroller_container_ignored(arena: &NodeArena, slot: u32, space: &Space) -> [bool; 4] {
+    let mut ignored = ignore::edges(arena, slot, crate::generated::SafeAreaIgnore::Container);
+    if space
+        .owner
+        .is_some_and(|o| super::block::transparent_bar(arena, o))
+    {
+        let reserved = space
+            .band
+            .is_some_and(|b| super::area::area_reserving(arena, slot, space, b).1[0]);
+        if !reserved {
+            ignored[0] = true;
+        }
+    }
+    ignored
 }

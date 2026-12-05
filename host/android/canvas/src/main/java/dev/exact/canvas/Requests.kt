@@ -113,6 +113,7 @@ internal class Requests(private val activity: ExactActivity) {
                     HAPTIC -> haptic(words[body])
                     COPY -> copy(string(words, body).first)
                     SHARE -> share(id, words, body, i)
+                    SHOW_FILE -> showFile(id, words, body)
                     BACK -> back(words[body] != 0)
                     PAD_INPUT -> padInput = words[body] != 0
                     // The second word, from D8 on: the hosted field the keyboard is for (0: one exact2 paints).
@@ -134,6 +135,7 @@ internal class Requests(private val activity: ExactActivity) {
                     ASSETS -> { sound?.reroot(); activity.assetsMoved() }
                     WINDOW_TITLE -> activity.title = if (body == i) appTitle else string(words, body).first
                     DRAG -> drag(words, body)
+                    CANCEL_PICTURE -> if (i > body) Extensions.finishPictureCancel(words[body])
                 }
             } catch (e: RuntimeException) {
                 // The platform refused (no activity to start from, a full clipboard transaction): the app goes on.
@@ -144,8 +146,8 @@ internal class Requests(private val activity: ExactActivity) {
                     continue
                 }
                 Log.w(TAG, "request $id kind $kind: $e")
-                // A share answers whether or not its sheet was up: one refused before it opened is waited for too.
-                if (kind == FILES || kind == SHARE) { sharing.remove(id); Exact.answer(id, e.message ?: e.javaClass.simpleName) }
+                // A share or showFile answers whether or not its sheet was up: one refused before it opened is waited for too.
+                if (kind == FILES || kind == SHARE || kind == SHOW_FILE) { sharing.remove(id); Exact.answer(id, e.message ?: e.javaClass.simpleName) }
             }
         }
     }
@@ -282,14 +284,32 @@ internal class Requests(private val activity: ExactActivity) {
         activity.startActivity(Intent.createChooser(send, null, chosen.intentSender))
     }
 
+    /** `showFile(path, title=)` (LLP 1069.012): open an `app:/` file in Android's viewer via the unexported
+     * `Files` content provider with `FLAG_GRANT_READ_URI_PERMISSION`. */
+    private fun showFile(id: Int, w: IntArray, at: Int) {
+        val (path, next) = string(w, at)
+        val (title, _) = string(w, next)
+        val uri = Files.uri(activity, path, title)
+            ?: return Exact.answer(id, "$path could not be read: the app has no such file")
+        val view = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, Files.type(path))
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            activity.startActivity(view)
+            Exact.answer(id, "opened")
+        } catch (_: android.content.ActivityNotFoundException) {
+            Exact.answer(id, "no app can open this file type")
+        }
+    }
+
     /** A node's drag out of the app ([DragOut]): the node, its box and the finger in the view's pixels, 1 when an
-     * assistive service started it, its text and URL, then its files' count and each file as the node names it and
-     * the name it is offered under. */
+     * assistive service started it, its text and URL, its files' count and each file as the node names it and the
+     * name it is offered under, then its formatted text and its pictures (LLP 1094.000 D19). */
     private fun drag(w: IntArray, at: Int) {
         val ask = DragOut.read(w, at)
         val lift = DragOut.Lift(ask.lift, activity)
         val view = view ?: return DragOut.refused(lift, "drag: not begun: the window has no view to drag from")
-        val clip = DragOut.clip(activity, ask.text, ask.url, ask.files)
+        val clip = DragOut.clip(activity, ask.text, ask.url, ask.files, ask.html, ask.pictures)
             ?: return DragOut.refused(lift, "drag: nothing to drag: the node carries no text, no URL and no file the app has")
         if (!ask.service) return DragOut.start(activity, view, ask.box, ask.finger, clip, lift) { activity.windowDragging }
         if (activity.windowDragging) return DragOut.refused(lift, DragOut.UNHEARD)
@@ -326,8 +346,13 @@ internal class Requests(private val activity: ExactActivity) {
     }
 
     companion object {
-        /** No activity can open UI, but process-owned waits still receive their cleanup, and the extensions, which
-         * outlive the activity, still answer their calls: one that needs an activity says so in its answer. */
+        /**
+         * The requests in [words] with no activity to act on them. No UI can open, so a request that needs an activity
+         * is settled at once, by its id or by the call its kind answers through: nothing else would settle it.
+         * Process-owned waits still receive their cleanup, and the extensions, which outlive the activity, still answer
+         * their calls in their own time: one that needs an activity says so in its answer. What exact2 only tells is
+         * dropped. `DetachedRequestsTest` has a row for every kind.
+         */
         fun detached(words: IntArray, module: ModuleSession? = ModuleSession.current) {
             var i = 0
             while (i + 3 <= words.size) {
@@ -336,13 +361,18 @@ internal class Requests(private val activity: ExactActivity) {
                 if (i > words.size) return
                 when (kind) {
                     OPEN -> Exact.answer(id, "failed")
-                    FILES -> Exact.answer(id, "file picker: activity unavailable")
+                    SHARE, SHOW_FILE -> Exact.answer(id, UNAVAILABLE)
+                    // exact2 sets any text as the control's value: null leaves the control as it was.
+                    PICK -> Exact.answer(id, null)
+                    FILES -> Exact.answer(id, "file picker: $UNAVAILABLE")
                     AUTH -> Exact.answer(id, "cancelled")
                     AUTH_END -> Auth.end(words[body])
                     MODULE -> Extensions.call(id, string(words, body).first, module)
                     PRESENCE -> Presence.check(string(words, body).first)
-                    VIDEO_PICTURE -> if (i != body) pictureTarget(words, body).tell("pictureinpictureerror", "activity unavailable", "")
+                    VIDEO_PICTURE -> if (i != body) pictureTarget(words, body).tell("pictureinpictureerror", UNAVAILABLE, "")
                     ACTIVITY -> Activities.request(string(words, body).first)
+                    DRAG -> DragOut.refused(DragOut.read(words, body).lift, "drag: not begun: $UNAVAILABLE")
+                    CANCEL_PICTURE -> if (i > body) Extensions.finishPictureCancel(words[body])
                 }
             }
         }
@@ -385,6 +415,8 @@ internal class Requests(private val activity: ExactActivity) {
 
         private const val TAG = "exact"
         private const val ID = "id"
+        /** Why a request that needs an activity is refused when there is none ([detached]). */
+        private const val UNAVAILABLE = "activity unavailable"
         /** The kinds (`presenter::Request`). */
         const val OPEN = 1
         const val HAPTIC = 2
@@ -410,6 +442,8 @@ internal class Requests(private val activity: ExactActivity) {
         const val DRAG = 23
         const val ACTIVITY = 24
         const val VIDEO_PICTURE = 25
+        const val SHOW_FILE = 26
+        const val CANCEL_PICTURE = 27
         private fun pictureTarget(words: IntArray, at: Int) = MediaAllocation(words[at], words[at + 1], words[at + 2],
             (words[at + 3].toLong() and 0xffffffffL) or (words[at + 4].toLong() shl 32))
         /** How long after the activity is in front again a share sheet's choice is still waited for. */

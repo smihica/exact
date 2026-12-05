@@ -200,7 +200,7 @@ pub mod frames;
 mod glyphs;
 #[path = "canvas/gradient.rs"]
 mod gradient;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 #[path = "canvas/input.rs"]
 mod input;
 #[path = "canvas/plane.rs"]
@@ -224,6 +224,9 @@ pub mod time;
 mod timers;
 #[cfg(target_os = "android")]
 pub use device::{configure, window, Told};
+#[cfg(target_os = "android")]
+#[path = "canvas/http_engine.rs"]
+pub(crate) mod http_engine;
 #[cfg(target_os = "android")]
 #[path = "canvas/jni.rs"]
 pub mod jni;
@@ -330,8 +333,8 @@ pub struct Recorder {
     planes: Vec<[f32; 9]>,
     /// Faces announced to the reader, by (file, index, weight, axes).
     fonts: HashMap<FontKey, u32>,
-    /// Files standing in for faces loaded from bytes, by blob id.
-    face_files: HashMap<u64, Option<Arc<str>>>,
+    /// The face last looked up, which the next run mostly shares.
+    last_font: Option<(FontKey, u32)>,
     /// Whether a face has an `opsz` axis, by blob id and index.
     optical: HashMap<(u64, u32), bool>,
     /// Pictures announced to the reader, by allocation, with a weak handle
@@ -427,7 +430,7 @@ impl Recorder {
             matrix: None,
             planes: Vec::new(),
             fonts: HashMap::new(),
-            face_files: HashMap::new(),
+            last_font: None,
             optical: HashMap::new(),
             images: HashMap::new(),
             next_image: 1,
@@ -499,10 +502,15 @@ impl Recorder {
         ];
         if self.matrix != Some(m) {
             self.matrix = Some(m);
-            self.ops.push(MATRIX);
-            for v in m {
-                self.f(v);
-            }
+            self.ops.extend_from_slice(&[
+                MATRIX,
+                m[0].to_bits(),
+                m[1].to_bits(),
+                m[2].to_bits(),
+                m[3].to_bits(),
+                m[4].to_bits(),
+                m[5].to_bits(),
+            ]);
         }
     }
 
@@ -531,28 +539,6 @@ impl Recorder {
         }
     }
 
-    /// A face loaded from bytes (a declared `font`) has no file for Android's
-    /// `Font`: its bytes are written once to `$HOME/.exact-fonts/`, named by
-    /// their hash, and that file stands in.
-    fn face_file(&mut self, font: &parley::FontData) -> Option<(Arc<str>, u32)> {
-        let blob = font.data.id();
-        if let Some(path) = self.face_files.get(&blob) {
-            return path.clone().map(|p| (p, font.index));
-        }
-        let bytes = font.data.data();
-        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-        });
-        let dir = std::path::Path::new(&std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-            .join(".exact-fonts");
-        let path = dir.join(format!("{hash:016x}.ttf"));
-        let ok = path.exists()
-            || (std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, bytes).is_ok());
-        let path: Option<Arc<str>> = ok.then(|| Arc::from(path.to_string_lossy().as_ref()));
-        self.face_files.insert(blob, path.clone());
-        path.map(|p| (p, font.index))
-    }
-
     /// Length, then UTF-8 bytes padded to whole words.
     fn string(&mut self, s: &str) {
         let bytes = s.as_bytes();
@@ -568,6 +554,10 @@ impl Recorder {
 impl Backend for Recorder {
     fn name(&self) -> &'static str {
         "canvas"
+    }
+
+    fn hosts_native_elements(&self) -> bool {
+        true
     }
 
     fn begin(&mut self, width: f32, height: f32, scale: f32) {
@@ -600,7 +590,12 @@ impl Backend for Recorder {
             .images
             .iter()
             .filter(|(_, (_, weak, used))| {
-                !weak.alive() || (frames - used > self.idle && !weak.shared())
+                let limit = if weak.shared() {
+                    self.idle.saturating_mul(6)
+                } else {
+                    self.idle
+                };
+                !weak.alive() || frames - used > limit
             })
             .map(|(k, (id, _, _))| (*k, *id))
             .collect();
@@ -612,48 +607,32 @@ impl Backend for Recorder {
     }
 
     fn fill(&mut self, s: &Shape, color: [u8; 4], ts: Transform) {
-        if s.rect.2 <= 0.0 || s.rect.3 <= 0.0 || color[3] == 0 {
-            return;
-        }
-        let bounds = self.on_page(s.rect, ts);
-        if self.culled(bounds) {
-            return;
-        }
-        self.need(bounds);
-        self.transform(ts);
-        self.ops.extend([RRECT, Self::color(color)]);
-        self.rect_radii(s);
+        self.record_fill(s, color, ts);
     }
 
     fn fill_gradient(&mut self, s: &Shape, g: &GradientPaint, ts: Transform) {
         self.gradient_rect(s, g, ts);
     }
 
+    fn supports_ring(&self) -> bool {
+        true
+    }
+
+    fn fill_ring(&mut self, color: [u8; 4], ring: &crate::paint::border::Ring, ts: Transform) {
+        self.record_ring(color, ring, ts);
+    }
+
     fn fill_border(&mut self, part: &BorderFill, ts: Transform) {
+        if let (Some(ring), None) = (&part.ring, &part.clip) {
+            self.fill_ring(part.color, ring, ts);
+            return;
+        }
         let bounds = path_bounds(&part.region).and_then(|b| self.on_page(b, ts));
         if self.culled(bounds) {
             return;
         }
         self.need(bounds);
         self.transform(ts);
-        if let (Some(((o, or), (i, ir))), None) = (&part.ring, &part.clip) {
-            self.ops.extend([RING, Self::color(part.color)]);
-            for v in [o.0, o.1, o.2, o.3] {
-                self.f(v);
-            }
-            for (x, y) in or {
-                self.f(*x);
-                self.f(*y);
-            }
-            for v in [i.0, i.1, i.2, i.3] {
-                self.f(v);
-            }
-            for (x, y) in ir {
-                self.f(*x);
-                self.f(*y);
-            }
-            return;
-        }
         if let Some(clip) = &part.clip {
             self.ops.extend([CLIP_PATH, 0]);
             self.path(clip);
@@ -754,8 +733,8 @@ impl Backend for Recorder {
         ts: Transform,
         props: &str,
         direct: bool,
-    ) {
-        self.native_element(id, kind, shape, ts, props, direct);
+    ) -> bool {
+        self.native_element(id, kind, shape, ts, props, direct)
     }
 
     fn boxless_audio(&mut self, id: ViewId, props: &str) {
@@ -912,8 +891,7 @@ impl Backend for Recorder {
             return 0;
         };
         // The reader's node reaches from the origin to the far edge of what
-        // the row covers; a row that recorded nothing (a list's spacer for
-        // the rows it has not mounted, a million px tall) covers nothing.
+        // the row covers; an empty row covers nothing.
         let s = self.scale;
         let (w, h) = if self.ops.len() == at + 6 {
             (1.0, 1.0)
@@ -922,8 +900,6 @@ impl Backend for Recorder {
         };
         self.ops[at + 3] = (w.max(1.0) * s).to_bits();
         self.ops[at + 4] = (h.max(1.0) * s).to_bits();
-        // The node cannot reach further left or up than the pad: a filter that
-        // does is drawn unclipped (LLP 1172.023.001 D1).
         if filtered && (bounds.0 < -ROW_PAD || bounds.1 < -ROW_PAD) {
             self.ops[at + 2] |= UNCLIPPED;
         }
@@ -1021,6 +997,12 @@ impl Backend for Recorder {
     }
     fn row_reusable(&self, id: u32, _: (f32, f32)) -> bool {
         self.shared_row_reusable(id)
+    }
+
+    fn row_names_native(&self, row: u32, id: ViewId) -> bool {
+        self.kept
+            .get(&row)
+            .is_some_and(|(ops, _)| self.layers.names_native(&ops[3..], id))
     }
 
     fn row_culled(&self, bounds: Rect4) -> bool {
@@ -1316,14 +1298,13 @@ impl<D: DataSource + Default> CanvasHost<D> {
             p.display_frame()
         }?;
         p.display_complete(&frame);
-        let wanted = p.present_wanted() || !self.launch.done();
-        if !self.launch.done() {
-            self.launch.recorded();
-        }
+        let launching = !self.launch.done();
         self.presents.painted(
             frame.carried(),
-            wanted,
-            !self.launch.done()
+            p.present_wanted(),
+            p.host().engine().held_latest(),
+            launching,
+            launching
                 && !p.module_pending()
                 && crate::launch_marks::items(&p.host().runner().outstanding()).is_empty(),
         );
@@ -1372,7 +1353,10 @@ impl<D: DataSource + Default> CanvasHost<D> {
     pub fn animating(&self, vsync_only: bool) -> bool {
         if vsync_only {
             return agent::clock(&self.p).is_none()
-                && (self.surfaces || self.p.wants_frames() || crate::surfaces::sensors::waiting());
+                && (self.surfaces
+                    || self.p.wants_frames()
+                    || self.p.host().canvas_wants_frame()
+                    || crate::surfaces::sensors::waiting());
         }
         self.p.dirty()
             || self.p.scroll_end_due().is_some_and(|due| due <= self.now())

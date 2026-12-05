@@ -27,7 +27,7 @@ extension NodeView {
         let uniform = number("border_width"), content = contentBox(), area = box ?? CGRect(origin: .zero, size: bounds.size)
         let inset = clip == "content-box"
             ? [content.minY - bounds.minY, bounds.maxX - content.maxX, bounds.maxY - content.maxY, content.minX - bounds.minX]
-            : ["top", "right", "bottom", "left"].map { number("border_width_" + $0, uniform) }
+            : ["top", "right", "bottom", "left"].map { devicePixels(number("border_width_" + $0, uniform)) }
         return innerOutline(inset, in: area)
     }
 
@@ -50,9 +50,9 @@ extension NodeView {
     /// clip's outline.
     func paintBackground(_ ctx: CGContext, border: CGPath, color: Bool) {
         guard let clip = backgroundOutline(border) else { return }
-        // A sidebar's ground leaves the compiler's fill out, as the layer does (`applyBoxLayer`)
+        // A split column's ground leaves the compiler's fill out, as the layer does (`applyBoxLayer`)
         #if os(iOS)
-        let authored = groundIsSidebar ? nil : cgColor("background_color")
+        let authored = groundIsSplitColumns ? nil : cgColor("background_color")
         #else
         let authored = cgColor("background_color")
         #endif

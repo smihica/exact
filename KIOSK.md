@@ -34,21 +34,21 @@ Existing app manifests can keep their `scanout` feature.
 Use `EXACT_ROTATE=0|90|180|270` to orient the picture and absolute input.
 Older launchers can still select 90 degrees with `KIOSK_PORTRAIT=1`. GLES comparisons use `WGPU_BACKEND=gl` in a build
 that enables wgpu's GLES backend; the direct display path is Vulkan-only.
-Ink compiles thirteen `fs_main` material programs (the twelve upstream classes
-plus a `CLIP1`-only outer-shadow class) alongside the dedicated `fs_flat_fill`
-and `fs_fast_shadow` pipelines at device creation.
-Large unclipped solid fills use `fs_flat_fill` for their interior, and large
-analytic outer shadows skip their excluded `CLIP1` interior via scissor strips
-without allocating any shadow cache texture. Eligible uniform-scale, non-skewed
-`CLIP1`-only outer shadows automatically use `fs_fast_shadow`; all other shadows
-use the standard 8-tap `fs_main` shader.
+Ink follows upstream `3bc74bf31`, including its fixed material programs,
+flat-fill path, exterior scissor strips and closed-form integration for
+eligible outer shadows. Shadows outside the closed-form domain use the
+standard 8-tap shader. Neither path allocates a shadow cache texture.
+The fork's separate `fs_fast_shadow` pipeline has been removed. The renderer
+also includes upstream's later binding and glyph cache work in `93e92007e`;
+measurements of the earlier shadow-only change do not cover this whole update.
 The direct Vulkan host rotates on the GPU. With three swapchain images it can
 submit one frame while the previous frame awaits presentation. Hit testing
-and animation starts follow the completed presentation. On a Pi 4 with a
-60 Hz portrait panel, a 16-second photo-list drag measured 30.0 fps with a
+and animation starts follow the completed presentation. On November 28, the
+earlier fork on a Pi 4 with a 60 Hz portrait panel measured 30.0 fps with a
 single pending frame and 59.8 fps with one frame ahead and zero-cache analytic
-outer shadows. Measurements are recorded in the
-[kiosk memo](memo/kiosk-upstream.md#zero-cache-analytic-outer-shadows-on-upstream-main-2026-11-28).
+outer shadows during a 16-second photo-list drag. On December 5, the same
+workload measured 50.43 fps with the upstream renderer and 59.81 fps with the
+previous fork. See the [five-build Pi 4 comparison](memo/kiosk-upstream.md#pi-4-photo-list-scroll).
 
 The other experimental switches are `KIOSK_TOUCH_SCROLL=1`,
 `KIOSK_DIALOG_FADE=1` and `KIOSK_CAMERA=1`. `KIOSK_FPS=1` adds an on-screen
@@ -63,7 +63,8 @@ Ink reuses full-size photo textures by default. Each painter keeps up to 64
 idle textures within an 8 MiB budget including mip levels. Memory trimming
 releases idle entries.
 
-Camera capture runs while an image using `kiosk-camera:preview` is mounted.
+Camera capture runs while an image using `kiosk-camera:preview` is visible
+and not `display: none`.
 The probe reads tightly packed 640×480 YUV420 at 30fps, converts it to RGBA,
 then rotates it clockwise into a 480×640 preview. It is a fixed Pi capture
 path, not a Linux implementation of the cross-platform camera package.
@@ -89,13 +90,10 @@ Subscriptions do not start capture or change preview ownership.
 - The Linux DRM host does not signal memory pressure, window hiding or focus
   loss. Idle textures stay within the budget. The next frame retires entries
   whose decoded picture has been released.
-- `fs_fast_shadow` is restricted to uniform-scale (`0 < sx <= 64`, `sigma * sx >= 1`),
-  non-skewed, `CLIP1`-only outer shadows with `0.5 <= sigma < 32768`,
-  `r_max <= 2.0 * sigma`, `min(w, h) >= 2 * r_max + 7.5 * sigma`, and a device-space
-  `clip1` box with `w, h >= 4` and all corner radii in `[1.5, min(w, h) / 2]`.
-  Within this domain its alpha stays within `0.61/255` of an exact 2D Gaussian;
-  shadows outside it automatically fall back to the stock 8-tap `fs_main` path
-  with no extra VRAM allocation.
+- Closed-form shadows follow `admits_analytic_shadow` in the upstream shader:
+  positive uniform scale, bounded coordinates, and radius/size limits relative
+  to sigma. Additional rounded and coverage clips keep their usual shader
+  coverage; ineligible shadows retain the 8-tap path.
 - Because upstream `e2524d34d` enables desktop overlay surfaces on Linux
   (`serve_overlays()`), `KIOSK_DIALOG_FADE=1` applies to plain `<dialog>`
   elements (`paint_alert`), not desktop confirmation overlays

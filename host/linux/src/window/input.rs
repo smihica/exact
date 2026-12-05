@@ -1,6 +1,6 @@
 //! Desktop input follows the painted presenter's pointer, keyboard and composition paths.
 use super::drop::{Pointed, Press};
-use exact_painted::{presenter::ime::Target, presenter::PointerKind, Presenter};
+use exact_painted::{keys::from_winit, presenter::ime::Target, presenter::PointerKind, Presenter};
 use exact_runner::DataSource;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -143,7 +143,7 @@ impl Input {
             } => self.button(presenter, window, bit_of(button), pressed, now_ms),
             Pointed::Wheel { lines, x, y } => {
                 let line = if lines { SCROLL_LINE } else { 1. };
-                self.wheel(presenter, window, x * line, y * line);
+                self.wheel(presenter, window, (x * line, y * line), now_ms);
                 Ok(())
             }
             Pointed::Lost => presenter.pointer_lost(now_ms),
@@ -357,7 +357,7 @@ impl Input {
                         (-position.x, -position.y)
                     }
                 };
-                self.wheel(presenter, window, dx, dy);
+                self.wheel(presenter, window, (dx, dy), now_ms);
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 sync_modifiers(presenter, modifiers.state())
@@ -375,17 +375,25 @@ impl Input {
                 } else {
                     presenter.ime_end();
                     self.preedit = Preedit::Idle;
-                    if down && code == "Escape" {
-                        presenter.pointer_abandoned(now_ms)?;
-                    }
-                    press(
-                        presenter,
-                        &code,
-                        &key,
-                        event.text.as_deref(),
-                        down,
-                        event.repeat,
-                    );
+                    // A key is the person's act. A release winit makes up as the window loses
+                    // focus and text an input method commits are not identified on this host
+                    // (LLP 1123 D6)
+                    presenter.person_if(now_ms, !is_synthetic, |presenter| {
+                        if down && code == "Escape" {
+                            presenter.pointer_abandoned(now_ms)?;
+                        }
+                        if !(down && presenter.context_menu_key(&code, &key, event.repeat)) {
+                            press(
+                                presenter,
+                                &code,
+                                &key,
+                                event.text.as_deref(),
+                                down,
+                                event.repeat,
+                            );
+                        }
+                        Ok::<(), String>(())
+                    })?;
                 }
             }
             WindowEvent::Ime(event) => self.ime(presenter, event),
@@ -488,8 +496,11 @@ impl Input {
             return Ok(());
         }
         presenter.set_pointer_kind(PointerKind::Mouse);
-        // The cursor follows the point even when a handler of the move fails
-        let moved = presenter.pointer_move(point.0, point.1, now_ms);
+        // The cursor follows the point even when a handler of the move fails. A move with a
+        // button held is the person's drag; a hover is no act (LLP 1123 D6)
+        let moved = presenter.person_if(now_ms, self.buttons != 0, |p| {
+            p.pointer_move(point.0, point.1, now_ms)
+        });
         let cursor = presenter
             .cursor_at(point.0, point.1)
             .name()
@@ -516,28 +527,42 @@ impl Input {
         Ok(())
     }
 
-    /// The wheel turned by (`dx`, `dy`) points, down and right positive.
+    /// The wheel turned by (`dx`, `dy`) points, down and right positive: the person's act.
     fn wheel<D: DataSource>(
         &mut self,
         presenter: &mut Presenter<D>,
         window: &Window,
-        dx: f32,
-        dy: f32,
+        (dx, dy): (f32, f32),
+        now_ms: f64,
     ) {
         self.previous_click = None;
         if !pointer_mapped(presenter, window) {
             return;
         }
         if let Some((x, y)) = self.pointer {
-            presenter.wheel_at(x, y, dx, dy);
+            presenter.person(now_ms, |p| p.wheel_at(x, y, dx, dy));
         }
     }
 
-    /// Button `bit` went down or up at the pointer.
+    /// Button `bit` went down or up at the pointer: the person's act.
     fn button<D: DataSource>(
         &mut self,
         presenter: &mut Presenter<D>,
         window: &Window,
+        bit: u32,
+        down: bool,
+        now_ms: f64,
+    ) -> Result<(), String> {
+        presenter.person(now_ms, |p| {
+            let mapped = pointer_mapped(p, window);
+            self.button_in_act(p, mapped, bit, down, now_ms)
+        })
+    }
+
+    fn button_in_act<D: DataSource>(
+        &mut self,
+        presenter: &mut Presenter<D>,
+        mapped: bool,
         bit: u32,
         down: bool,
         now_ms: f64,
@@ -552,7 +577,7 @@ impl Input {
             self.buttons &= !bit;
         }
         self.sync_held();
-        if !pointer_mapped(presenter, window) {
+        if !mapped {
             self.previous_click = None;
             presenter.pointer_lost(now_ms)?;
             return Ok(());
@@ -566,7 +591,10 @@ impl Input {
             }
         } else {
             self.previous_click = None;
-            presenter.pointer_aux(bit, down, x, y, now_ms);
+            let released = presenter.pointer_aux(bit, down, x, y, now_ms);
+            if bit == 2 && released && self.buttons == 0 {
+                presenter.context_menu_at_point((x, y));
+            }
         }
         Ok(())
     }
@@ -597,12 +625,12 @@ fn pointer_mapped<D: DataSource>(presenter: &Presenter<D>, window: &Window) -> b
 
 fn key_names(physical: PhysicalKey, logical: &Key) -> (String, String) {
     let code = match physical {
-        PhysicalKey::Code(code) => format!("{code:?}").replace("Super", "Meta"),
+        PhysicalKey::Code(code) => from_winit(&format!("{code:?}")).to_owned(),
         PhysicalKey::Unidentified(_) => "Unidentified".into(),
     };
     let key = match logical {
         Key::Character(text) => text.to_string(),
-        Key::Named(key) => format!("{key:?}"),
+        Key::Named(key) => from_winit(&format!("{key:?}")).to_owned(),
         Key::Dead(_) => "Dead".into(),
         Key::Unidentified(_) => "Unidentified".into(),
     };
@@ -625,14 +653,15 @@ fn press<D: DataSource>(
 }
 
 /// The presenter's bit for a button by its Linux code, `BTN_LEFT` to
-/// `BTN_EXTRA` as winit names them; 0 for another.
+/// `BTN_EXTRA` as winit names them, and `BTN_FORWARD` and `BTN_BACK`, as
+/// some mice report their thumb buttons; 0 for another.
 fn bit_of(code: u32) -> u32 {
     match code {
         LEFT => 1,
         0x111 => 2,
         0x112 => 4,
-        0x113 => 8,
-        0x114 => 16,
+        0x113 | 0x116 => 8,
+        0x114 | 0x115 => 16,
         _ => 0,
     }
 }
@@ -843,6 +872,7 @@ mod tests {
         hear(&mut input, 1, button(9, LEFT, true));
         assert_eq!(held.get(), Some(Press { seat: 1, serial: 9 }));
     }
+    use exact_kernel::PropId;
     use exact_painted::presenter::PainterChoice;
     use winit::keyboard::{KeyCode, NamedKey};
 
@@ -902,6 +932,75 @@ mod tests {
     }
 
     #[test]
+    fn a_secondary_click_runs_contextmenu_once_after_its_own_pointer_events() {
+        let plan = contract::compile(
+            r#"component App
+  state heard = ""
+  action down(e: PointerEvent)
+    heard = `${heard}down ${e.button}:${e.buttons},`
+  action up(e: PointerEvent)
+    heard = `${heard}up ${e.button}:${e.buttons},`
+  action menu(e: PointerEvent)
+    heard = `${heard}menu ${e.button}:${e.buttons}@${e.clientX},${e.clientY},`
+  view
+    view width=320 height=160 pointerdown=down pointerup=up contextmenu=menu
+      text heard testId="heard"
+"#,
+        )
+        .unwrap();
+        let (mut presenter, warning) = Presenter::boot_with(
+            &plan.encode(),
+            (),
+            (320., 160.),
+            1.,
+            Default::default(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(warning.is_none(), "{warning:?}");
+        presenter.frame();
+        let mut input = Input {
+            pointer: Some((40., 120.)),
+            ..Default::default()
+        };
+        let mut heard = |steps: &[(bool, u32, bool)]| {
+            for &(mapped, bit, down) in steps {
+                input
+                    .button_in_act(&mut presenter, mapped, bit, down, 0.)
+                    .unwrap();
+            }
+            let kernel = presenter.host().kernel();
+            let text = kernel.node_by_key(kernel.find_by_test_id("heard")[0]);
+            text.unwrap().props.str(PropId::Text).unwrap().to_owned()
+        };
+        assert_eq!(heard(&[(true, 2, false)]), "", "a release with no press");
+        assert_eq!(
+            heard(&[(true, 2, true), (true, 2, false)]),
+            "down 2:2,up 2:0,menu 2:0@40,120,",
+            "the click's handler follows its release, with its point"
+        );
+        let chord = heard(&[(true, 2, true), (true, 1, true), (true, 2, false)]);
+        assert_eq!(chord.matches("menu").count(), 1, "another button is held");
+        heard(&[(true, 1, false)]);
+        let middle = heard(&[(true, 4, true), (true, 4, false)]);
+        assert_eq!(
+            middle.matches("menu").count(),
+            1,
+            "the middle button opens none"
+        );
+        let lost = heard(&[(true, 2, true), (false, 2, false)]);
+        assert_eq!(lost.matches("menu").count(), 1, "the release is lost");
+        let unheard = heard(&[(false, 2, true), (true, 2, false)]);
+        assert_eq!(unheard.matches("menu").count(), 1, "the press was lost");
+    }
+
+    #[test]
+    fn a_thumb_button_has_its_bit_by_either_code_a_mouse_reports() {
+        // BTN_SIDE and BTN_BACK are Back; BTN_EXTRA and BTN_FORWARD, Forward.
+        assert_eq!([0x113, 0x116, 0x114, 0x115].map(bit_of), [8, 8, 16, 16]);
+    }
+
+    #[test]
     fn device_keys_keep_the_logical_character_and_translated_text() {
         let (code, key) = key_names(
             PhysicalKey::Code(KeyCode::KeyQ),
@@ -920,6 +1019,13 @@ mod tests {
                 &Key::Named(NamedKey::Enter)
             ),
             ("Enter".into(), "Enter".into())
+        );
+        assert_eq!(
+            key_names(
+                PhysicalKey::Code(KeyCode::SuperLeft),
+                &Key::Named(NamedKey::Super)
+            ),
+            ("MetaLeft".into(), "Meta".into())
         );
     }
 

@@ -1,9 +1,13 @@
 import { test, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { parsePlainSecretGrants, validateSecretSteps, withSeedTempFile } from './agent-secrets.mjs';
+import { join, resolve } from 'node:path';
+import { appleArtifacts } from '../host/apple/build.mjs';
+import { macAppGroup } from './agent-build.mjs';
+import { resolveApp } from './app.mjs';
+import { need } from './coverage.mjs';
+import { cleanRemoteStore, parsePlainSecretGrants, validateSecretSteps, withSeedTempFile } from './agent-secrets.mjs';
 import { storedScript } from './agent-web.mjs';
 import { storeBase } from './agent-test.mjs';
 import { judgeRelaunch, relaunchStore } from './verify.mjs';
@@ -97,6 +101,36 @@ test('withSeedTempFile removes temporary seed file even when staging throws', ()
   expect(Bun.file(seen).size).toBe(0);
 });
 
+test('cleanRemoteStore removes a simulator store from the data container and from an App Group\'s', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-clean-store-'));
+  try {
+    const data = join(dir, 'data'), group = join(dir, 'group'), at = (root, store) => join(root, 'Library/Caches/exact/com.x/agent', store);
+    for (const root of [data, group]) for (const store of ['smoke', 'kept']) mkdirSync(at(root, store), { recursive: true });
+    // `xcrun simctl get_app_container <udid> <app> <kind>` as it answers: the data container's path, or a line a group.
+    writeFileSync(join(dir, 'xcrun'), `#!/bin/sh\nif [ "$5" = data ]; then echo '${data}'; else printf 'group.com.x\\t%s\\n' '${group}'; fi\n`, { mode: 0o755 });
+    cleanRemoteStore({ host: 'ios', appId: 'com.x', store: 'smoke', udid: 'SIM', env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+    for (const root of [data, group]) expect([existsSync(at(root, 'smoke')), existsSync(at(root, 'kept'))]).toEqual([false, true]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+need('plutil', process.platform === 'darwin' ? null : 'macOS reads a bundle\'s Info.plist')('a Mac drive\'s App Group is the launched bundle\'s', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-app-group-'));
+  try {
+    writeFileSync(join(dir, 'app.contract'), 'component App\n  view\n    text "hello"\n');
+    writeFileSync(join(dir, 'app.json'), JSON.stringify({ name: 'grouped', app: { id: 'com.exact.grouped', name: 'grouped' } }));
+    const app = resolveApp(dir), info = (bundle, keys) => {
+      mkdirSync(resolve(bundle, 'Contents/MacOS'), { recursive: true });
+      writeFileSync(resolve(bundle, 'Contents/Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>${keys}</dict></plist>\n`);
+      return resolve(bundle, 'Contents/MacOS/App');
+    };
+    info(appleArtifacts(app).bundle, '<key>ExactAppGroup</key><string>TEAM.com.exact.grouped.widgets</string>');
+    expect(macAppGroup(app, {})).toBe('TEAM.com.exact.grouped.widgets');
+    // `EXACT_MAC_BIN`: another bundle's own key, and a bare binary's none.
+    expect(macAppGroup(app, { EXACT_MAC_BIN: info(join(dir, 'Other.app'), '<key>CFBundleName</key><string>Other</string>') })).toBe(null);
+    expect(macAppGroup(app, { EXACT_MAC_BIN: join(dir, 'bare') })).toBe(null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('storeBase resolves Windows LOCALAPPDATA scratch directory', () => {
   expect(storeBase('dev.exact.demo', 'windows', { LOCALAPPDATA: '/win/AppData/Local' })).toBe('/win/AppData/Local/exact/dev.exact.demo/agent');
 });
@@ -142,3 +176,39 @@ test('contract test parses secret launch step, inherits top-level secret, and re
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Through `runTests` itself, its session stubbed: what the runner hands `collectAppSecretGrants` is the runner's own.
+test('a test\'s secret step is checked against the app\'s grants and seeds the store the app opens on', () => {
+  const root = resolve(import.meta.dir, '..');
+  mkdirSync(join(root, 'target'), { recursive: true });
+  const dir = mkdtempSync(join(root, 'target/secret-step-test-'));
+  const file = join(dir, 'app.test.contract'), script = join(dir, 'check.mjs'), agent = JSON.stringify(join(root, 'scripts/agent.mjs'));
+  writeFileSync(join(dir, 'app.contract'), 'component App\n  view\n    text "ok" testId="a"\n');
+  writeFileSync(file, 'test "seeded"\n  secret "castle.session" "token"\n  expect tree has "a"\ntest "no such name"\n  secret "exact.presence.x" "token"\n');
+  writeFileSync(script, `
+    import assert from 'node:assert/strict';
+    import { mock } from 'bun:test';
+    import * as agent from ${agent};
+    const seeds = [];
+    mock.module(${agent}, () => ({...agent, open: async ({env}) => {
+      seeds.push(env.EXACT_AGENT_STORED);
+      const s = {
+        host: 'macos', now: 0, session: 'main',
+        tree: async () => ({nodes: [{id: 1, depth: 0, type: 'Text', props: {testId: 'a', text: 'ok'}}]}),
+        state: async () => ({slots: {}, failures: {}, failed: {}, mutationRequests: 0, pending: []}),
+        op: async (req) => req.op === 'state' ? s.state() : {lines: [], next: 0, clock: 0},
+        clock: async () => ({settled: true}),
+        landed: (r) => r, declaration: async () => null, logs: async () => ({lines: []}), close: async () => {},
+      };
+      return s;
+    }}));
+    const {runTests} = await import(${JSON.stringify(join(root, 'scripts/agent-test.mjs'))});
+    const r = await runTests({host: 'macos', app: ${JSON.stringify(dir)}, file: ${JSON.stringify(file)}, url: 'https://fixture.test/'});
+    assert.deepEqual(r.results.map((t) => t.failures), [[], ['no such name: line 5: secret "exact.presence.x" is not a valid secret.keep name']]);
+    assert.deepEqual(seeds, [JSON.stringify([['#secret.castle.session', 'token']])]);
+  `);
+  try {
+    const r = spawnSync(process.execPath, [script], { cwd: root, encoding: 'utf8', timeout: 60_000 });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 60_000);

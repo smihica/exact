@@ -1,12 +1,12 @@
 // Copyright 2021 the Parley Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::layout::Style;
 use crate::layout::data::BreakReason;
 use crate::layout::data::{LayoutItemKind, LineData};
 use crate::layout::glyph::Glyph;
 use crate::layout::layout::Layout;
 use crate::layout::run::Run;
+use crate::layout::Style;
 use crate::style::Brush;
 use crate::{InlineBox, InlineBoxKind};
 use core::ops::Range;
@@ -23,6 +23,12 @@ impl<'a, B: Brush> Line<'a, B> {
     /// Returns the metrics for the line.
     pub fn metrics(&self) -> &LineMetrics {
         &self.data.metrics
+    }
+
+    /// Exact patch 25: cloned inline-box start and end room added at soft
+    /// or intra-layout breaks on this line (`box-decoration-break: clone`).
+    pub fn clone_insets(&self) -> (f32, f32) {
+        (self.data.clone_start, self.data.clone_end)
     }
 
     pub fn break_reason(&self) -> BreakReason {

@@ -92,6 +92,12 @@ final class PromptField: NSObject, UITextFieldDelegate {
                 field.smartDashesType = own.smartDashesType
             }
             if said("spellcheck") { field.spellCheckingType = own.spellCheckingType }
+            if said("writingSuggestions") {
+                field.inlinePredictionType = own.inlinePredictionType
+                #if os(iOS)
+                if #available(iOS 18.0, *) { field.writingToolsBehavior = own.writingToolsBehavior }
+                #endif
+            }
             if said("enterKeyHint") { field.returnKeyType = own.returnKeyType }
         } else {
             field.placeholder = node.props["placeholder"]
@@ -109,9 +115,9 @@ final class PromptField: NSObject, UITextFieldDelegate {
 
     /// The input's props were written (`NodeView.applyProps`): its value, as
     /// into its own field (a composition stands), and its enablement.
-    func write() {
+    func write(value: String?) {
         guard let node, let field, presenter?.views[node.id] === node else { return }
-        if let value = node.props["value"] { node.writeValue(value, into: field) }
+        if let value { node.writeValue(value, into: field) }
         field.isEnabled = !node.disabled
     }
 

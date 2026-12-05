@@ -22,38 +22,41 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { createConnection } from 'node:net';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
-import { adbInstallError, pushDrops, readerReply, readerScreenshotReply } from './agent-android-requests.mjs';
-import { within } from './paths.mjs';
+import { adbInstallError, relaySession } from './agent-android-requests.mjs';
+import { within, writeStream } from './paths.mjs';
 import { packageDirectories } from './cargo-dep-info.mjs';
 import { parseColour, schemeColours } from './scheme-colours.mjs';
 import { missingDependencies } from './package-libraries.mjs';
 import { withSeedTempFile } from './agent-secrets.mjs';
-import { HOST_DEV, PINNED_RUST, androidPackageId, bakeOutput, bakeWatchEnv, buildBake, claimLive, hermesBundle, cargoEnvironment, copyShaders, linuxBuild, mavenProblems, resolveApp } from './app.mjs';
+import { HOST_DEV, PINNED_RUST, androidPackageId, bakeOutput, bakeWatchEnv, buildBake, claimLive, developmentBuildEnv, hermesBundle, cargoEnvironment, copyShaders, linuxBuild, mavenProblems, resolveApp } from './app.mjs';
+import { linuxBin } from './app-shells.mjs';
 import { ANDROID_MIN_API } from './hermes-android.mjs';
-import { ANDROID_TARGET, ANDROID_ABIS, androidAbis, androidSdk, androidToolchainEnv, androidHermesDir, androidBakeLibraryName, stageAndroidBake, stageSoundLibrary } from './android-abi.mjs';
-export { ANDROID_TARGET, androidSdk, androidToolchainEnv, androidHermesDir } from './android-abi.mjs';
+import { ANDROID_TARGET, ANDROID_ABIS, ANDROID_RELEASE_PROFILES, androidAbis, androidLocaleFilterArgs, androidProduction, androidSeparateBake, assertAndroidReleaseReceipt, androidSdk, androidToolchainEnv, androidHermesDir, androidBakeLibraryName, stageAndroidBake, stageOptionalSoundLibrary } from './android-abi.mjs';
+export { ANDROID_TARGET, ANDROID_RELEASE_PROFILES, androidLocaleFilterArgs, androidProduction, androidSdk, androidToolchainEnv, androidHermesDir } from './android-abi.mjs';
 import { ANDROID_PAGE_SIZE, androidCargo } from './cargo-check.mjs';
 import { guardFlags, reportBuilt } from './help.mjs';
 import { androidImplementations } from '../js/bake/src/typescript.mjs';
 import { packageConfigs, sourceString } from '../js/bake/src/package-config.mjs';
 import { recordBuiltSettings } from '../js/bake/src/__exact_env.mjs';
 export { composeArgs } from './android-manifest.mjs';
-import { androidLibraryArgs, systemWidgets, carAppService, configMetaData, extensionFactories, mlKitInitializer, fragmentPermissions, manifestFragment, withAppLinks, withProtocolHandlers, withMetaData, withAuthCallbacks } from './android-manifest.mjs';
+import { androidLibraryArgs, backupExcludeArgs, systemWidgets, carAppService, configMetaData, assembleWithManifestPermissions, extensionFactories, mlKitInitializer, fragmentPermissions, manifestFragment, withAppLinks, withProtocolHandlers, withMetaData, withAuthCallbacks } from './android-manifest.mjs';
+import { APP_ANDROID_LOCK_COMMAND, mavenRepositories, mavenRepositoryProvenance } from './android-maven.mjs';
 import { androidLinkFilters, androidLinkNotes } from './links.mjs';
 import { androidShareActivity } from './share-target.mjs';
 import { CHANNELS_RECEIVER, androidNotificationResources, googleServices } from './android-channels.mjs';
 import { pickIcon, placeRgba, readPng, resize } from './app-icons.mjs';
 import { decodePng, encodePng } from './png.mjs';
-import { LAYER, MASKABLE, writeIconBackground } from './android-icon-background.mjs';
-import { copyStaticTreeIfPresent } from '../host/web/serve.mjs';
+import { LAYER, MASKABLE, iconBackgroundOverride, writeIconBackground } from './android-icon-background.mjs';
+import { packageStaticTrees } from '../host/web/serve.mjs';
 import { takeLock } from '../host/web/build-lock.mjs';
+import { applyScaledBuildJobs, withSlotSync } from './build-slots.mjs';
 
 /** The oldest Android the binary runs on (the NDK's clang wrapper names it). */
 const API = ANDROID_MIN_API;
 /** What a drive runs: the app's Linux host built for the phone, or on the Canvas reader (`reader`; unsaid,
  * EXACT_ANDROID_READER decides) its APK. */
 export const androidBinary = (app, bin, reader = !!process.env.EXACT_ANDROID_READER) => reader ? readerApk(app)
-  : resolve(app.target, ANDROID_TARGET, HOST_DEV, bin ?? app.crate('linux'));
+  : resolve(app.target, ANDROID_TARGET, HOST_DEV, bin ?? linuxBin(app));
 export const androidBuild = (app, bin = null) => linuxBuild(app, bin, ANDROID_TARGET);
 
 /** SDK packages from the APK's Gradle declaration, also used by `exact setup`. */
@@ -259,24 +262,24 @@ export const crateManifest = (app, kind) => [resolve(app.dir, kind, 'Cargo.toml'
 export function usesHermes(app, kind, target = ANDROID_TARGET) {
   const env = cargoEnvironment();
   const options = { cwd: app.workspace, env, encoding: 'utf8', maxBuffer: 1 << 26 };
+  const missingCrate = error => /--offline was specified|attempting to make an HTTP request|in the offline mode|offline mode \(via `--offline`\)/.test(error ?? '');
   let fetched = false;
-  const fetchMissing = error => {
-    if (fetched || !/--offline was specified|attempting to make an HTTP request|in the offline mode|offline mode \(via `--offline`\)/.test(error ?? '')) return false;
-    fetched = true;
-    const result = spawnSync('cargo', ['fetch', '--locked', '--target', target], options);
-    if (result.status !== 0) throw new Error(`${error}\ncargo fetch --locked --target ${target}:\n${result.stderr || result.error?.message}`);
-    return true;
-  };
-  // Game preparation resolves the captured lock too, before the package query can run.
+  // A game's preparation resolves its lock before the package query can run. Its own fetch derives the lock of a
+  // game that has captured none: `cargo fetch --locked` refuses the SDK lock such a game's shell starts from.
   try { app.prepare(false, { target, env }); }
   catch (error) {
-    if (!fetchMissing(error.message)) throw error;
-    app.prepare(false, { target, env });
+    if (!missingCrate(error.message)) throw error;
+    fetched = true;
+    app.prepare(false, { target, env, fetch: true });
   }
   const args = ['tree', '-p', app.crate(kind), '--target', target, '-e', 'normal,no-proc-macro',
     '--prefix', 'none', '--format', '{p}', '--locked', '--offline'];
   let result = spawnSync('cargo', args, options);
-  if (result.status !== 0 && fetchMissing(result.stderr)) result = spawnSync('cargo', args, options);
+  if (result.status !== 0 && !fetched && missingCrate(result.stderr)) {
+    const download = spawnSync('cargo', ['fetch', '--locked', '--target', target], options);
+    if (download.status !== 0) throw new Error(`${result.stderr}\ncargo fetch --locked --target ${target}:\n${download.stderr || download.error?.message}`);
+    result = spawnSync('cargo', args, options);
+  }
   if (result.status !== 0) throw new Error(`cargo tree for ${target}: ${result.stderr || result.error?.message}`);
   return /^exact-js v/m.test(result.stdout);
 }
@@ -305,7 +308,7 @@ export const apkBuildDir = (app) => apkDirs(resolveApp(app)).app;
 /** The APK `build <app> --apk` makes. */
 const readerApk = (app) => resolve(apkDirs(app).app, 'outputs/apk/release/app-release.apk');
 /** Distribution builds keep full R8 and release lint; development APKs only shrink. */
-export const developmentApkArgs = (development, profile, bundle) => development && profile !== 'release' && !bundle ? ['-PdevelopmentApk=1'] : [];
+export const developmentApkArgs = (development, profile, bundle) => development && !ANDROID_RELEASE_PROFILES.includes(profile) && !bundle ? ['-PdevelopmentApk=1'] : [];
 /** The APK's freshness record covers its libraries, separate bakes and Kotlin. Null without one. */
 export function apkRecord(app, apk = readerApk(app)) {
   try { return JSON.parse(readFileSync(resolve(dirname(apk), 'exact-build.json'), 'utf8')); } catch { return null; }
@@ -666,8 +669,9 @@ async function relay([serial, id, vars, encodedLease]) {
   const tool = adb(), sh = (...args) => spawnSync(tool, ['-s', serial, ...args], { encoding: 'utf8' });
   const name = `exact-agent-${process.pid}`, lease = JSON.parse(encodedLease);
   const drops = `/data/local/tmp/exact/${id}/drops-${process.pid}`; // a drag in's files, where the app reads a plan
-  let port, logs, cleaned = false, released = true, connected = false, turn = Promise.resolve(), buffered = '';
-  let input = data => { buffered += data; };
+  let port, logs, socket, cleaned = false, released = true, buffered = '', exiting = false;
+  const pendingWrites = new Set();
+  let input = data => { buffered += data; }, onEnd = () => done(0);
   const cleanup = () => {
     if (cleaned) return released;
     cleaned = true;
@@ -678,10 +682,26 @@ async function relay([serial, id, vars, encodedLease]) {
     if (!releaseReverse(tool, serial, lease)) released = false;
     return released;
   };
-  const done = code => { process.exit(cleanup() ? (code === 0 ? 0 : RELAY_CLEANED_ERROR) : 1); };
+  const say = (line) => {
+    if (exiting) return;
+    const writing = writeStream(process.stdout, `${line}\n`);
+    pendingWrites.add(writing);
+    writing.finally(() => { pendingWrites.delete(writing); });
+  };
+  const done = (code) => {
+    if (exiting) return;
+    exiting = true;
+    let status;
+    try { status = cleanup() ? (code === 0 ? 0 : RELAY_CLEANED_ERROR) : 1; }
+    catch (error) { exiting = false; throw error; }
+    process.stdin.pause();
+    socket?.destroy();
+    if (!pendingWrites.size) process.exit(status);
+    Promise.all([...pendingWrites]).then(() => process.exit(status));
+  };
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', data => input(data));
-  process.stdin.on('end', () => { if (connected) turn.then(() => done(0)); else done(0); });
+  process.stdin.on('end', () => onEnd());
   if (process.stdin.readableEnded) return done(0);
   try {
     // EXACT_AGENT_INTENT: `am start` words the launch carries besides the drive's, for a drive that starts the app
@@ -707,44 +727,21 @@ async function relay([serial, id, vars, encodedLease]) {
     trackAdbPipe(logs);
     logs.stdout.pipe(process.stderr);
     // The app opens its socket as its activity is made; the forward connects when it is there.
-    let socket;
     for (let tries = 0; !socket; tries++) {
       socket = await new Promise((r) => { const c = createConnection(port, '127.0.0.1', () => r(c)); c.once('error', () => r(null)); });
       if (!socket && tries > 50) throw new Error(`the reader opened no agent socket (${name}): is the APK built from a tree that has AgentDrive?`);
       if (!socket) await new Promise((r) => setTimeout(r, 100));
     }
-    // Lines from the app, in order: each goes to whoever waits for one.
-    const waiting = [], ready = [];
-    let rest = '';
-    socket.setEncoding('utf8');
-    socket.on('data', (d) => { const lines = (rest + d).split('\n'); rest = lines.pop(); for (const l of lines) (waiting.shift() ?? ((x) => ready.push(x)))(l); });
-    socket.on('close', () => done(1));
-    socket.on('error', () => done(1));
-    const answer = () => ready.length ? Promise.resolve(ready.shift()) : new Promise((r) => waiting.push(r));
-    if (storedSeed) socket.write(JSON.stringify({ op: 'seed', stored: storedSeed }) + '\n');
-    const say = (line) => process.stdout.write(line + '\n');
-    say(await answer()); // the app's `ready`
-    connected = true;
-    let pending = '';
-    const one = async (line) => {
-      let req = null;
-      try { req = JSON.parse(line); } catch {}
-      if (req?.op === 'quit') return done(0);
-      const dropped = pushDrops(req, drops, sh);
-      if (dropped.error) return say(JSON.stringify(dropped));
-      if (dropped.request) line = JSON.stringify(dropped.request);
-      if (req?.op !== 'screenshot') return say(await readerReply(req, (next = line) => {
-        socket.write(next + '\n');
-        return answer();
-      }, Bun.sleep, sh));
-      if (req.film) return say(JSON.stringify({ error: 'the reader carrier films nothing: its picture is a screencap of the device' }));
-      await new Promise((r) => setTimeout(r, SHOT_SETTLE_MS));
-      const shot = sh('shell', `screencap -p ${quote(req.path)}`);
-      say(JSON.stringify(await readerScreenshotReply(req.path, shot, (next) => { socket.write(next + '\n'); return answer(); })));
-    };
-    input = d => { const lines = (pending + d).split('\n'); pending = lines.pop(); for (const l of lines) if (l.trim()) turn = turn.then(() => one(l)); };
-    input(buffered); buffered = '';
-    await new Promise(() => {}); // The socket or stdin ends the relay through done().
+    await relaySession({
+      socket, storedSeed, drops, sh, quote, say, done, settleMs: SHOT_SETTLE_MS,
+      onReady: (push, endInput) => {
+        input = push;
+        onEnd = endInput;
+        const seed = buffered;
+        buffered = '';
+        return seed;
+      },
+    });
   } catch (error) { console.error(error.message); done(1); }
   finally { cleanup(); }
 }
@@ -805,13 +802,13 @@ const planUses = (out) => out && existsSync(resolve(out, 'uses.txt')) ? readFile
 /** How the reader's Gradle wrapper starts on `platform`. Windows cannot run the POSIX `gradlew`, and Bun starts a `.bat`
  * only through cmd.exe, which would reparse every argument: there the JDK runs the wrapper jar with the arguments
  * `gradlew` gives it, JAVA_OPTS and GRADLE_OPTS among them (JAVA_HOME's java, else the one on PATH). */
-export function gradleWrapper(platform = process.platform, env = process.env) {
-  if (platform !== 'win32') return [resolve(READER, 'gradlew')];
+export function gradleWrapper(platform = process.platform, env = process.env, reader = READER) {
+  if (platform !== 'win32') return [resolve(reader, 'gradlew')];
   // gradlew.bat drops the quotes a `set JAVA_HOME="C:\Program Files\…"` stores in the variable.
   const home = env.JAVA_HOME?.replaceAll('"', '');
   const java = home ? resolve(home, 'bin', 'java.exe') : 'java.exe';
   return [java, '-Xmx64m', '-Xms64m', ...jvmOptions(env.JAVA_OPTS, 'JAVA_OPTS'), ...jvmOptions(env.GRADLE_OPTS, 'GRADLE_OPTS'),
-    '-Dorg.gradle.appname=gradlew', '-jar', resolve(READER, 'gradle/wrapper/gradle-wrapper.jar')];
+    '-Dorg.gradle.appname=gradlew', '-jar', resolve(reader, 'gradle/wrapper/gradle-wrapper.jar')];
 }
 
 /** A JVM options variable as java.exe sees it under gradlew.bat, which expands `%JAVA_OPTS% %GRADLE_OPTS%` unquoted onto
@@ -882,7 +879,7 @@ export function runGradle(args, options, platform = process.platform, { studio, 
   return gradle.status === 0;
 }
 
-const ANDROID_ICONS = ['icons-v2-filtered', LAYER, MASKABLE];
+const ANDROID_ICONS = ['icons-v3', LAYER, MASKABLE];
 /** A CSS hex colour (#RGB, #RRGGBB or #RRGGBBAA) as an Android colour resource's #AARRGGBB. */
 const androidColour = (css) => {
   const hex = css.length === 4 ? [...css.slice(1)].map((c) => c + c).join('') : css.slice(1);
@@ -908,24 +905,24 @@ export function androidIcons(manifest, dir, res) {
   // `files`: each picked file and its digest, which the build record keeps for a drive's staleness check (`apkChanges`).
   const refs = { icon: adaptive || legacy ? '@mipmap/exact_icon' : null, banner: banner ? '@drawable/exact_banner' : null,
     files: picked.flatMap((file, i) => file ? [{ file: file.path, sha256: digests[i] }] : []) };
-  const backdrop = schemeColours(manifest, 'background_color', null).light;
-  const launch = adaptive && backdrop ? androidColour(parseColour(backdrop, 'the light launch colour').hex) : null;
+  const override = iconBackgroundOverride(manifest), backdrop = schemeColours(manifest, 'background_color', null).light;
+  const launch = adaptive && !override && backdrop ? androidColour(parseColour(backdrop, 'the light launch colour').hex) : null;
   const sources = picked.map((file, i) => file && [file.src, digests[i]]);
   const cacheKey = colour => createHash('sha256').update(JSON.stringify([ANDROID_ICONS, sources, colour])).digest('hex');
-  let key = cacheKey(launch);
-  const opaqueKey = cacheKey(true);
+  let key = cacheKey(adaptive && override ? ['override', override] : launch), opaqueKey = adaptive && !override ? cacheKey(true) : null;
   if (existsSync(res) && existsSync(`${res}.key`)) {
     const cached = readFileSync(`${res}.key`, 'utf8');
-    if (cached === key || cached === opaqueKey) return refs;
+    if (cached === key || (opaqueKey && cached === opaqueKey)) return refs;
   }
-  rmSync(res, { recursive: true, force: true });
+  // The key goes first and is written last, so a build that stops partway leaves no directory a later one accepts.
+  for (const stale of [`${res}.key`, res]) rmSync(stale, { recursive: true, force: true });
   const write = (path, bytes) => { mkdirSync(dirname(resolve(res, path)), { recursive: true }); writeFileSync(resolve(res, path), bytes); };
   const onLayer = (art) => placeRgba(LAYER, LAYER, art, (LAYER - MASKABLE) / 2, (LAYER - MASKABLE) / 2);
   if (adaptive) {
     const image = decodePng(readFileSync(adaptive.path), { checkOpacity: true });
     const art = resize(image, MASKABLE, MASKABLE);
-    const background = writeIconBackground(image, art, launch, write);
-    if (image.opaque) key = opaqueKey;
+    const background = writeIconBackground(image, art, launch, write, override);
+    if (opaqueKey && image.opaque) key = opaqueKey;
     write('drawable-nodpi/exact_icon_foreground.png', encodePng(onLayer(art)));
     if (glyph) {
       const placed = onLayer(resize(readPng(glyph.path), MASKABLE, MASKABLE)), white = new Uint8Array(LAYER * LAYER * 4).fill(255);
@@ -1051,14 +1048,10 @@ export function stageGpuLibraries(libraries, jniLibs) {
 
 export { soundLibraryCommand, stageSoundLibrary } from './android-abi.mjs';
 
-/** The app on the Canvas reader, as an APK: its `android/` crate (a cdylib over `exact_painted::canvas_jni!`; a game's
- * is generated under `.shells/`) built for the phone's ABI and put, with the app's assets and its icon and banner
- * (`androidIcons`), where the Gradle shell packages them (host/android/app), then `:app:assembleRelease`. The library
- * is built as a Linux bake is (`buildBake`), which writes the build's receipt; an app with GPU modules (LLP 1009) has
- * the modules built first and their digests baked in, so each ships beside it and must reach the device byte for byte
- * (`stageGpuLibraries`).
- * Gradle wants a JDK (17 or newer) and the SDK's platform. The APK's path, or null. */
-export function buildApk(app, env, profile, writeLocks = false, bundle = false, abis = ['arm64-v8a']) {
+/** Build the Canvas APK or App Bundle. Each GPU module must ship with the digest its ABI's bake recorded. */
+export function buildApk(app, env, profile, writeLocks = false, bundle = false, abis = ['arm64-v8a'], splitBake = false) {
+  env = androidReleaseEnvironment(env, bundle);
+  const androidPayload = androidSeparateBake(env, profile, splitBake);
   const dirs = apkDirs(app);
   mkdirSync(dirname(dirs.app), { recursive: true });
   const release = takeLock(`${dirs.app}.apk.lock`, { waitMs: Infinity });
@@ -1070,7 +1063,7 @@ export function buildApk(app, env, profile, writeLocks = false, bundle = false, 
     // Gradle selects the release's libraries from the baked plan. If the merge changes,
     // repeat the whole build so its bindings, native payload and receipt describe one bake.
     for (const first of [true, false]) {
-      const result = assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, permissions,
+      const result = assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, androidPayload, permissions,
         first && !!env.EXACT_UPDATE_RECEIPT, readInventory);
       if (result !== undefined) return result;
       permissions = readInventory();
@@ -1079,8 +1072,7 @@ export function buildApk(app, env, profile, writeLocks = false, bundle = false, 
   } finally { release(); }
 }
 
-function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, names, analysis, mergedPermissions) {
-  env = androidReleaseEnvironment(env, bundle);
+function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, androidPayload, names, analysis, mergedPermissions) {
   const java = androidJavaEnv(env);
   if (!java) throw new Error(androidJavaFix(env));
   env = java;
@@ -1096,7 +1088,6 @@ function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, names, a
   const androidWidgets = systemWidgets(app.manifest);
   if (app.manifest.widgets?.length && !androidWidgets.length) console.warn(`${app.name}: app.json's widgets declare only accessory families, which Android has no counterpart for, so this APK has no widget`);
   const target = ANDROID_ABIS[abis[0]], bakeStarted = new Date().toISOString();
-  const androidPayload = profile === HOST_DEV && !bundle && env.EXACT_UPDATE_TRUST !== 'production';
   const staged = resolve(dirs.app, 'rust'), out = resolve(staged, 'bake');
   rmSync(staged, { recursive: true, force: true });
   const built = triple => resolve(app.target, triple, profile, `lib${crate.replaceAll('-', '_')}.so`);
@@ -1106,6 +1097,9 @@ function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, names, a
     const triple = ANDROID_ABIS[abi], toolchain = androidToolchainEnv(env, process.platform, API, triple);
     return bakeGpuLibraries(app, {profile, target:triple, env:{...toolchain, EXACT_ANDROID_MANIFEST_PERMISSIONS:names}, androidPayload, record:false, analysis,
       capture: (receipt, image, modules) => {
+        if (env.EXACT_KEYSTORE && (env.EXACT_UPDATE_TRUST === 'production' || receipt.compat.embedded?.trust === 'production')) {
+          assertAndroidReleaseReceipt(receipt.compat, analysis);
+        }
         bakes.push(receipt);
         // Snapshot the inputs to Gradle while buildBake still owns the Cargo products.
         const jniLibs = resolve(staged, 'jniLibs', abi), canvas = resolve(jniLibs, 'libexactcanvas.so');
@@ -1120,9 +1114,9 @@ function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, names, a
             if (existsSync(path)) copyFileSync(path, resolve(out, file));
           }
         }
-        const sound = stageSoundLibrary(jniLibs, toolchain, triple);
-        const payload = receipt.linkedPlan ? [stageAndroidBake(receipt.linkedPlan, jniLibs, toolchain, triple, androidWidgets, image)] : [];
-        for (const library of [canvas, ...modules.map(path => resolve(jniLibs, basename(path))), sound, ...payload]) {
+        const sound = stageOptionalSoundLibrary(receipt, jniLibs, toolchain, triple);
+        const payload = receipt.linkedPlan ? [stageAndroidBake(receipt.linkedPlan, jniLibs, toolchain, triple, androidWidgets, image, receipt.compat)] : [];
+        for (const library of [canvas, ...modules.map(path => resolve(jniLibs, basename(path))), ...sound, ...payload]) {
           if (loadAlignment(library) < 16384) throw new Error(`${abi}/${basename(library)} is not 16 KB aligned; add "${ANDROID_PAGE_SIZE}" to [target.${triple}] rustflags in the app's Cargo configuration`);
           libraries.push({ abi, library });
         }
@@ -1133,11 +1127,10 @@ function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, names, a
   catch (error) { console.error(error.message); return null; }
   const extensions = JSON.parse(readFileSync(resolve(out, 'artifacts.json'), 'utf8')).extensions;
   const bound = androidImplementations(app.dir, extensions);
-  const maven = mavenCoordinates(app, bound);
+  const maven = mavenCoordinates(app, bound), repos = mavenRepositories(app, bound, maven);
   if (!writeLocks && !mavenLocksPresent(app, maven)) return null;
   const compat = JSON.parse(readFileSync(resolve(out, 'compat.json'), 'utf8')), development = compat.embedded?.trust !== 'production';
-  // The release profile also enforces release-required keys under development trust.
-  let config; const release = profile === 'release' || !development;
+  let config; const release = ANDROID_RELEASE_PROFILES.includes(profile) || !development;
   try { config = packageConfigs(app.dir, 'android', { extensions, release, development, env, warn: (m) => console.warn(`${app.name}: ${m}`) }); configMetaData(config); } catch (error) { console.error(`${app.name}: ${error.message}`); return null; }
   // Firebase's options for an app that pushes (LLP 1133.004.000 D6). The file beside app.json needs no configuration
   // line, so the refusal is the push implementation's own rather than a `required` key's.
@@ -1154,7 +1147,7 @@ function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, names, a
   const started = new Date().toISOString(), uses = planUses(out);
   const kotlinRoots = [...READER_SOURCES, resolve(app.dir, 'modules/android')];
   const kotlin = {paths:kotlinRoots, missing:kotlinRoots.filter(path => !existsSync(path)), watchedDirectories:packageDirectories(kotlinRoots), products:[]};
-  copyStaticTreeIfPresent(resolve(app.dir, 'assets'), resolve(staged, 'assets/app/assets'));
+  packageStaticTrees(app.dir, resolve(staged, 'assets/app'), ['assets']);
   // The modules' shader text (LLP 1030 D8), which the host registers from `shaders/` under the asset root.
   if (gpu.length) copyShaders(app, resolve(staged, 'assets/app/shaders'));
   // The library's baked identity is the one the APK installs under, as `assertAppleIdentity` holds an Apple build to it
@@ -1163,7 +1156,7 @@ function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, names, a
   const librariesArgs = androidLibraryArgs(app, bound, uses, env, development && !maven.length);
   // The token names its hatches read (LLP 1121 D12), beside them in the build.
   if (existsSync(resolve(app.dir, 'modules/android'))) writeFormaNames(app, 'kotlin');
-  const graph = mavenGraph(app, writeLocks, maven, env);
+  const graph = mavenGraph(app, writeLocks, maven, env, repos);
   let assembled;
   try {
     // Without file watching Gradle reads its inputs to decide what is up to date; a watcher that missed an edit
@@ -1173,11 +1166,8 @@ function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, names, a
       `-Pabis=${abis.join(',')}`, `-PexactDevelopment=${development ? '1' : '0'}`, `-PapplicationId=${androidPackageId(app.manifest)}`, `-PappName=${app.displayName}`,
       `-PappBuildDir=${dirs.app}`, `-PcanvasBuildDir=${dirs.canvas}`, `-PvideoBuildDir=${dirs.video}`, `-PndkPath=${env.ANDROID_NDK_HOME}`, '--project-cache-dir', dirs.cache, `-Pkotlin.project.persistent.dir=${dirs.kotlin}`,
       ...developmentApkArgs(development, profile, bundle), ...gpuArgs, ...(icons.icon ? [`-PappIcon=${icons.icon}`] : []), ...(icons.banner ? [`-PappBanner=${icons.banner}`] : []), ...(launch.theme ? [`-PappTheme=${launch.theme}`] : []), `-PwidgetsBuildDir=${dirs.widgets}`, ...librariesArgs, ...extensionArgs(app, out, config, bound, firebase, development), ...graph.args], { env: { ...env, ANDROID_HOME: androidSdk(env), ...graph.env } }, process.platform, { lockAdvice: maven.length && !writeLocks ? `${app.name}: Gradle locks or verification metadata do not match its dependencies; for an intended graph change, run ${androidLockCommand(app)}, then review and commit gradle.lockfile and gradle-verification.xml` : null });
-    const manifestTask = ':app:writeReleaseManifestPermissions';
-    if (!gradle([manifestTask])) return null;
-    if (names !== mergedPermissions() || analysis) return undefined;
-    assembled = gradle([manifestTask, bundle ? ':app:bundleRelease' : ':app:assembleRelease']);
-    if (assembled && (mergedPermissions() !== names || bakes.some(b => JSON.stringify(b.compat.inputs.androidLinked?.permissions) !== names))) throw new Error('Android manifest permissions changed during packaging; rebuild the APK');
+    assembled = assembleWithManifestPermissions(gradle, bundle ? ':app:bundleRelease' : ':app:assembleRelease', { names, mergedPermissions, bakes, analysis });
+    if (assembled === undefined) return undefined;
     if (assembled) graph.kept();
   } finally {
     graph.done();
@@ -1205,7 +1195,7 @@ function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, names, a
 
 /** Where to run the lock-writing command, through the app's launcher or this repository. */
 export function androidLockCommand(app) {
-  if (existsSync(resolve(app.dir, 'exact.mjs'))) return `in ${quote(app.dir)}: bun exact.mjs android --write-locks`;
+  if (existsSync(resolve(app.dir, 'exact.mjs'))) return `in ${quote(app.dir)}: ${APP_ANDROID_LOCK_COMMAND}`;
   // The name alone finds only `apps/<name>`; any other directory is named in EXACT_APP_DIR, said in words
   // because a shell and PowerShell assign a variable differently.
   const root = resolve(READER, '../..'), named = resolve(app.dir) === resolve(root, 'apps', app.name);
@@ -1242,12 +1232,13 @@ export function mavenLocksPresent(app, maven) {
 
 /** Gradle reads verification metadata only from its root project. A build or a lock report holds that
  * location until Gradle exits. The writer resolves cold so a fresh build can verify every download. */
-export function mavenGraph(app, writeLocks, maven, env) {
-  const placed = resolve(READER, 'gradle/verification-metadata.xml');
+export function mavenGraph(app, writeLocks, maven, env, repos = [], reader = READER) {
+  const placed = resolve(reader, 'gradle/verification-metadata.xml');
   if (!maven.length) return { args: [], env: {}, kept() {}, done() {} };
+  if (writeLocks && repos.length) console.error(mavenRepositoryProvenance(repos));
   const lock = resolve(app.dir, 'gradle.lockfile'), checksums = resolve(app.dir, 'gradle-verification.xml');
-  mkdirSync(resolve(READER, '.gradle'), { recursive: true });
-  const release = takeLock(resolve(READER, '.gradle/verification.lock'), { waitMs: Infinity });
+  mkdirSync(resolve(reader, '.gradle'), { recursive: true });
+  const release = takeLock(resolve(reader, '.gradle/verification.lock'), { waitMs: Infinity });
   let home;
   const done = () => {
     try { rmSync(placed, { force: true }); if (home) rmSync(home, { recursive: true, force: true }); }
@@ -1259,9 +1250,9 @@ export function mavenGraph(app, writeLocks, maven, env) {
     home = writeLocks ? coldGradleHome(env) : null;
   } catch (error) { done(); throw error; }
   return {
-    args: [`-Pmaven=${maven.join(',')}`, `-PmavenLock=${lock}`, `-PandroidLockCommand=${androidLockCommand(app)}`, ...(writeLocks ? ['--write-locks', '--write-verification-metadata', 'sha256'] : ['--dependency-verification=strict'])],
+    args: [`-Pmaven=${maven.join(',')}`, ...(repos.length ? [`-PmavenRepositories=${JSON.stringify(repos)}`] : []), `-PmavenLock=${lock}`, `-PandroidLockCommand=${androidLockCommand(app)}`, ...(writeLocks ? ['--write-locks', '--write-verification-metadata', 'sha256'] : ['--dependency-verification=strict'])],
     env: home ? { GRADLE_USER_HOME: home } : {},
-    kept() { if (writeLocks && existsSync(placed)) copyFileSync(placed, checksums); },
+    kept() { if (writeLocks && existsSync(placed)) writeFileSync(checksums, readFileSync(placed, 'utf8').replaceAll('\r\n', '\n')); },
     done,
   };
 }
@@ -1339,12 +1330,12 @@ export function extensionArgs(app, out, config, bound, firebase, development) {
   // The App Links `handle_links` claims (LLP 1038 D8), its https auth callbacks excluded.
   const links = androidLinkFilters(app.manifest, callbacks);
   for (const note of androidLinkNotes(app.manifest, links, { callbacks, signsIn: !!reach?.auth?.sessions || callbacks.some((c) => c.startsWith('https:')) })) console.warn(`${app.name}: ${note}`);
-  const fragment = withAuthCallbacks(withAppLinks(withProtocolHandlers(withMetaData(manifestFragment(bound, { appQueries: app.manifest?.host?.android?.queries, privacyPolicy: app.manifest?.privacy_policy ?? null }), [...configMetaData(config), ...(androidShareActivity(app.manifest?.share_target) ?? []), ...(notify ? CHANNELS_RECEIVER : [])]), app.manifest, !development), links), callbacks), fragmentFile = resolve(apkDirs(app).app, 'manifest-fragment.xml');
+  const fragment = withAuthCallbacks(withAppLinks(withProtocolHandlers(withMetaData(manifestFragment(bound, { appQueries: app.manifest?.host?.android?.queries, appRemoveProviders: app.manifest?.host?.android?.removeProviders, appCallbacks: app.manifest?.host?.android?.callbacks, applicationId: androidPackageId(app.manifest ?? { app }), privacyPolicy: app.manifest?.privacy_policy ?? null }), [...configMetaData(config), ...(androidShareActivity(app.manifest?.share_target) ?? []), ...(notify ? CHANNELS_RECEIVER : [])]), app.manifest, !development), links), callbacks), fragmentFile = resolve(apkDirs(app).app, 'manifest-fragment.xml');
   rmSync(fragmentFile, { force: true });
   if (fragment) { mkdirSync(dirname(fragmentFile), { recursive: true }); writeFileSync(fragmentFile, fragment); }
   return [...(bound.length ? [`-PextensionDirs=${[...bound.flatMap((b) => b.dirs), generated].join(',')}`] : []), ...(permissions.length ? [`-Ppermissions=${permissions.join(',')}`] : []),
     ...(car ? [`-PcarSourceDirs=${carOwner.dirs.join(',')}`, `-PcarMapTemplates=${declared.includes('androidx.car.app.MAP_TEMPLATES') ? 1 : 0}`, `-PcarDeclaration=${carOwner.mavenSource}`] : []), ...(fragment ? [`-PmanifestFragment=${fragmentFile}`] : []), ...(Object.keys(services).length ? [`-PforegroundServices=${JSON.stringify(services)}`] : []),
-    ...(features.length ? [`-PandroidFeatures=${features.join(',')}`] : [])];
+    ...(features.length ? [`-PandroidFeatures=${features.join(',')}`] : []), ...backupExcludeArgs(bound, app.manifest?.host?.android?.backupExclude, apkDirs(app).app), ...androidLocaleFilterArgs(app.manifest, reach)];
 }
 
 /** The `am start` arguments that launch the app `id`, following the dev loop at `url` when there is one (LLP 1122 D4):
@@ -1446,18 +1437,21 @@ if (import.meta.main && process.argv[2] === 'reverse') {
   if (url !== null && !['http:', 'https:'].includes(URL.parse(url ?? '')?.protocol)) throw new Error(`--url takes a dev loop's http(s) URL (bun exact.mjs web prints it), not ${url}`);
   if (bundle) process.env.EXACT_UPDATE_TRUST = 'production';
   const apkWanted = (bundle || args.includes('--apk')) && !args.includes('--headless');
+  if (args.includes('--split-bake') && !apkWanted) throw new Error('--split-bake needs an APK or App Bundle release build');
   if (args.includes('--abis') && !apkWanted) throw new Error('--abis takes an APK or bundle build, not --headless');
+  if (args.includes('--optimize') && !apkWanted) throw new Error('--optimize takes an APK or bundle build, not --headless');
   const abis = androidAbis(args.includes('--abis') ? args[args.indexOf('--abis') + 1] : undefined);
   const targets = abis.map(abi => ANDROID_ABIS[abi]);
-  // The pinned toolchain's targets: the app's workspace builds with it, and rustup in the app's own directory, which
-  // pins none, would answer for its default.
-  // Without rustup (a toolchain installed by hand) Cargo names a missing target itself.
+  // Check the pinned toolchain's targets; without rustup, Cargo reports a missing target itself.
   const rustup = spawnSync('rustup', ['target', 'list', '--installed', '--toolchain', PINNED_RUST], { encoding: 'utf8' });
   for (const target of targets) if (rustup.status === 0 && !rustup.stdout.split('\n').includes(target)) {
     console.error(`the pinned toolchain ${PINNED_RUST} has no ${target} target: rustup target add ${target} --toolchain ${PINNED_RUST}`);
     process.exit(1);
   }
   const app = resolveApp(name);
+  // A headless build makes the app's Linux host for the phone: an app with none is refused before anything compiles.
+  let hostBin;
+  if (!apkWanted) try { hostBin = linuxBin(app); } catch (error) { console.error(error.message); process.exit(1); }
   // A TypeScript app's library links the Android Hermes bundle: said before minutes of compiling, not at the link.
   const typescript = new Map(targets.map(target => [target, usesHermes(app, apkWanted ? 'android' : 'linux', target)]));
   for (const [target, needed] of typescript) if (needed && !androidHermesDir(process.env, undefined, target)) {
@@ -1474,8 +1468,8 @@ if (import.meta.main && process.argv[2] === 'reverse') {
   // An executable resolves every symbol at its link, so the headless host with Hermes links at the bundle's API level
   // when that is above `API`. The APK's library is a shared object, whose symbols the device resolves when it loads it.
   const linkApi = !apkWanted && typescript.get(targets[0]) ? Math.max(API, hermesApi(hermes) ?? API) : API;
-  // With what the bake watches named (`bakeWatchEnv`), as every baking build.
-  const env = { ...androidToolchainEnv(process.env, process.platform, linkApi, targets[0]), ...bakeWatchEnv(app), CARGO_TARGET_DIR: app.target };
+  // With what the bake watches named (`bakeWatchEnv`), and the same Bun/Cargo env (`developmentBuildEnv`) as Apple builds.
+  const env = { ...androidToolchainEnv(developmentBuildEnv(), process.platform, linkApi, targets[0]), ...bakeWatchEnv(app), CARGO_TARGET_DIR: app.target };
   if (apkWanted) {
     const trust = process.env.EXACT_UPDATE_TRUST ?? 'development', install = !bundle && !args.includes('--no-install') && (args.includes('--install') || args.includes('--run'));
     // What needs no compile to know is refused before it (LLP 1156.006.000 D8): a dependency the bake would miss after
@@ -1483,8 +1477,8 @@ if (import.meta.main && process.argv[2] === 'reverse') {
     const absent = missingDependencies(app.dir);
     if (absent.length) { console.error(`${app.name} depends on ${absent.join(', ')}, which ${absent.length > 1 ? 'are' : 'is'} not installed: run bun install`); process.exit(1); }
     if (install) try { androidDevice(); } catch (error) { if (!/^no Android device/.test(error.message)) { console.error(error.message); process.exit(1); } }
-    const started = Date.now();
-    const apk = buildApk(app, env, bundle || args.includes('--release') ? 'release' : HOST_DEV, args.includes('--write-locks'), bundle, abis);
+    const started = Date.now(), opt = args.indexOf('--optimize'), prod = androidProduction(app, opt >= 0 ? args[opt + 1] : undefined);
+    const apk = withSlotSync('native-build', { label: `${app.name} (android)`, worktree: app.dir }, () => buildApk(app, applyScaledBuildJobs(env).env, bundle || args.includes('--release') ? prod.profile : HOST_DEV, args.includes('--write-locks'), bundle, abis, args.includes('--split-bake')));
     if (!apk) process.exit(1);
     console.log(apk);
     // `--json`'s object once the install is done: `installed` names the device, or is null when none was ready.
@@ -1493,8 +1487,9 @@ if (import.meta.main && process.argv[2] === 'reverse') {
     if (!code && args.includes('--json')) reportBuilt({ path: apk, target: 'android', trust, ...(install ? { installed: serial } : {}) });
     process.exit(code);
   }
-  const [cmd, ...rest] = androidBuild(app);
-  const built = spawnSync(...androidCargo(cmd, rest, { cwd: app.workspace ?? app.dir, env, stdio: 'inherit' }));
-  if (built.status === 0) { recordBuiltSettings(androidBinary(app), app); console.log(androidBinary(app)); if (args.includes('--json')) reportBuilt({ path: androidBinary(app), target: 'android', trust: process.env.EXACT_UPDATE_TRUST ?? 'development' }); }
+  const [cmd, ...rest] = androidBuild(app, hostBin), binary = androidBinary(app, hostBin, false);
+  const built = withSlotSync('native-build', { label: `${app.name} (android-headless)`, worktree: app.dir }, () => spawnSync(...androidCargo(cmd, rest, { cwd: app.workspace ?? app.dir, env: applyScaledBuildJobs(env).env, stdio: 'inherit' })));
+  if (built.status === 0 && !existsSync(binary)) { console.error(`the Android build did not make ${binary}`); process.exit(1); }
+  if (built.status === 0) { recordBuiltSettings(binary, app); console.log(binary); if (args.includes('--json')) reportBuilt({ path: binary, target: 'android', trust: process.env.EXACT_UPDATE_TRUST ?? 'development' }); }
   process.exit(built.status ?? 1);
 }

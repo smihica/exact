@@ -60,9 +60,19 @@ pub(super) fn finish_data(
         buffered.fetch_sub(data.accounted, Ordering::AcqRel);
     }
     command_count.fetch_sub(1, Ordering::AcqRel);
-    let mut state = state.lock().expect("WebSocket sender poisoned");
-    state.queued_bytes = state.queued_bytes.saturating_sub(data.accounted);
-    state.queued_messages = state.queued_messages.saturating_sub(1);
+    let (cb, bytes, messages) = {
+        let mut state = state.lock().expect("WebSocket sender poisoned");
+        state.queued_bytes = state.queued_bytes.saturating_sub(data.accounted);
+        state.queued_messages = state.queued_messages.saturating_sub(1);
+        (
+            state.drain_cb.clone(),
+            state.queued_bytes,
+            state.queued_messages,
+        )
+    };
+    if let Some(cb) = cb {
+        cb(bytes, messages);
+    }
 }
 
 pub(super) fn latch_terminal(
@@ -598,6 +608,8 @@ pub(super) fn pump_loop(
     command_count: Arc<AtomicUsize>,
     state: Arc<Mutex<SendState>>,
     signal: AbortSignal,
+    network_reset: Arc<AtomicBool>,
+    _active_guard: ActiveSocketGuard,
     #[cfg(test)] writer_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
     #[cfg(test)] pump_observer: Option<Arc<PumpObserver>>,
 ) {
@@ -625,6 +637,11 @@ pub(super) fn pump_loop(
         let mut reschedule_read = false;
         if let Err(error) = signal.check() {
             fail_pump(&mut request, &requests, error, &state, &shutdown);
+            return;
+        }
+        if network_reset.load(Ordering::Acquire) {
+            publish_terminal(&mut request, &requests, Ok(abnormal_close()), &state);
+            let _ = shutdown.shutdown(Shutdown::Both);
             return;
         }
         if stall_deadline.is_some_and(|deadline| Instant::now() >= deadline) {

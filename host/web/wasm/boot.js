@@ -1,4 +1,4 @@
-import { host, loadAfterPaint, localAssetURL, agentMode, now, collections, followOffset, readOut, root, log, pageNative, loadPageNative, pieces, mutate, REPLACE_SETTLE_MS, waiting, encoder, writeIn, loadStage, focus, ask, presence, arrange, motion, views, retiredViews, followedScrolls, followScroll, pendingScrolls, lists, messageFrames, messageViews, controllers, forgettable, inflight, heldAsks, pageFacts, loadGpuIfNeeded, moduleCall, rustImports, dataImports, t0, agentKeepsStore, decoder, assetNamespace, documentsGlue, AGENT_ADMITTED, httpHelpers, track } from "../glue.js";
+import { host, loadAfterPaint, localAssetURL, agentMode, launchURL, now, collections, followOffset, readOut, root, log, pageNative, loadPageNative, pieces, mutate, REPLACE_SETTLE_MS, waiting, encoder, writeIn, loadStage, focus, ask, presence, arrange, motion, views, retiredViews, followedScrolls, followScroll, pendingScrolls, lists, messageFrames, messageViews, controllers, forgettable, inflight, heldAsks, pageFacts, loadGpuIfNeeded, moduleCall, rustImports, dataImports, t0, agentKeepsStore, decoder, assetNamespace, documentsGlue, AGENT_ADMITTED, httpHelpers, track } from "../glue.js";
 import { send, applyBatch, settleGeometry } from "./commit.js";
 import { navigation, shortcutKeyboard, launchLocation, launchVisits, reportTime, reportPlace, preferences, updateCode, orientationCode, foldBits, appRootFontSize, releaseAssets, afterPaint, grantOrigins, modalLayers, inertAncestor, editMenu } from "../navigation.js";
 import { setInputReady } from "./input.js";
@@ -78,7 +78,11 @@ export async function loadRust() {
     return;
   }
   loadOnce(host, "rustLoading", () => loadAfterPaint("./rust-glue.js", "createRustRuntime").then((create) => {
-    host.rustLoader = create(() => host.memory);
+    host.rustLoader = create(() => host.memory, {
+      agentSeed: () => dataImports.agent_seed(),
+      clockNow: () => now(),
+      clockEpoch: () => reportTime(now())[0],
+    });
   }));
   await host.rustLoading;
 }
@@ -348,6 +352,9 @@ async function bootNow(bytes, assets = host.devAssets, current = () => true, mod
   if (batch.error) {
     throw new Error(batch.error);
   }
+  // @ref LLP 1063 D6 — the window's size the layout moves are laid out at, which a run of the resize runner at another
+  // size changes (glue.js `resizeRunner`)
+  host.movesSize = `${innerWidth}x${innerHeight}`;
   if (host.wasm.exact_presence?.()) {
     presence.preload();
   }
@@ -369,6 +376,7 @@ async function bootNow(bytes, assets = host.devAssets, current = () => true, mod
   shaderCommit?.();
   // Tear down without yielding; ownership guards refuse retired views.
   host.incarnation += 1;
+  host.announcedKeyboard = 0;
   globalThis.exact.generation = host.incarnation;
   // A queued surface belongs to the plan that named it. The GPU device may
   // finish loading across a reload; no old surface request may join the new
@@ -512,6 +520,9 @@ async function bootNow(bytes, assets = host.devAssets, current = () => true, mod
   return performance.now() - t;
 }
 export async function main() {
+  if (agentMode && launchURL().searchParams.has("failFetch")) {
+    (await loadAfterPaint("./faults.js", "faults")).faultsJson();
+  }
   if (host.page) {
     const options = {
       root,
@@ -542,7 +553,7 @@ export async function main() {
     exact_js: { call: moduleCall },
     exact_rust: rustImports,
     exact_data: dataImports,
-    exact_clock: { now: () => performance.now() - t0 },
+    exact_clock: { now: () => now(), epoch: () => reportTime(now())[0] },
     exact_geometry: {
       shown: (view, first) => {
         if (first) {
@@ -753,6 +764,7 @@ export async function main() {
         track,
         documents: () => documentsGlue()
       });
+      if (host.hasDropTarget) host.inputHandlers.guardDrop?.(root.ownerDocument ?? globalThis.document);
     }).then(() => host.inputHandlers.arrive()).catch(console.error);
     // the stack as it stands, for the focus to follow (LLP 1115.000 D4.2)
     try {

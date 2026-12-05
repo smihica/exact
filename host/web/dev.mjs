@@ -22,18 +22,20 @@ import { currentGpuModules, gpuView } from '../../scripts/app-shells.mjs';
 import { injectedProfiles, gpuModules, shaderWatchRoots, rustPolicy, rebuildPolicy } from '../../scripts/app.mjs';
 import { HOST_DEV, webDist, cargoReproducibilityFlags, compilerPaths, developmentBuildEnv, developmentCandidate, devBinRun, pendingBuildInputs, resolveApp } from '../../scripts/app.mjs';
 import { developmentLinks } from '../apple/build.mjs';
-import { acceptsHTML, webRequestURL } from '../../scripts/origin.mjs';
+import { webRequestURL } from '../../scripts/origin.mjs';
 import { guardFlags } from '../../scripts/help.mjs';
 import { webPortRange } from '../../scripts/agent-launch.mjs';
-import { localInstaller } from './local-install.mjs';
+import { developmentOpenPage, localInstaller } from './local-install.mjs';
 import { attachDevControls, createLaunchGate, parseDevLaunchFlags } from './dev-keys.mjs';
-import { claimDevLoop, runBuildTree, startupBuilds, stopBuildTree } from './dev-startup.mjs';
+import { childTreeOptions, claimDevLoop, runBuildTree, startupBuilds, stopBuildTree } from './dev-startup.mjs';
 import { loopWebDist } from '../../scripts/web-build.mjs';
 import { designPath, frameOnlyByTool, formaServer } from '../../scripts/forma-server.mjs';
 import { pluginOnLoopback, remoteArgs } from '../../scripts/forma-remote.mjs'; import { openRemoteCanvas } from '../../scripts/forma-canvas.mjs';
 import { designDigest, patchDesign } from '../../scripts/forma-patch.mjs';
 import { relayChannel, serveCommands, serveReport, streamFrame } from '../../scripts/forma-builds.mjs';
-import { captureAssets, assetCards, alsoOnIPv6Loopback, freePort, listenDelay, applyShaderTreeChange, sendStaticBody, watchLauncher, applyStaticChange, applyStaticTreeChange, builtAppMatches, developmentOpenPage, readDevGenerationAsync, readStaticFileAsync, readWebRequest, readModuleFile, reflectShaderFiles, saveTrace, retainDevGeneration, shaderInterfaceDigests, syncStaticTree, watchStaticTrees, webContentType, webEnvelope, devGenerationDigest, MODULE_FILES, moduleCards } from './serve.mjs';
+import { captureAssets, assetCards, alsoOnIPv6Loopback, freePort, listenDelay, applyShaderTreeChange, sendStaticBody, watchLauncher, applyStaticChange, applyStaticTreeChange, builtAppMatches, readDevGenerationAsync, readStaticFileAsync, readWebRequest, readModuleFile, reflectShaderFiles, saveTrace, retainDevGeneration, shaderInterfaceDigests, syncStaticTree, watchStaticTrees, webContentType, webEnvelope, devGenerationDigest, MODULE_FILES, moduleCards } from './serve.mjs';
+import { sendDevBody } from './compression.mjs';
+import { sendNoFile } from './hosting-rule.mjs';
 import { fileURLToPath } from 'node:url';
 const argv = guardFlags('web', process.argv.slice(2)); // --help, or a flag it does not take, before anything starts
 const devFlags = parseDevLaunchFlags(argv);
@@ -168,19 +170,16 @@ function gameRuntimeInputs(inputs) {
     .filter(t => t.kind.some(k => ['lib','rlib','cdylib','proc-macro'].includes(k)) || (id !== root.id && t.kind.includes('custom-build')))
     .map(t => resolve(t.src_path))));
   const included = new Set(), found = new Set();
-  // Units in Cargo's build-dir: `build/<name>-<hash>/` beside `deps/`, or, in
-  // the new layout (the web toolchain's), `build/<name>/<hash>/` with the
-  // unit's files in `out/` and a script's stdout in `run/stdout`.
-  const subdirectories = (dir) => existsSync(dir) ? readdirSync(dir,{withFileTypes:true}).filter(e=>e.isDirectory()).map(e=>resolve(dir,e.name)) : [];
-  for (const profile of [resolve(app.target,'web'), resolve(app.target,'wasm32-unknown-unknown/web')]) {
-    const units = [{directory:resolve(profile,'deps'),output:null,name:''}];
-    for (const entry of subdirectories(resolve(profile,'build'))) {
-      const name = basename(entry), nested = subdirectories(entry).filter(d => /^[a-f0-9]+$/.test(basename(d)));
-      if (nested.length) for (const unit of nested) units.push({directory:resolve(unit,'out'),output:resolve(unit,'run/stdout'),name});
-      else units.push({directory:entry,output:resolve(entry,'output'),name:name.replace(/-[a-f0-9]+$/,'')});
-    }
+  const subdirectories = dir => existsSync(dir) ? readdirSync(dir,{withFileTypes:true}).filter(e=>e.isDirectory()).map(e=>e.name) : [];
+  const build = metadata.build_directory;
+  for (const profile of [resolve(build,'web'), resolve(build,'wasm32-unknown-unknown/web')]) {
+    const units = subdirectories(resolve(profile,'build')).flatMap(name => {
+      const pkg = resolve(profile,'build',name);
+      return subdirectories(pkg).filter(hash => /^[a-f0-9]{16}$/.test(hash))
+        .map(hash => ({directory:resolve(pkg,hash,'out'),output:resolve(pkg,hash,'run/stdout'),name}));
+    });
     for (const {directory,output,name} of units) if (existsSync(directory)) {
-      if (output && existsSync(output)) for (const id of runtime) {
+      if (existsSync(output)) for (const id of runtime) {
         const pkg=packages.get(id);
         if (id===root.id || name!==pkg.name) continue;
         for (const line of readFileSync(output,'utf8').split('\n')) {
@@ -189,7 +188,8 @@ function gameRuntimeInputs(inputs) {
           for (const path of inputs) if (within(watched, path)) included.add(path);
         }
       }
-      for (const file of readdirSync(directory)) {
+      // A script's run keeps its own files in `out/`: no rustc dep-info.
+      else for (const file of readdirSync(directory)) {
         if (!file.endsWith('.d')) continue;
         const paths = compilerPaths(readFileSync(resolve(directory,file),'utf8'),app.workspace);
         const roots = paths.filter(path=>sources.has(path));
@@ -556,7 +556,7 @@ function startCompiler() {
   // web crate without one bakes through the generic compiler.
   const web = JSON.parse(metadata.stdout).packages.find(p=>p.name===app.crate('web'));
   const devBin = web?.targets.find(t=>t.kind.includes('bin')&&(t.name==='dev'||t.name.endsWith('-dev')))?.name;
-  const run = devBinRun(app, devBin, buildEnv); dev = spawn('cargo', [...run.args, '--', source, plan], { cwd: run.cwd, env: run.env, stdio: ['pipe', 'pipe', 'inherit'], detached: true });
+  const run = devBinRun(app, devBin, buildEnv); dev = spawn('cargo', [...run.args, '--', source, plan], childTreeOptions({ cwd: run.cwd, env: run.env, stdio: ['pipe', 'pipe', 'inherit'] }));
   dev.stdin.on('error', () => {});
   const me = dev;
   console.log(`compiler pid ${dev.pid}`);
@@ -669,9 +669,9 @@ async function startModuleCompiler() {
   if (built.status !== 0) throw new Error('the module producer did not build');
   const scratch = resolve(app.target, 'module-dev');
   mkdirSync(scratch, { recursive: true });
-  const child = dev = spawn(resolve(app.target, HOST_DEV, 'exact-js-bake'), [app.dir, '--serve'], {
-    cwd: root, env: toolingEnv, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
-  });
+  const child = dev = spawn(resolve(app.target, HOST_DEV, 'exact-js-bake'), [app.dir, '--serve'], childTreeOptions({
+    cwd: root, env: toolingEnv, stdio: ['pipe', 'pipe', 'pipe'],
+  }));
   console.log(`compiler pid ${child.pid}`);
   let active = null, buffered = '', errors = '';
   const produce = () => {
@@ -843,7 +843,7 @@ function drainBuilds() {
     const files = [...new Set([...lastFailed, ...changed])]; lastFailed = new Set(); changed = new Set();
     if (app.manifest.game) {
       building = true; early?.phase('check', 'build');
-      const check = hostBuildChild = spawn(process.execPath, [resolve(root, 'game/app/shells.mjs'), app.dir, '--check'], {cwd:root, env:buildEnv, stdio:['ignore','pipe','pipe'], detached:true});
+      const check = hostBuildChild = spawn(process.execPath, [resolve(root, 'game/app/shells.mjs'), app.dir, '--check'], childTreeOptions({cwd:root, env:buildEnv, stdio:['ignore','pipe','pipe']}));
       let output = '';
       for (const stream of [check.stdout, check.stderr]) stream.on('data', bytes => { output += bytes; process.stdout.write(bytes); });
       check.on('exit', code => {
@@ -861,13 +861,13 @@ function drainBuilds() {
 }
 function produceRustNow() {
   if (!rustChild) {
-    const child=rustChild=spawn(process.execPath,[resolve(root,'scripts/rust.mjs'),app.name,'--serve'],{cwd:root,env:buildEnv,detached:true,stdio:['pipe','pipe','pipe']});
+    const child=rustChild=spawn(process.execPath,[resolve(root,'scripts/rust.mjs'),app.name,'--serve'],childTreeOptions({cwd:root,env:buildEnv,stdio:['pipe','pipe','pipe']}));
     let buffer='';
     const failed=error=>{
       if(rustChild!==child)return;
       rustChild=null;rustActive=false;clearInterval(rustHeartbeat);rustHeartbeat=null;
       console.error(error.message);push({error:error.message});
-      try{process.kill(-child.pid,'SIGTERM');}catch{}
+      killTree(child, 'SIGTERM');
       drainBuilds();
     };
     child.on('error',failed);
@@ -924,16 +924,16 @@ function startRustCompiler() {
 const rustWatchIgnores = name => skipped.test(name) || /(^|[\\/])\./.test(name)
   || /\.(ts|json|forma)$/.test(name) || gpuOnly([resolve(app.dir, name)])
   || assetTrees.some(([tree]) => resolve(app.dir,name) !== tree && within(tree, resolve(app.dir,name)));
+const killTree = (c, signal = 'SIGKILL') => { if (!c) return; if (process.platform === 'win32') void stopBuildTree(c); else try { process.kill(-c.pid, signal); } catch {} };
 const killCompiler = () => {
-  const gpuChild = gpuBuildChild; gpuBuildChild = null;
-  if (gpuChild) { try { process.kill(-gpuChild.pid, 'SIGKILL'); } catch {} }
+  const gpuChild = gpuBuildChild; gpuBuildChild = null; killTree(gpuChild);
   manualTypescript = null;
   rustSourceWatch?.close(); rustSourceWatch = null; rustOutputWatch?.close(); rustOutputWatch = null;
   clearInterval(rustHeartbeat); rustHeartbeat = null; rustActive = false;
-  const rust = rustChild; rustChild = null; if (rust) { try { process.kill(-rust.pid, 'SIGKILL'); } catch {} }
+  const rust = rustChild; rustChild = null; killTree(rust);
 
   moduleWatch?.close(); moduleWatch = null; clearImmediate(moduleTimer); moduleRun++;
-  const d = dev; dev = null; if (d) { try { process.kill(-d.pid, 'SIGKILL'); } catch {} }
+  const d = dev; dev = null; killTree(d);
   compilerDown?.close(); compilerDown = null;
   unasked();
   if (moduleStage) { rmSync(moduleStage, { recursive: true, force: true }); moduleStage = null; }
@@ -941,7 +941,8 @@ const killCompiler = () => {
 let controls = null;
 const stop = () => shutdown ??= (async () => {
   stopping = true; clearTimeout(timer);
-  const exits = [dev, rustChild, gpuBuildChild, hostBuildChild].map(stopBuildTree);
+  const owned = [dev, rustChild, gpuBuildChild, hostBuildChild]; dev = rustChild = gpuBuildChild = hostBuildChild = null;
+  const exits = owned.map(stopBuildTree);
   tuning?.close(); killCompiler();
   // The design server lets go of its lock before this exits.
   exits.push(forma?.close(), doors?.close(), controls?.stop());
@@ -1224,7 +1225,7 @@ function rebuildNow(files) {
   building = true; early?.phase('host', 'build');
   const t = Date.now();
   console.log(`rust: ${files.length} file${files.length === 1 ? '' : 's'} changed (${files.slice(0, 3).join(', ')}${files.length > 3 ? ', …' : ''}) — rebuilding the ${producersOnly ? "bake" : "wasm"}`);
-  const b = hostBuildChild = spawn(process.execPath, [resolve(root, 'host/web/build.mjs'), app.crate('web'), hostBuild], { cwd: root, env:buildEnv, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+  const b = hostBuildChild = spawn(process.execPath, [resolve(root, 'host/web/build.mjs'), app.crate('web'), hostBuild], childTreeOptions({ cwd: root, env:buildEnv, stdio: ['ignore', 'pipe', 'pipe'] }));
   let out = '';
   b.stdout.on('data', (d) => { out += d; });
   b.stderr.on('data', (d) => { out += d; process.stderr.write(d); });
@@ -1384,8 +1385,7 @@ const serve = async (req, res) => {
     }
     if (!retained) { res.writeHead(404, { 'cache-control': 'no-store' }); res.end(); return; }
     const { name, body } = retained;
-    res.writeHead(200, { 'content-type': name === 'exact.json' ? 'application/vnd.exact.envelope+json' : webContentType('/' + name), 'cache-control': 'no-store' });
-    res.end(req.method === 'HEAD' ? undefined : body);
+    sendDevBody(req, res, '/' + name, body, { 'content-type': name === 'exact.json' ? 'application/vnd.exact.envelope+json' : webContentType('/' + name) }, sendStaticBody);
     return;
   }
   // A plan's source map by its SHA-256, for a parent loop that was told the card (above).
@@ -1440,12 +1440,14 @@ const serve = async (req, res) => {
     res.writeHead(204); res.end();
     return;
   }
+  const file = url.pathname === '/' ? '/index.html' : url.pathname;
+  if (file === '/dev.js') { res.writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }); res.end(await bundleHostModule(root, 'dev.js')); return; }
+  // The module artifact as it is now, not as the last build copied it: a reload picks up an edit (LLP 1067 D5).
+  if (file.startsWith('/modules/') && app.modules.web) { const body = readModuleFile(app.modules.web, file); res.writeHead(body ? 200 : 404, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }); res.end(body); return; }
   // Negotiate the live envelope from current plan bytes (LLP 1023 D1–D2).
-  // Resolve files and extensionless locations first (LLP 1038 D7).
-  const { found, index } = await readWebRequest(dist, url.pathname, acceptsHTML(req.headers.accept) ? 'text/html' : '', current?.files.get('app.plan'));
-  const wantsEnvelope = url.pathname === '/exact.json'
-    || (index && (req.headers.accept ?? '').includes('application/vnd.exact.envelope+json'));
-  if (wantsEnvelope) {
+  const result = await readWebRequest(dist, url.pathname, req.headers.accept, { admittedPlan: current?.files.get('app.plan'), liveEnvelope: true });
+  const { found, index, status, envelope } = result;
+  if (url.pathname === '/exact.json' || envelope) {
     try {
       refreshNativePending();
       // A host may have been built after this loop's last generation. Keep
@@ -1459,19 +1461,15 @@ const serve = async (req, res) => {
     } catch { res.writeHead(404); res.end(); }
     return;
   }
-  const file = url.pathname === '/' ? '/index.html' : url.pathname;
-  if (file === '/dev.js') { res.writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }); res.end(await bundleHostModule(root, 'dev.js')); return; }
-  // The module artifact as it is now, not as the last build copied it: a reload picks up an edit (LLP 1067 D5).
-  if (file.startsWith('/modules/') && app.modules.web) { const body = readModuleFile(app.modules.web, file); res.writeHead(body ? 200 : 404, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }); res.end(body); return; }
   try {
-    if (!found) { res.writeHead(404); res.end(); return; }
+    if (!found) { await sendNoFile(req, res, url, result); return; }
     let body = found.body;
     // The page's first boot is the current generation, named here for
     // dev.js to fetch (LLP 1007 §6), never app.wasm's older baked plan.
     const first = current ? `<meta name="exact-dev-generation" content="${JSON.stringify(announcement()).replace(/[&"<>]/g, c => `&#${c.charCodeAt(0)};`)}">\n` : '';
     if (index) body = body.toString().replace('<script type="module" src="./glue.js"></script>', `${first}<script type="module" src="./glue.js"></script>\n<script type="module" src="./dev.js"></script>`);
     body = installer.page(found.route, body, access);
-    sendStaticBody(req, res, body, { 'content-type': webContentType(found.route), ...(index ? { vary: 'Accept' } : {}), 'cache-control': 'no-store' });
+    sendDevBody(req, res, found.route, body, { 'content-type': webContentType(found.route), ...(index ? { vary: 'Accept' } : {}) }, sendStaticBody, status);
   } catch { try { res.writeHead(404); res.end(); } catch { /* mid-write */ } }
 };
 const server = early?.server ?? createServer({ maxHeaderSize: 128 * 1024 }, serve);

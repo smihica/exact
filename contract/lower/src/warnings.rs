@@ -9,7 +9,7 @@
 
 use crate::controls::{guard_survives, ruled_out};
 use crate::tags::AttrTarget;
-use crate::LowerError;
+use crate::{var_tokens::FileTokens, LowerError};
 use contract_checking::{Checking, Structure, Visit};
 use contract_syntax::{
     Attr, BinOp, Binding, Binds, Expr, FnDecl, Span, Stmt, StyleDecl, TemplatePart, UnOp,
@@ -25,15 +25,21 @@ mod counts;
 mod fixed_beside;
 mod geometry;
 pub(crate) mod header_bar;
+mod header_face;
+mod header_rows;
 mod launch;
 pub(crate) mod line_height;
 mod miswiring;
 mod navigation_back;
 mod nested_header;
+mod owner_env;
 mod parts;
 mod roles;
+mod route_untitled;
 mod routeless_header;
 mod rows;
+mod safe_area_readers;
+mod safe_area_sides;
 mod screens;
 mod scroll_bound;
 mod select_after_push;
@@ -58,6 +64,7 @@ pub const MAX_WARNINGS: usize = 20;
 pub struct WarningSelection {
     limit: usize,
     accepted: BTreeMap<(u32, u32), String>,
+    omitted: std::cell::Cell<usize>,
 }
 
 impl WarningSelection {
@@ -79,7 +86,16 @@ impl WarningSelection {
                 }
             }
         }
-        Self { limit, accepted }
+        Self {
+            limit,
+            accepted,
+            omitted: std::cell::Cell::new(0),
+        }
+    }
+
+    /// The number of ranked warnings beyond the limit in the last collection.
+    pub fn omitted(&self) -> usize {
+        self.omitted.get()
     }
 
     pub(crate) fn accepts(&self, id: &str, span: Span) -> bool {
@@ -91,9 +107,19 @@ impl WarningSelection {
 
 /// Warnings from a checked file when analysis refused it.
 pub fn warnings(checked: &Checked<'_>, selection: &WarningSelection) -> Vec<LowerError> {
+    let lifted = crate::panels::lift_checked(checked, None);
+    let checked = lifted.as_ref().unwrap_or(checked);
     crate::control_roles::unlowered();
     crate::icons::clear(None);
-    with_text_styles(checked, &TextStyles::new(), true, Vec::new(), selection)
+    crate::theme::set_shown(crate::params::tokens(checked.file));
+    with_text_styles(
+        checked,
+        &FileTokens::new(checked.file),
+        &TextStyles::new(),
+        true,
+        Vec::new(),
+        selection,
+    )
 }
 
 pub(crate) use text_styles::{TextStyle, TextStyles};
@@ -156,6 +182,7 @@ fn warning_regions<'a>(
 
 pub(crate) fn with_text_styles(
     checked: &Checked<'_>,
+    var_tokens: &FileTokens<'_>,
     lowered: &TextStyles,
     refused: bool,
     mut out: Vec<LowerError>,
@@ -168,6 +195,13 @@ pub(crate) fn with_text_styles(
     let checking = contract_checking::Checking::new(checked);
     let checked_view = checking.expanded();
     let controlled = roles::controlled(&checked_view);
+    let targets = crate::icons::shipped();
+    // Back's history names the routes under the top of a stack, so an app whose stacks never hold two routes has none
+    let names_history = (targets.is_empty() || targets.iter().any(|t| t.name == "ios"))
+        && route_untitled::stacks_grow(checked.file.routes.as_ref());
+    // The unnamed routes, named once the walk has seen two pushed routes: a stack whose other routes are presented over
+    // it never shows Back's history
+    let (mut untitled, mut pushed, mut unnamed) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     crate::menu_rows::notes(&checked_view, &mut out);
     crate::symbols::tints(&root.view, checked.file, lowered, &mut out);
     let start = (false, None, Vec::new(), Vec::new());
@@ -175,25 +209,44 @@ pub(crate) fn with_text_styles(
         .structure()
         .walk_regions_with(start, warning_regions);
     let (mut seen, mut platform) = (BTreeSet::new(), Vec::new());
-    let mut seen_buttons = BTreeSet::new();
+    let (mut seen_buttons, mut seen_symbols) = (BTreeSet::new(), BTreeSet::new());
+    let mut owned = BTreeSet::new();
     let mut seen_alert_font = BTreeSet::new();
     let mut role_cache = crate::alert_role::RoleCache::default();
-    let (var_tokens, mut undeclared) =
-        (crate::var_tokens::FileTokens::new(checked.file), Vec::new());
+    let mut undeclared = Vec::new();
     for (visit, (in_root, back, guards, view_bindings)) in visits {
         if let Some((tag, positional, attrs)) = visit.element() {
             // @ref LLP 1123 D5 — an argument's `var()` that only its fallback answers, where a row reads it.
-            crate::var_tokens::carried_undeclared(attrs, &var_tokens, &mut undeclared);
+            crate::var_tokens::carried_undeclared(attrs, var_tokens, &mut undeclared);
             // A component used twice is inlined twice: one line for its source.
             let span = visit.span();
-            let fresh = seen.insert((span.source_id, span.line, span.col, span.end_col));
-            // @ref LLP 1116.007 D3.1 — a symbol by another spelling than its role.
-            if let (true, "image", Some(source)) = (fresh, tag, positional.first()) {
-                out.extend(crate::symbols::image_source(
-                    source,
-                    &mut platform,
-                    selection,
-                ));
+            let at = (span.source_id, span.line, span.col, span.end_col);
+            let fresh = seen.insert(at);
+            // @ref LLP 1116.007 D3.1 — a symbol by another spelling than its role, said once for each literal source
+            // at its own place in a site, so an acceptance there reaches no other. A row's disclosure is drawn as its
+            // role whatever its spelling (LLP 1084.000 D1), so a marked use raises only the alias warning and leaves a
+            // source that has none to an unmarked use
+            if let ("image", Some(source)) = (tag, positional.first()) {
+                let marked =
+                    crate::disclosure::row_disclosure(span, visit.instance().unwrap_or_default())
+                        .is_some();
+                for (text, literal) in crate::symbols::diagnosed(source) {
+                    let place = literal.span();
+                    let key = (
+                        at,
+                        (place.source_id, place.line, place.col, place.end_col),
+                        text,
+                    );
+                    if seen_symbols.contains(&key) {
+                        continue;
+                    }
+                    let said =
+                        crate::symbols::image_source(&literal, &mut platform, selection, !marked);
+                    if !marked || !said.is_empty() {
+                        seen_symbols.insert(key);
+                    }
+                    out.extend(said);
+                }
             }
             // A later inline may be the first to produce a button warning.
             out.extend(
@@ -256,19 +309,51 @@ pub(crate) fn with_text_styles(
             let route = in_root && keyed && !has(attrs, "navigationBack");
             // A route that says it has no bar (LLP 1115.000 D5.2) draws its header as written.
             let no_bar = literal(attrs, "navigationBar") == Some("none");
+            let headers = if route && !no_bar {
+                header_bar::route_headers(visit.regions()[0], &checked.file.styles)
+            } else {
+                Vec::new()
+            };
             if route && !no_bar {
-                header_bar::route_header(visit.regions()[0], &mut out);
+                header_bar::route_header(&headers, back, lowered, &mut out);
+                route_untitled::head_before_header(visit.regions()[0], &mut out);
                 nested_header::nested_header(visit.regions()[0], &mut out);
                 fixed_beside::fixed_beside(visit, &mut out);
             }
             if let (true, Some(name)) = (route, back) {
                 drawn_back(attrs, visit.regions()[0], name, &mut out);
             }
+            if route {
+                // The not-found screen the compiler writes (LLP 1116.009 D2), at the routes' own span, shows for a
+                // visit no author pushes
+                let written = checked.file.routes.as_ref().is_some_and(|r| r.span == span);
+                if names_history && !written && !route_untitled::presented(attrs) {
+                    pushed.insert(span);
+                    if route_untitled::unnamed(visit, no_bar, &headers) && untitled.insert(span) {
+                        unnamed.push(route_untitled::warning(span));
+                    }
+                }
+                owner_env::env_in_owner(
+                    visit,
+                    no_bar,
+                    &headers,
+                    &checked.file.styles,
+                    &mut owned,
+                    &mut out,
+                );
+            }
+            // @ref LLP 1123 D4 — a side's clearance turned off, and its inset read nowhere.
+            if fresh && has(attrs, "-exact-safe-area") {
+                safe_area_sides::unpadded(visit, &checked.file.styles, &mut out);
+            }
             if literal(attrs, "role") == Some("tablist") {
                 tabs::single_tab(visit, &mut out);
                 tabs::search_tab(visit, &mut out);
             }
         }
+    }
+    if pushed.len() > 1 {
+        out.extend(unnamed);
     }
     out.extend(crate::var_tokens::undeclared_warning(&undeclared));
     (checked.file.styles.iter()).for_each(|s| line_height::multiplier(&s.attrs, &mut out));
@@ -311,6 +396,7 @@ pub(crate) fn with_text_styles(
     border::check(&checked_view, &checked.file.styles, lowered, &mut out);
     width::text_px_width(&checked_view, &checked.file.styles, lowered, &mut out);
     svg::use_foreign_object(&checked_view, &mut out);
+    safe_area_readers::check(&checked_view, &checked.file.styles, &mut out);
     out.extend(crate::icons::warnings());
     out.extend(
         contract_analyze::warnings(checked)
@@ -335,7 +421,10 @@ pub(crate) fn with_text_styles(
     }
     let unaccepted = |w: &LowerError| !selection.accepts(w.id, w.span);
     out.retain(unaccepted);
+    out.retain(crate::theme::first_shown());
+    let ranked = out.len();
     crate::warning_rank::keep_first(&mut out, selection.limit);
+    selection.omitted.set(ranked - out.len());
     crate::control_roles::unreachable(&checked_view, &checked.file.styles, &mut platform);
     crate::style_hosts::undrawn(&checked_view, &checked.file.styles, &mut platform);
     out.extend(platform.into_iter().filter(unaccepted));

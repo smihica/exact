@@ -71,11 +71,16 @@ abstract class ExactExtension(val context: ExtensionContext) {
     /**
      * Picture [source] of the interface's `img` scheme (`photos:<id>`, LLP 1133.019 D2, D11 item 1) for a box of
      * [width] by [height] device pixels at `object-fit` [fit], once the runner admitted it: [reply] once, from any
-     * thread, with the picture upright and no larger than the box needs, or null and an error code (`NotFoundError`),
-     * which empties the box. [owned]: admitted as the app's own item alone (D6), drawn only where the platform says it
-     * is.
+     * thread, with the picture upright and no larger than the box needs, null and an error code (`NotFoundError`) on
+     * permanent failure (which empties the box), or `(null, null)` on a retryable provider-side cancellation while
+     * [cancel] is still live. [owned]: admitted as the app's own item alone (D6), drawn only where the platform says it
+     * is. [cancel] is retired immediately when the host hides, replaces, or revokes the picture before it finishes
+     * (LLP 1145 D5); implementations check [PictureCancellation.isCanceled] before entering queued work, wrap cancellable
+     * platform calls in [PictureCancellation.whenSignal] (or [PictureCancellation.withSignal] / [PictureCancellation.acquireSignal]
+     * on dedicated worker threads), and register callbacks via [PictureCancellation.onCancel].
      */
-    open fun picture(source: String, width: Int, height: Int, fit: String, owned: Boolean, reply: (android.graphics.Bitmap?, String?) -> Unit) =
+    open fun picture(source: String, width: Int, height: Int, fit: String, owned: Boolean,
+                     cancel: PictureCancellation, reply: (android.graphics.Bitmap?, String?) -> Unit) =
         reply(null, "NotSupportedError")
 
     /** The state the runner holds of each permission this extension's interfaces declare, by name, told with
@@ -295,9 +300,10 @@ class ExtensionContext internal constructor(
     val audioFocus: AudioFocus get() = AudioFocus
 
     /** Where an admitted `app:/` path names (LLP 1133.009 D10 item 4): the app's own directories, a drive's scratch tree
-     * under the agent. Admission checked the path against the calling source's grants. Each of the three answers null
-     * where a part of the path is a symbolic link, and is reached through none when it answers; nothing inside a
-     * directory is checked, so a module empties one with [Files.removeTree], never [java.io.File.deleteRecursively]. */
+     * under the agent. Admission checked the path against the calling source's grants. Answers null where any part of
+     * the path is a symbolic link. Writers and directory removals must use the descriptor-relative helpers
+     * ([openWriteDescriptor], [openWrite], [write], [openParent], [replaceDirectory], [removeTree]) rather than opening
+     * the returned path. */
     private fun place(path: String): java.io.File? = try { Native.appFile(path)?.let { java.io.File(it) } } catch (e: UnsatisfiedLinkError) { null }
 
     /** A file for the module to write ([place]): a regular file, or nothing there yet; null for a directory. */
@@ -308,6 +314,48 @@ class ExtensionContext internal constructor(
 
     /** A directory for the module to fill or empty ([place]): a directory, or nothing there yet; null for a file. */
     fun directory(path: String): java.io.File? = place(path)?.takeUnless { it.isFile }
+
+    /** Open an admitted `app:/` regular file for reading relative to its app root, through no symbolic link. */
+    fun openRead(path: String): android.os.ParcelFileDescriptor? =
+        try { Native.openApp(path) } catch (_: UnsatisfiedLinkError) { null }
+
+    /** Open an admitted `app:/` regular file for writing (creating missing directories via `mkdirat` + `openat`),
+     * refusing symbolic links at any component. */
+    fun openWriteDescriptor(path: String, append: Boolean = false, readWrite: Boolean = false): android.os.ParcelFileDescriptor? {
+        val mode = when {
+            readWrite -> AppFiles.READ_WRITE_TRUNCATE
+            append -> AppFiles.WRITE_APPEND
+            else -> AppFiles.WRITE_TRUNCATE
+        }
+        return try { Native.openAppWrite(path, mode) } catch (_: UnsatisfiedLinkError) { null }
+    }
+
+    /** Open an admitted `app:/` regular file as an [java.io.OutputStream], refusing symbolic links at any component. */
+    fun openWrite(path: String, append: Boolean = false): java.io.OutputStream =
+        openWriteDescriptor(path, append = append)?.let(android.os.ParcelFileDescriptor::AutoCloseOutputStream)
+            ?: throw java.io.IOException("cannot open $path for writing")
+
+    /** Write or append [bytes] to an admitted `app:/` regular file through [openWrite]. */
+    fun write(path: String, bytes: ByteArray, append: Boolean = false) =
+        openWrite(path, append).use { it.write(bytes) }
+
+    /** Open an admitted `app:/` directory descriptor (creating missing directories when [create] is true), refusing
+     * symbolic links at the root or any descendant. */
+    fun openDirectory(path: String, create: Boolean = true): AppDirectory? =
+        try { Native.openAppDir(path, create = create, replace = false) } catch (_: UnsatisfiedLinkError) { null }
+
+    /** Open the parent [AppDirectory] and leaf name of an admitted `app:/` file path. */
+    fun openParent(path: String, create: Boolean = true): Pair<AppDirectory, String>? =
+        AppFiles.openParent(path, create)
+
+    /** Empty and recreate an admitted `app:/` directory (never a root itself) without following symbolic links, and
+     * return its held descriptor for subsequent relative opens. */
+    fun replaceDirectory(path: String): AppDirectory? =
+        try { Native.openAppDir(path, create = true, replace = true) } catch (_: UnsatisfiedLinkError) { null }
+
+    /** Remove a file, symlink, or directory tree beneath an `app:/` root without following links. */
+    fun removeTree(path: String): Boolean =
+        try { Native.removeAppTree(path) } catch (_: UnsatisfiedLinkError) { false }
 
     /** A content URI for the file an admitted `app:/` path names, which an intent may carry with a read grant
      * (`FLAG_GRANT_READ_URI_PERMISSION`), or null when it names none ([Files], LLP 1133.024 D22 item 2). */
@@ -360,6 +408,11 @@ class ExtensionContext internal constructor(
 
     /** The readers of [topic] are asked again (LLP 1016.002). */
     fun changed(topic: String) = Exact.changed(topic)
+
+    /** Hold or release warm over-the-air replacements while this package owns a live session (LLP 1030.003 D5). */
+    fun holdReplacement(held: Boolean, key: String) {
+        try { Native.holdReplacement("$name:$key", held) } catch (_: UnsatisfiedLinkError) {}
+    }
 
     /**
      * Raise the interface's event [event] with [args] (LLP 1133.004 D6): delivered in order, once, with the device's
@@ -694,6 +747,53 @@ internal object Extensions {
     private val roster: Map<String, (ExtensionContext) -> ExactExtension> get() = written?.extensions ?: emptyMap()
     fun config(name: String): JSONObject = written?.config?.get(name)?.let { JSONObject(it) } ?: JSONObject()
     private val made = HashMap<String, ExactExtension>()
+    /** Picture request ids retired by the owner thread before main-thread dispatch (LLP 1145 D5). */
+    private val retiredPictures = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+    /** In-flight picture requests on main or provider executors, retired immediately and signalled off-thread. */
+    private val inFlightPictures = java.util.concurrent.ConcurrentHashMap<Int, PictureCancellation>()
+
+    /** Record picture cancellations on the owner thread as soon as [Native.requests] drains them,
+     * so queued work sees [PictureCancellation.isCanceled] immediately while platform signals and
+     * extension callbacks run on isolated off-thread executors without re-entering a borrowed host. */
+    fun notePictureCancellations(words: IntArray) {
+        var i = 0
+        while (i + 3 <= words.size) {
+            val kind = words[i]; val body = i + 3
+            i = body + words[i + 2]
+            if (i > words.size) return
+            if (kind != Requests.CANCEL_PICTURE || i <= body) continue
+            val target = words[body]
+            if (target == 0) continue
+            retiredPictures[target] = true
+            inFlightPictures.remove(target)?.let(PictureCancels::retire)
+        }
+    }
+
+    internal fun finishPictureCancel(target: Int) {
+        if (target == 0) return
+        retiredPictures.remove(target)
+        inFlightPictures.remove(target)?.let(PictureCancels::retire)
+        PictureCancels.pumpIfPending()
+    }
+
+    /** Unregister an answered or refused picture request once its reply reaches the host thread;
+     * returns true if the request was still registered (not already retired by the host). */
+    internal fun finishPictureDelivery(id: Int): Boolean = inFlightPictures.remove(id) != null
+
+    internal fun hasInFlightPictureForTests(id: Int): Boolean = inFlightPictures.containsKey(id)
+
+    internal fun flushPictureCancelsForTests(timeoutMs: Long = 5_000L) = PictureCancels.flushForTests(timeoutMs)
+
+    internal fun clearPictureStateForTests() {
+        retiredPictures.clear()
+        val active = inFlightPictures.values.toList()
+        inFlightPictures.clear()
+        for (cancel in active) PictureCancels.retire(cancel)
+    }
+
+    internal fun installForTests(name: String, extension: ExactExtension?) {
+        if (extension == null) made.remove(name) else made[name] = extension
+    }
     /** The one session's track table. */
     val tracks = Tracks()
     var credentials = CredentialSheets()
@@ -816,11 +916,61 @@ internal object Extensions {
                     }
                     val width = pixels("width") ?: return refuse()
                     val height = pixels("height") ?: return refuse()
-                    extension.picture(source, width, height, request.optString("fit", "fill"), request.optBoolean("owned")) { bitmap, error ->
-                        if (answered.compareAndSet(false, true)) {
-                            val pixels = bitmap?.let(::software)
-                            Exact.picture(id, pixels, if (pixels == null) error ?: "UnknownError" else null)
+                    if (retiredPictures.remove(id) != null) return
+                    val cancel = PictureCancellation()
+                    // Single atomic claim for reply / retryable cancellation: losing peers never
+                    // unregister the winning delivery's `inFlightPictures[id]` handle.
+                    fun claimOutcome(): Boolean {
+                        cancel.settle()
+                        if (!answered.compareAndSet(false, true)) return false
+                        if (cancel.isCanceled) {
+                            inFlightPictures.remove(id, cancel)
+                            return false
                         }
+                        return true
+                    }
+                    fun handlePictureFailure(e: Throwable) {
+                        if (e is android.os.OperationCanceledException) {
+                            if (claimOutcome()) Exact.answer(id, null)
+                            return
+                        }
+                        if (!answered.compareAndSet(false, true)) {
+                            if (e !is Exception) throw e
+                            return
+                        }
+                        val alreadyRetired = cancel.isCanceled
+                        PictureCancels.retire(cancel)
+                        inFlightPictures.remove(id, cancel)
+                        if (e !is Exception) throw e
+                        if (!alreadyRetired) {
+                            Log.e("exact", "extension call $id: $e")
+                            Exact.refuseModule(id, "Error", e.message)
+                        }
+                    }
+                    cancel.onDeferredFailure = ::handlePictureFailure
+                    inFlightPictures[id] = cancel
+                    if (retiredPictures.remove(id) != null) {
+                        inFlightPictures.remove(id, cancel)
+                        PictureCancels.retire(cancel)
+                        return
+                    }
+                    try {
+                        extension.picture(source, width, height, request.optString("fit", "fill"), request.optBoolean("owned"), cancel) { bitmap, error ->
+                            if (!claimOutcome()) return@picture
+                            if (bitmap == null && error == null) {
+                                Exact.answer(id, null)
+                            } else {
+                                val pixels = try {
+                                    bitmap?.let(::software)
+                                } catch (e: Throwable) {
+                                    inFlightPictures.remove(id, cancel)
+                                    throw e
+                                }
+                                Exact.picture(id, pixels, if (pixels == null) error ?: "UnknownError" else null)
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        handlePictureFailure(e)
                     }
                 }
                 !released.isNullOrEmpty() -> {

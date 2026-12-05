@@ -14,6 +14,10 @@ import XCTest
 /// clearance (D4), so the scroller's first box reaches under the bar. And
 /// over `scripts/fixtures/bar-control.contract`, a box between the bar and
 /// the scroller is content: the scroller gets no inset for it.
+/// And over `scripts/fixtures/root-overlay.contract`, a box over the routes
+/// covers the screen and pads its rows by the insets it reads.
+/// And over `host/apple/tests/fixtures/route-own-inset.contract`, a route its
+/// own side inset places.
 final class LocalInsetsIOSTests: XCTestCase {
     private var window: UIWindow?
     private var sessions: [ExactSession] = []
@@ -33,8 +37,8 @@ final class LocalInsetsIOSTests: XCTestCase {
     }
 
     /// The fixture in a window of the test host's scene, the screen's size.
-    private func fixture(_ scene: UIWindowScene, _ key: String = "BAR_INSETS") throws -> (ExactSession, ExactView) {
-        let session = ExactApp.shared.makeSession(label: "bar-insets")
+    private func fixture(_ scene: UIWindowScene, _ key: String = "BAR_INSETS", ownerLayout: Bool = false) throws -> (ExactSession, ExactView) {
+        let session = ExactApp.shared.makeSession(label: "bar-insets", ownerLayout: ownerLayout)
         sessions.append(session)
         let view = ExactView(session: session)
         let host = UIViewController()
@@ -108,6 +112,118 @@ final class LocalInsetsIOSTests: XCTestCase {
         let probe = try XCTUnwrap(node(session, "root-probe"))
         XCTAssertEqual(probe.bounds.height, view.safeAreaInsets.top, accuracy: 0.5, "outside every route, the screen's top inset, though env() is 0")
         XCTAssertEqual(session.presenter.insets.top, 0, "env() stays the document's")
+    }
+
+    /// Under the owner layout a route placed by its own left inset (`left="var(--exact-safe-area-inset-left)"`,
+    /// `host/apple/tests/fixtures/route-own-inset.contract`) is set in by a side band once: its content root starts
+    /// past the band (LLP 1123 D3), where the route's inset reads 0, so the card in its padded column starts at the
+    /// band's width plus the padding. On the default layout moving the route past the band takes away the inset that
+    /// moved it, and the route does not settle.
+    func testUnderTheOwnerLayoutARoutePlacedByItsOwnSideInsetIsSetInByTheBandOnce() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "the bars and the safe area are a scene window's") }
+        let (session, view) = try fixture(scene, "ROUTE_OWN_INSET", ownerLayout: true)
+        let navigation = session.presenter.navigationHost, agent = Agent(session: session)
+        waitFor("the route shows") { self.node(session, "card") != nil }
+        let route = try XCTUnwrap(node(session, "route")), card = try XCTUnwrap(node(session, "card"))
+        // A side band, as a landscape iPhone's, past any the device has
+        let band = view.safeAreaInsets.left + 62
+        try XCTUnwrap(window?.rootViewController).additionalSafeAreaInsets.left = 62
+        func facts() -> String {
+            "route=\(onScreen(route)), card=\(onScreen(card)), safe=\(view.safeAreaInsets), local=\(String(describing: navigation.localInsets.wanted[route.id]))"
+        }
+        func rests() -> Bool {
+            abs(view.safeAreaInsets.left - band) < 0.5 && abs(onScreen(route).minX - band) < 0.5 && abs(onScreen(card).minX - band - 16) < 0.5
+                && navigation.localInsets.wanted[route.id]?[3] == 0 && !navigation.coversAnswerOwed && session.isIdle && !agent.nativeInFlight()
+        }
+        waitFor("the route rests past the band, where it reads no left inset, its card 16 points in", facts: facts) { rests() }
+        // A measure taken at rest moves nothing
+        navigation.reportCovers()
+        waitFor("the measure is answered", facts: facts) { session.isIdle && !navigation.coversAnswerOwed }
+        XCTAssertTrue(rests(), "the route stays where it rested. \(facts())")
+    }
+
+    func testABoxOverTheRoutesCoversTheScreenAndPadsItsRows() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "the overlay needs a screen-sized window") }
+        _ = try rootOverlay(in: scene, ownerLayout: false)
+    }
+
+    func testABoxOverTheRoutesCoversTheScreenAndPadsItsRowsUnderTheOwnerLayout() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "the overlay needs a screen-sized window") }
+        _ = try rootOverlay(in: scene, ownerLayout: true)
+    }
+
+    func testATouchPressesTheFirstRowOfABoxOverTheRoutes() throws {
+        guard ProcessInfo.processInfo.environment["EXACT_TOUCH_PORT"] != nil else {
+            throw missing("touch", "iOS keeps a touch on the status bar from the app, which the window's hit test does not show")
+        }
+        try touchFirstRow(ownerLayout: false)
+    }
+
+    func testATouchPressesTheFirstRowOfABoxOverTheRoutesUnderTheOwnerLayout() throws {
+        guard ProcessInfo.processInfo.environment["EXACT_TOUCH_PORT"] != nil else {
+            throw missing("touch", "iOS keeps a touch on the status bar from the app, which the window's hit test does not show")
+        }
+        try touchFirstRow(ownerLayout: true)
+    }
+
+    private func touchFirstRow(ownerLayout: Bool) throws {
+        let touch = try TouchRunner(self)
+        defer { touch.connection.cancel() }
+        let (session, first) = try rootOverlay(in: try XCTUnwrap(hostedWindowScene()), ownerLayout: ownerLayout)
+        let window = try XCTUnwrap(window), taps = try XCTUnwrap(node(session, "taps"))
+        waitFor("the window is in front") { Agent.frontRefusal(window) == nil }
+        CATransaction.flush()
+        waitForMainQueue()
+        XCTAssertEqual(taps.drawnContent, "0")
+        var request = try TouchRunner.aim(first.convert(CGPoint(x: first.bounds.midX, y: first.bounds.midY), to: window), in: window)
+        request["op"] = "tap"
+        XCTAssertEqual(try touch.ask(request)["done"] as? Bool, true)
+        waitFor("the touch pressed the first row") { taps.drawnContent == "1" }
+    }
+
+    /// The fixture at rest, its boxes over the routes checked; the padded box's first row.
+    private func rootOverlay(in scene: UIWindowScene, ownerLayout: Bool) throws -> (ExactSession, NodeView) {
+        let (session, view) = try fixture(scene, "ROOT_OVERLAY", ownerLayout: ownerLayout)
+        let window = try XCTUnwrap(window)
+        guard window.safeAreaInsets.top > 0 else {
+            throw XCTSkip("no status bar above the box to clear: the iPhone Duo's is in a side column")
+        }
+        let navigation = session.presenter.navigationHost
+        func facts() -> String {
+            let overlay = node(session, "overlay").map(onScreen)
+            let first = node(session, "first").map(onScreen)
+            let last = node(session, "last").map(onScreen)
+            let bare = node(session, "bare-row").map(onScreen)
+            return "overlay=\(String(describing: overlay)), first=\(String(describing: first)), last=\(String(describing: last)), "
+                + "bare=\(String(describing: bare)), safe=\(view.safeAreaInsets), local=\(String(describing: navigation.localInsets.wanted[nil]))"
+        }
+        waitFor("the route shows under its bar, the covers are answered and the box's first row starts below the status bar", facts: facts) {
+            guard let route = node(session, "route"), let controller = navigation.controllers[route.id],
+                  controller.viewIfLoaded?.window === window, let first = node(session, "first"),
+                  first.window === window else { return false }
+            return !navigation.inTransition && !navigation.coversAnswerOwed && view.safeAreaInsets.top > 0
+                && controller.view.safeAreaInsets.top > view.safeAreaInsets.top && abs(onScreen(first).minY - view.safeAreaInsets.top) <= 0.5
+        }
+
+        let safeArea = view.safeAreaInsets
+        let measured = facts()
+        XCTAssertEqual(session.presenter.insets.top, 0, accuracy: 0.5, "env() stays the document's. \(measured)")
+        for box in ["overlay", "bare"] {
+            let frame = onScreen(try XCTUnwrap(node(session, box), measured))
+            XCTAssertEqual(frame.minX, window.bounds.minX, accuracy: 0.5, "\(box). \(measured)")
+            XCTAssertEqual(frame.minY, window.bounds.minY, accuracy: 0.5, "\(box). \(measured)")
+            XCTAssertEqual(frame.width, window.bounds.width, accuracy: 0.5, "\(box). \(measured)")
+            XCTAssertEqual(frame.height, window.bounds.height, accuracy: 0.5, "\(box). \(measured)")
+        }
+        let first = try XCTUnwrap(node(session, "first"), measured)
+        let last = try XCTUnwrap(node(session, "last"), measured)
+        XCTAssertEqual(onScreen(first).minY, safeArea.top, accuracy: 0.5, measured)
+        XCTAssertEqual(onScreen(last).maxY, window.bounds.height - safeArea.bottom, accuracy: 0.5, measured)
+        XCTAssertEqual(onScreen(try XCTUnwrap(node(session, "bare-row"), measured)).minY, 0, accuracy: 0.5, "a box that pads nothing is cleared of nothing. \(measured)")
+        let centre = first.convert(CGPoint(x: first.bounds.midX, y: first.bounds.midY), to: window)
+        let hit = try XCTUnwrap(window.hitTest(centre, with: nil), measured)
+        XCTAssertTrue(hit === first || hit.isDescendant(of: first), "the first row is over the navigation container. \(measured)")
+        return (session, first)
     }
 
     func testASheetsContentReadsTheSheetsInsets() throws {

@@ -79,15 +79,38 @@ async function map(id: string, e: Event, socket?: Socket): Promise<string> {
 }
 
 function feed(id: string): unknown {
+  if (id === "sync-detached") {
+    return fetch("wss://mapper.test/" + id, {
+      exactStream: (e: Event) => {
+        if (e.type === "open") return "open";
+        if (e.data === "drain") return Promise.resolve("drained");
+        if (e.data === "read") return log.join(" ");
+        (async () => {
+          for (let i = 0; i < 3; i++) {
+            try { await scheduler.yield(); log.push("ok" + i); }
+            catch (err) { log.push("err:" + (err as Error).name); }
+          }
+        })();
+        return "sync";
+      },
+    } as RequestInit);
+  }
   return fetch("wss://mapper.test/" + id, { exactStream: (e: Event, socket?: Socket) => map(id, e, socket) } as RequestInit);
 }
 
 (globalThis as any).exact = {
   abi: 1,
   appId: "test.mapper",
-  grants: "net.websocket wss://mapper.test\n",
+  grants: "net.websocket wss://mapper.test\nnet.fetch https://mapper.test\n",
   answer(source: string, args: unknown[]) {
     if (source === "feed") return feed(String(args[0]));
+    if (source === "sent") {
+      const [key, seq] = args;
+      return fetch("https://mapper.test/upload", {
+        method: "POST", body: "x", exactUploadProgress: true,
+        exactStream: (e: Event) => e.type + " " + key + " " + seq,
+      } as RequestInit);
+    }
     throw new Error("unknown source " + source);
   },
 };

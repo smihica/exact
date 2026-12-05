@@ -1,4 +1,5 @@
 use super::{compatibility_id_inner, Compat};
+use crate::host::ContractSources;
 use contract::Manifest;
 use std::path::Path;
 
@@ -113,16 +114,27 @@ pub(crate) struct Sources<'a> {
     pub(super) entries: Option<&'a std::collections::BTreeMap<String, contract::snapshot::Entry>>,
     pub(super) module: Option<&'a serde_json::Value>,
     pub(super) settings: Option<&'a serde_json::Value>,
-    pub(super) compiled: Option<(&'a exact_plan::Plan, Option<&'a contract::SourceMap>)>,
+    pub(super) compiled: Option<Compiled<'a>>,
+}
+
+pub(crate) struct Compiled<'a> {
+    pub plan: &'a exact_plan::Plan,
+    pub map: Option<&'a contract::SourceMap>,
+    pub contract_sources: ContractSources,
 }
 
 impl<'a> Sources<'a> {
     pub(crate) fn compiled(
         plan: &'a exact_plan::Plan,
         map: Option<&'a contract::SourceMap>,
+        contract_sources: ContractSources,
     ) -> Self {
         Self {
-            compiled: Some((plan, map)),
+            compiled: Some(Compiled {
+                plan,
+                map,
+                contract_sources,
+            }),
             ..Self::default()
         }
     }

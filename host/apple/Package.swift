@@ -70,14 +70,16 @@ let allCapabilities: [(name: String, target: String)] = [
     ("content_index", "ExactIndexMirror"),
     ("dialogs", "ExactDialogs"),
     ("share", "ExactSharing"),
+    ("show_file", "ExactShowFile"),
     ("drag_out", "ExactDragOut"),
     ("drag_in", "ExactDragIn"),
+    ("calls", "ExactCalls"),
 ]
 // What a family imports beyond ExactKit and CExact: another family's product,
 // which the roster links with it, or ExactCore's package API. Surfaces' Canvas
 // 2D images fetch and decode through the images family's static API, which
 // needs no install.
-let capabilityNeeds: [String: [Target.Dependency]] = ["ExactCollections": ["ExactCore"], "ExactContentRegions": ["ExactCore"], "ExactPickers": ["ExactCore"], "ExactTraces": ["ExactCore"], "ExactNativeViews": ["ExactFormaBinding", "ExactHeavyLeaves"], "ExactVideo": ["ExactHeavyLeaves"], "ExactWebViews": ["ExactHeavyLeaves"], "ExactSvg": ["ExactCore", "ExactEffects", "ExactAnimations"], "ExactSurfaces": ["ExactImages"], "ExactGradients": ["ExactCore"], "ExactNavigation": ["ExactCore"], "ExactDrag": ["ExactCore"], "ExactTextSelection": ["ExactCore"], "ExactWidgetPublication": ["ExactCore"], "ExactActivities": ["ExactCore", "ExactWidgetPublication"], "ExactIndexMirror": ["ExactCore"], "ExactDragOut": ["ExactCore"], "ExactDragIn": ["ExactCore"], "ExactFlights": ["ExactCore"]]
+let capabilityNeeds: [String: [Target.Dependency]] = ["ExactCollections": ["ExactCore"], "ExactContentRegions": ["ExactCore"], "ExactPickers": ["ExactCore"], "ExactTraces": ["ExactCore"], "ExactNativeViews": ["ExactFormaBinding", "ExactHeavyLeaves", "ExactAudioHost"], "ExactVideo": ["ExactHeavyLeaves", "ExactAudioHost"], "ExactSound": ["ExactAudioHost"], "ExactCalls": ["ExactAudioHost"], "ExactWebViews": ["ExactHeavyLeaves"], "ExactSvg": ["ExactCore", "ExactEffects", "ExactAnimations"], "ExactSurfaces": ["ExactImages", "ExactAudioHost"], "ExactGradients": ["ExactCore"], "ExactNavigation": ["ExactCore"], "ExactDrag": ["ExactCore"], "ExactTextSelection": ["ExactCore"], "ExactWidgetPublication": ["ExactCore"], "ExactActivities": ["ExactCore", "ExactWidgetPublication"], "ExactIndexMirror": ["ExactCore"], "ExactDragOut": ["ExactCore"], "ExactDragIn": ["ExactCore"], "ExactFlights": ["ExactCore"]]
 // The host lowers a box's transitions, drags and motion to the same
 // `animations` op as its CSS animations, which ExactAnimations plays, so any
 // of them links that product without the keyframe grammar the `animations`
@@ -113,6 +115,7 @@ let agentSources = ProcessInfo.processInfo.environment["EXACT_UPDATE_TRUST"] == 
     "AgentMediaSession.swift",
     "AgentNative.swift",
     "AgentParts.swift",
+    "AgentReply.swift",
     "AgentSample.swift",
     "AgentScrollProbe.swift",
     "AgentSensors.swift",
@@ -159,6 +162,11 @@ let sharedCore = ProcessInfo.processInfo.environment["EXACT_CORE_FRAMEWORK"]
 let watchSync = ProcessInfo.processInfo.environment["EXACT_WATCH_SYNC"] == "1"
 let watchSyncDependency: [Target.Dependency] = watchSync ? [.target(name: "ExactWatchSync")] : []
 let watchSyncSettings: [SwiftSetting] = watchSync ? [.define("EXACT_WATCH_SYNC")] : []
+// In `balanced` production builds, hot rendering/scroll targets keep `-O` while cold capability
+// targets and entrypoints optimize for size (LLP 1047.001 D9).
+let coldSizeSettings: [SwiftSetting] = ProcessInfo.processInfo.environment["EXACT_SWIFT_COLD_SIZE"] == "1" ? [.unsafeFlags(["-Osize"])] : []
+let hotBalancedTargets: Set<String> = ["ExactCore", "ExactKit", "ExactCollections", "ExactImages"]
+func optSettings(for target: String) -> [SwiftSetting] { hotBalancedTargets.contains(target) ? [] : coldSizeSettings }
 var core: [Target] = [
     .systemLibrary(name: "CExact", path: "Sources/CExact"),
     // C, so its constructor runs before `main` and can read the process start and prewarm flag.
@@ -174,38 +182,39 @@ var core: [Target] = [
     // SwiftUI over its node model, for WidgetKit's archive. Linked by an
     // entry's extension, the watch app and a development build's widget
     // gallery; a production presenter never links it.
-    .target(name: "ExactSnapshot", dependencies: ["ExactCore", "CExact"], path: "Sources/ExactSnapshot", swiftSettings: [.unsafeFlags(["-application-extension"])] + devTools),
+    .target(name: "ExactSnapshot", dependencies: ["ExactCore", "CExact"], path: "Sources/ExactSnapshot", swiftSettings: [.unsafeFlags(["-application-extension"])] + devTools + coldSizeSettings),
     .target(name: "ExactKit", dependencies: [.target(name: "ExactCore"), .target(name: "CExact"), .target(name: "CExactLaunch")] + (gallery ? [.target(name: "ExactSnapshot")] : []), path: "Sources/ExactKit", exclude: agentSources + (attach ? [] : attachSources) + (intentFiles ? [] : ["IntentFiles.swift"]), swiftSettings: devTools + attachSettings + gallerySettings + intentFileSettings),
-    .target(name: "ExactWatchSync", dependencies: ["ExactCore", "CExact"], path: "Sources/ExactWatchSync"),
-    .target(name: "ExactUpdates", dependencies: ["ExactKit", "CExact"], path: "Sources/ExactUpdates"),
+    .target(name: "ExactWatchSync", dependencies: ["ExactCore", "CExact"], path: "Sources/ExactWatchSync", swiftSettings: coldSizeSettings),
+    .target(name: "ExactUpdates", dependencies: ["ExactKit", "CExact"], path: "Sources/ExactUpdates", swiftSettings: coldSizeSettings),
     // The binding core (LLP 1121 D12): no roster row of its own; the native
     // module family answers a module's bindings through it, and links it.
-    .target(name: "ExactFormaBinding", dependencies: ["ExactKit", "CExact"], path: "Sources/ExactFormaBinding", swiftSettings: devTools),
-    .target(name: "ExactHeavyLeaves", dependencies: ["ExactKit"], path: "Sources/ExactHeavyLeaves", swiftSettings: devTools),
+    .target(name: "ExactFormaBinding", dependencies: ["ExactKit", "CExact"], path: "Sources/ExactFormaBinding", swiftSettings: devTools + coldSizeSettings),
+    .target(name: "ExactHeavyLeaves", dependencies: ["ExactKit"], path: "Sources/ExactHeavyLeaves", swiftSettings: devTools + coldSizeSettings),
+    .target(name: "ExactAudioHost", dependencies: ["ExactKit"], path: "Sources/ExactAudioHost", swiftSettings: devTools + coldSizeSettings),
 ]
 core += allCapabilities.map {
     .target(name: $0.target, dependencies: ["ExactKit", "CExact"] + (capabilityNeeds[$0.target] ?? []), path: "Sources/\($0.target)",
             // The tool door answers a file face's landing, compiled only for one (`EXACT_INTENT_FILES`).
-            swiftSettings: devTools + ($0.target == "ExactToolDoor" ? intentFileSettings : []))
+            swiftSettings: devTools + optSettings(for: $0.target) + ($0.target == "ExactToolDoor" ? intentFileSettings : []))
 }
 core += [
     // A launch part may call the tool door (`ExactTools.call`), which a plan with a tool links.
     .target(name: "ExactLaunchParts", dependencies: ["ExactKit"] + (links("tools") ? ["ExactToolDoor"] : []), path: launchParts,
-            swiftSettings: launchPartsTarget.map { [.unsafeFlags(["-target", $0])] } ?? []),
+            swiftSettings: coldSizeSettings + (launchPartsTarget.map { [.unsafeFlags(["-target", $0])] } ?? [])),
     .target(name: "ExactComposition", dependencies: [.target(name: "ExactKit")] + (composition == "updating" ? [.target(name: "ExactUpdates")] : [])
                 + capabilities.map { .target(name: $0.target) } + watchSyncDependency,
             path: "Sources/ExactComposition",
-            swiftSettings: capabilities.map { .define("EXACT_LINK_" + $0.name.uppercased()) } + (composition == "updating" ? [.define("EXACT_APP_UPDATING")] : []) + watchSyncSettings),
+            swiftSettings: coldSizeSettings + capabilities.map { .define("EXACT_LINK_" + $0.name.uppercased()) } + (composition == "updating" ? [.define("EXACT_APP_UPDATING")] : []) + watchSyncSettings),
 ]
 
 let executables: [Target] = [
     // The live watch driver owns its lifecycle; it has no ExactKit page-facts producer.
-    .executableTarget(name: "ExactWatch", dependencies: [.target(name: "ExactCore"), .target(name: "ExactSnapshot")] + watchSyncDependency, path: "Sources/ExactWatch", swiftSettings: devTools + watchSyncSettings),
-    .executableTarget(name: "ExactMac", dependencies: ["ExactKit", "ExactComposition", "ExactLaunchParts"], path: "Sources/ExactMac"),
+    .executableTarget(name: "ExactWatch", dependencies: [.target(name: "ExactCore"), .target(name: "ExactSnapshot")] + watchSyncDependency, path: "Sources/ExactWatch", swiftSettings: devTools + watchSyncSettings + coldSizeSettings),
+    .executableTarget(name: "ExactMac", dependencies: ["ExactKit", "ExactComposition", "ExactLaunchParts"], path: "Sources/ExactMac", swiftSettings: coldSizeSettings),
     .executableTarget(name: "ExactIOS", dependencies: ["ExactKit", "ExactComposition", "ExactLaunchParts"], path: "Sources/ExactIOS",
-                     swiftSettings: launchPartsTarget.map { [.unsafeFlags(["-target", $0])] } ?? []),
-    .executableTarget(name: "ExactHostMac", dependencies: ["ExactKit", "ExactComposition", "ExactLaunchParts"], path: "Sources/ExactHostMac"),
-    .executableTarget(name: "ExactHostIOS", dependencies: ["ExactKit", "ExactComposition", "ExactLaunchParts"], path: "Sources/ExactHostIOS"),
+                     swiftSettings: coldSizeSettings + (launchPartsTarget.map { [.unsafeFlags(["-target", $0])] } ?? [])),
+    .executableTarget(name: "ExactHostMac", dependencies: ["ExactKit", "ExactComposition", "ExactLaunchParts"], path: "Sources/ExactHostMac", swiftSettings: coldSizeSettings),
+    .executableTarget(name: "ExactHostIOS", dependencies: ["ExactKit", "ExactComposition", "ExactLaunchParts"], path: "Sources/ExactHostIOS", swiftSettings: coldSizeSettings),
 ]
 
 // Host behaviour no other check can see: a wheel event's routing, asserted
@@ -224,6 +233,8 @@ let tests: [Target] = [
     // and its AVAudioEngine calls (ARC, cleaning up on a caught exception, as
     // the arm's build); the arm itself is a dylib build.mjs makes, never a product.
     .target(name: "ExactSoundRender", path: "soundarm", exclude: ["SoundArm.swift"], sources: ["sound_mixer.c", "sound_render.c", "sound_engine.m"], publicHeadersPath: ".", cSettings: [.unsafeFlags(["-fobjc-arc", "-fobjc-arc-exceptions"])]),
+    // The sound arm's Swift PCM bank and decoder compiled for tests alone.
+    .target(name: "ExactSoundArm", dependencies: ["ExactSoundRender"], path: "tests/ExactSoundArm"),
     // The video arm's media session coordinator (LLP 1098 D7), driven by the
     // tests over stand-in players; the arm itself is build.mjs's dylib.
     .target(name: "ExactNowPlaying", path: "videoarm", exclude: ["VideoArm.swift", "PictureInPicture.swift", "VideoBackgroundPlayback.swift"], sources: ["NowPlaying.swift"]),
@@ -236,8 +247,8 @@ let tests: [Target] = [
     // (`ExactTestsInstall`, `TestsInstall.swift`).
     .target(name: "ExactTestsInstall", path: "tests/ExactTestsInstall"),
     .testTarget(name: "ExactKitTests", dependencies: ["ExactWatchSync", "ExactPackage", "CameraImplementation", "RecordingImplementation", "MediaCaptureObjC", "MediaCaptureImplementation", "SignInImplementation", "PasskeysImplementation", "ExactWidgetTimeline", "ExactCore", "ExactSnapshot", "ExactKit", "ExactUpdates", "ExactComposition", "ExactTestsInstall"]
-                + allCapabilities.map { .target(name: $0.target) } + ["ExactFormaBinding", "ExactHeavyLeaves", "ExactSoundRender", "ExactNowPlaying", "ExactShare", "ExactSharePlain"], path: "tests/ExactKitTests",
-                resources: [.copy("ColorFixtures"), .copy("SnapshotFixtures")], swiftSettings: devTools + gallerySettings + caltrainSettings),
+                + allCapabilities.map { .target(name: $0.target) } + ["ExactFormaBinding", "ExactHeavyLeaves", "ExactAudioHost", "ExactSoundRender", "ExactSoundArm", "ExactNowPlaying", "ExactShare", "ExactSharePlain"], path: "tests/ExactKitTests",
+                resources: [.copy("ColorFixtures"), .copy("SnapshotFixtures")], swiftSettings: devTools + attachSettings + gallerySettings + caltrainSettings),
 ]
 
 // The iOS and tvOS deployment target every target here compiles for. SwiftPM takes it from `platforms`, not from

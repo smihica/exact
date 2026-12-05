@@ -26,9 +26,13 @@ import UIKit
 import ExactKit
 
 /// A hidden tab bar's UIKit wrappers can remain visible to accessibility.
-/// Hide only its branch, stopping before any child controller's content.
+/// Hide only the wrappers that hold the bar alone.
 final class TabController: UITabBarController {
-    weak var host: NavigationHost?
+    private weak var hostRef: NavigationHost?
+    var host: NavigationHost? {
+        get { hostRef?.livePresenter != nil ? hostRef : nil }
+        set { hostRef = newValue }
+    }
     /// How many of UIKit's changes of these tabs are under way, one within another, how many of their ends are doing what
     /// they left, and how many of those the layout, and what is left (`NavigationHost.whileTabsChange`).
     var changes = 0, ends = 0, layingOut = 0, left = LeftToTabsChange()
@@ -38,6 +42,8 @@ final class TabController: UITabBarController {
     private weak var barGroup: UIView?
     private var hidGroup = false
     #if os(iOS)
+    /// Ends the editor's carry after UIKit's outermost tab change, even if a nested size-class change armed it.
+    var finishEditorMove: (() -> Void)?
     let mark = TabMark()
     #endif
 
@@ -45,9 +51,20 @@ final class TabController: UITabBarController {
     /// UIKit changes which tabs its bar and More hold within a trait change (LLP 1075.003 §9.16).
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         guard let host, host.tabController === self else { return super.traitCollectionDidChange(previous) }
-        host.whileTabsChange(self) { super.traitCollectionDidChange(previous) }
+        host.whileTabsChange(self, sizeClassChange: previous.map(hasKnownSizeClassChange) ?? false) {
+            super.traitCollectionDidChange(previous)
+        }
     }
     #endif
+
+    /// Whether a size class differs from `previous`'s with none of them unspecified, as one is while the container enters
+    /// or leaves a window.
+    func hasKnownSizeClassChange(from previous: UITraitCollection) -> Bool {
+        let now = traitCollection
+        guard previous.horizontalSizeClass != now.horizontalSizeClass || previous.verticalSizeClass != now.verticalSizeClass else { return false }
+        return [previous.horizontalSizeClass, previous.verticalSizeClass, now.horizontalSizeClass, now.verticalSizeClass]
+            .allSatisfy { $0 != .unspecified }
+    }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -62,17 +79,10 @@ final class TabController: UITabBarController {
         let hidden: Bool
         if #available(iOS 18.0, tvOS 18.0, *) { hidden = isTabBarHidden } else { hidden = tabBar.isHidden }
         guard hidden else { restoreBarAccessibility(); return }
-        // Stop before the branch that holds the accessory too, which UIKit keeps where the bar was
-        var accessory: UIView?
-        #if os(iOS)
-        if #available(iOS 26.0, *) { accessory = bottomAccessory?.contentView }
-        #endif
+        // A wrapper with another subview holds what UIKit still shows where the bar was: the accessory, or in a
+        // vertical bar (the iPhone Duo) the navigation's Back and bar buttons
         var group: UIView = tabBar
-        while let parent = group.superview, parent !== view,
-              !children.contains(where: { $0.viewIfLoaded?.isDescendant(of: parent) == true }),
-              accessory?.isDescendant(of: parent) != true {
-            group = parent
-        }
+        while let parent = group.superview, parent !== view, parent.subviews.count == 1 { group = parent }
         guard group !== tabBar else { restoreBarAccessibility(); return }
         if barGroup !== group {
             restoreBarAccessibility()
@@ -152,8 +162,8 @@ extension NavigationHost {
         // it before a person can reach it (a panel is otherwise built when its tab is first selected)
         if let search, search != selected, tabs.panels.indices.contains(search) {
             let panel = tabs.panels[search].id
-            presenter.afterBatch { [weak self] in
-                guard let self, logicalChildren[panel]?.isEmpty != false, tabPanels.contains(panel) else { return }
+            presenter.afterBatch { [weak self, weak presenter = livePresenter] in
+                guard let self, let presenter, logicalChildren[panel]?.isEmpty != false, tabPanels.contains(panel) else { return }
                 presenter.session?.buildTabs([panel])
             }
         }

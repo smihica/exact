@@ -98,16 +98,42 @@ pub(super) struct Reader {
     pub(super) lifting_touch: bool,
     pub(super) pending_height_end: Option<exact_kernel::NodeKey>,
     pub(super) height_scroll_release: Option<(exact_kernel::NodeKey, f32)>,
+    /// What a pair became since the reader was last told, for the reader
+    /// that scrolls by itself: a scroller's drag, or (`pair_held`) the
+    /// transform's, which may already have ended. `pair_waits`: the reader
+    /// waits on the word for a pair, and `pair` is that word
+    /// ([`Presenter::note_pair`]).
+    pub(super) pair_scroll: Option<PairScroll>,
+    pub(super) pair_held: bool,
+    pub(super) pair_waits: bool,
+    pub(super) pair: Option<Vec<i32>>,
     tracked: BTreeMap<ViewId, (u32, (f32, f32))>,
     /// The last statement [`Presenter::reader_scrollers`] returned.
     #[cfg(any(target_os = "android", test))]
     last: Vec<i32>,
     #[cfg(any(target_os = "android", test))]
     last_scale: f32,
+    /// The scrollers the picture the last statement read showed claimed (LLP 1123 D14).
+    #[cfg(any(target_os = "android", test))]
+    claimed: std::collections::BTreeSet<ViewId>,
     /// A move since the last statement did not land as the reader sent it
     /// (dropped, or stopped at an end): the reader draws it as sent until
     /// a stream acknowledges it.
     missed: bool,
+    /// Single-call hit cache shared across `reader_under` and `reader_module`.
+    scoped_hit: Option<Option<ViewId>>,
+}
+
+/// Where a pair of fingers became scroller `target`'s drag along `axis` (0
+/// sideways): its midpoint's travel there from where the pair formed, in
+/// points, its fingers (`u64::MAX` the touch's own), and the touch's origin.
+#[derive(Clone, Copy)]
+pub(super) struct PairScroll {
+    pub(super) target: ViewId,
+    pub(super) axis: usize,
+    pub(super) travel: f32,
+    pub(super) fingers: [Option<u64>; 2],
+    pub(super) origin: (f32, f32),
 }
 
 impl Reader {
@@ -143,17 +169,29 @@ const REFRESHING: i32 = 32;
 /// there zooms it (D5).
 const ZOOM: i32 = 256;
 const DOUBLE_TAP: i32 = 512;
-/// Bit 10, in a statement only: a claimed scroller (LLP 1123 D14), whose
-/// statement carries six more words, its claim's record.
+/// Bit 10, in a statement only: a scroller whose statement carries six more
+/// words, its claim's record (LLP 1123 D14): one the acknowledged picture shows
+/// claimed, or one the first picture after its release shows unclaimed.
 #[cfg(any(target_os = "android", test))]
 const CLAIMED: i32 = 1024;
 #[cfg(any(target_os = "android", test))]
-const STATEMENT_WORDS: usize = 10;
+const STATEMENT_WORDS: usize = 11;
 /// A claimed scroller's record: the displacement its content is painted at
 /// past its offset, in points, x then y, and its reached port in pixels, x,
 /// y, width and height.
 #[cfg(any(target_os = "android", test))]
 const CLAIM_WORDS: usize = 6;
+
+/// A scroller's port as its picture painted it: a claimed one's reached frame, which takes its hits (LLP 1123 D13),
+/// else its box, within its clip.
+fn painted_port(b: &crate::paint::PaintedBox) -> [f32; 4] {
+    let rect = if b.claim.is_some() {
+        b.for_hit().rect
+    } else {
+        b.rect
+    };
+    shown(rect, b.clip)
+}
 
 fn scrolls(o: Overflow) -> bool {
     matches!(o, Overflow::Scroll | Overflow::Auto)
@@ -223,7 +261,7 @@ impl<D: DataSource> Presenter<D> {
     }
 
     /// How far node `id` scrolls and on which axes, as painted or laid out.
-    fn scroll_bounds_of(
+    pub(super) fn scroll_bounds_of(
         &self,
         id: ViewId,
         limits: &BTreeMap<ViewId, f32>,
@@ -259,7 +297,7 @@ impl<D: DataSource> Presenter<D> {
     /// The scrollers under a point of the viewport, innermost first, and
     /// the axes the presenter's own gestures there claim.
     pub fn scrollers_at(&mut self, x: f32, y: f32) -> Under {
-        let Some(hit) = self.hit(x, y) else {
+        let Some(hit) = self.reader.scoped_hit.unwrap_or_else(|| self.hit(x, y)) else {
             return Under::default();
         };
         let limits = self.collection_scroll_limits();
@@ -290,10 +328,8 @@ impl<D: DataSource> Presenter<D> {
                 s.axes = (s.axes.0 && open.0, s.axes.1 && open.1);
                 open = (open.0 && !cut.0, open.1 && !cut.1);
                 if s.axes.0 || s.axes.1 || zooms {
-                    // A claimed scroller's port is its reached frame, which takes its hits (LLP 1123 D13)
                     if let Some(b) = self.box_of(id) {
-                        let claimed = self.host.presented(id).scroll.is_some();
-                        s.port = shown(if claimed { b.for_hit().rect } else { b.rect }, b.clip);
+                        s.port = painted_port(&b);
                     }
                     chain.push(s);
                 }
@@ -305,7 +341,7 @@ impl<D: DataSource> Presenter<D> {
         if page.axes.0 || page.axes.1 {
             chain.push(page);
         }
-        let (mut claims, hard_claims) = self.claims_at(hit);
+        let (mut claims, hard_claims) = self.claims_at(hit, x);
         let mut sheet = false;
         let mut sheet_directions = (false, false);
         let mut nested_sheet = None;
@@ -352,7 +388,7 @@ impl<D: DataSource> Presenter<D> {
     /// along: what its candidates accept (`contact.rs`), alongside the subset
     /// (`hard_claims`) that comes from an exclusive Exact gesture rather than
     /// a strict ancestor `pan` or CSS `touch-action` (LLP 1133.008 D8 item 6).
-    fn claims_at(&self, hit: ViewId) -> ((bool, bool), (bool, bool)) {
+    fn claims_at(&self, hit: ViewId, at_x: f32) -> ((bool, bool), (bool, bool)) {
         let kernel = self.host.kernel();
         let Some(key) = kernel.node(hit).map(|n| n.key) else {
             return ((false, false), (false, false));
@@ -378,23 +414,38 @@ impl<D: DataSource> Presenter<D> {
                 // Before then only touch-action keeps the list from scrolling.
                 Candidate::Arrange(_) => ((false, false), false),
                 Candidate::Height { .. } => ((false, true), true),
-                Candidate::Swipe(_) => ((true, false), true),
-                Candidate::Transform(b) => (
-                    kernel.node_by_key(b.handle).map_or((false, false), |n| {
-                        let action = n.style.touch_action;
-                        if matches!(
-                            action,
-                            exact_kernel::TouchAction::Auto
-                                | exact_kernel::TouchAction::Manipulation
-                        ) {
-                            (true, true)
-                        } else {
-                            let (x, y) = gives(action);
-                            (!x, !y)
-                        }
-                    }),
-                    true,
-                ),
+                Candidate::Swipe(_) => {
+                    if self.in_gesture_edge(at_x) {
+                        ((false, false), false)
+                    } else {
+                        ((true, false), true)
+                    }
+                }
+                Candidate::Transform(b) => {
+                    if b.axis == exact_kernel::TransformDragAxis::X && self.in_gesture_edge(at_x) {
+                        ((false, false), false)
+                    } else {
+                        let (ax, ay) = kernel.node_by_key(b.handle).map_or((false, false), |n| {
+                            let action = n.style.touch_action;
+                            if matches!(
+                                action,
+                                exact_kernel::TouchAction::Auto
+                                    | exact_kernel::TouchAction::Manipulation
+                            ) {
+                                (true, true)
+                            } else {
+                                let (x, y) = gives(action);
+                                (!x, !y)
+                            }
+                        });
+                        let (cx, cy) = match b.axis {
+                            exact_kernel::TransformDragAxis::Both => (ax, ay),
+                            exact_kernel::TransformDragAxis::X => (ax, false),
+                            exact_kernel::TransformDragAxis::Y => (false, ay),
+                        };
+                        ((cx, cy), true)
+                    }
+                }
                 // A mouse's lift takes a drag in any direction (LLP 1094.000 D13).
                 Candidate::Group(_) | Candidate::Lift { .. } => ((true, true), true),
                 // A `pan` hears what its `touch-action` does not give to
@@ -477,6 +528,20 @@ impl<D: DataSource> Presenter<D> {
         }
         let limits = self.collection_scroll_limits();
         let s = self.scroller(id, &limits)?;
+        self.scroll_scroller_to_completion(id, s, to, completion, relative)
+    }
+
+    fn scroll_scroller_to_completion(
+        &mut self,
+        id: ViewId,
+        s: Scroller,
+        to: (f32, f32),
+        completion: Completion,
+        relative: Option<(f32, f32)>,
+    ) -> Option<((f32, f32), (f32, f32))> {
+        if !to.0.is_finite() || !to.1.is_finite() {
+            return None;
+        }
         let next = (
             if s.axes.0 {
                 to.0.clamp(s.min.0, s.max.0)
@@ -532,6 +597,8 @@ impl<D: DataSource> Presenter<D> {
         }
         self.scroll_timelines();
         self.dirty = true;
+        // The scroll moved what a drag may be over (LLP 1094.000 D18)
+        self.drag_moved();
         if let Some(error) = self.refresh_transform_geometry() {
             self.host.log(error);
         }
@@ -593,7 +660,8 @@ impl<D: DataSource> Presenter<D> {
         }
         let from = s.offset;
         let sent = (from.0 + by.0, from.1 + by.1);
-        let (to, movement) = self.scroll_to_completion(id, sent, Completion::Reader, Some(by))?;
+        let (to, movement) =
+            self.scroll_scroller_to_completion(id, s, sent, Completion::Reader, Some(by))?;
         self.reader.missed = missed || to != sent;
         let moved = (to.0 - from.0, to.1 - from.1);
         // Only a sample that moves counts as the person's scroll: a dropped
@@ -724,7 +792,8 @@ impl<D: DataSource> Presenter<D> {
     /// upward and downward claims over a list, bit 5 nested sheet follows,
     /// bit 6 a lifted reorder row, bit 7 sideways claim yields to a hosted
     /// view's `dragAxes`, bit 8 non-sheet vertical claim yields to a hosted
-    /// view's `dragAxes`), a count, the
+    /// view's `dragAxes`, bit 9 a second finger may pair with this one on a
+    /// transform, which the reader then waits on: [`Presenter::note_pair`]), a count, the
     /// hosted text field the touch is for (0: none; LLP 1115.001 D8), and
     /// eleven words a scroller: id, flags (bit 0 it takes a sideways drag
     /// from here, bit 1 one up or down, bit 2 it has rows the reader can
@@ -736,7 +805,11 @@ impl<D: DataSource> Presenter<D> {
     /// of each from now on ([`Presenter::reader_scrollers`]).
     pub fn reader_under(&mut self, x: f32, y: f32, scale: f32) -> Vec<i32> {
         self.scroll_end_release_all();
+        let prev = self.reader.scoped_hit;
+        let hit = prev.unwrap_or_else(|| self.hit(x / scale, y / scale));
+        self.reader.scoped_hit = Some(hit);
         let under = self.scrollers_at(x / scale, y / scale);
+        self.reader.scoped_hit = prev;
         let mut out = vec![
             i32::from(under.claims.0)
                 | i32::from(under.claims.1) << 1
@@ -756,20 +829,16 @@ impl<D: DataSource> Presenter<D> {
         {
             out[0] |= 64;
         }
-        let hit = self.hit(x / scale, y / scale);
+        if hit.is_some_and(|hit| self.pinch_binding_at(hit).is_some()) {
+            out[0] |= 512;
+        }
         let tapped = hit.and_then(|hit| self.double_tap_container(hit));
         for s in &under.chain {
             let allows_pinch = hit.is_some_and(|hit| self.allows_touch_zoom(hit, Some(s.id)));
-            let rev = self.reader_revision(s);
             let tap = if tapped == Some(s.id) { DOUBLE_TAP } else { 0 };
             let flags = self.reader_flags(s);
-            out.extend([
-                s.id as i32,
-                (if allows_pinch { flags } else { flags & !ZOOM }) | tap,
-                rev as i32,
-            ]);
-            let px = [s.offset.0, s.offset.1, s.max.0, s.max.1];
-            out.extend(px.iter().chain(&s.port).map(|v| bits(v * scale)));
+            let flags = (if allows_pinch { flags } else { flags & !ZOOM }) | tap;
+            out.extend(self.reader_link(s, flags, scale));
         }
         if let Some((modal, bounds)) = under.nested_sheet {
             out[0] |= 32;
@@ -779,16 +848,53 @@ impl<D: DataSource> Presenter<D> {
         out
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn reader_under_and_module(&mut self, x: f32, y: f32, scale: f32) -> Vec<i32> {
+        self.scroll_end_release_all();
+        let hit = self.hit(x / scale, y / scale);
+        self.reader.scoped_hit = Some(hit);
+        let mut words = self.reader_under(x, y, scale);
+        words.extend(self.reader_module(x, y, scale));
+        self.reader.scoped_hit = None;
+        words
+    }
+
+    /// Scroller `id`'s eleven words in [`Presenter::reader_under`]'s answer
+    /// for a touch at `at` (points), when it is under there.
+    pub(super) fn reader_scroller(
+        &mut self,
+        at: (f32, f32),
+        id: ViewId,
+        scale: f32,
+    ) -> Option<[i32; 11]> {
+        let under = self.scrollers_at(at.0, at.1);
+        let s = under.chain.iter().find(|s| s.id == id)?;
+        let flags = self.reader_flags(s) & !ZOOM;
+        Some(self.reader_link(s, flags, scale))
+    }
+
+    fn reader_link(&mut self, s: &Scroller, flags: i32, scale: f32) -> [i32; 11] {
+        let rev = self.reader_revision(s);
+        let px = [s.offset.0, s.offset.1, s.max.0, s.max.1];
+        let mut words = [s.id as i32, flags, rev as i32, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (word, v) in words[3..].iter_mut().zip(px.iter().chain(&s.port)) {
+            *word = bits(v * scale);
+        }
+        words
+    }
+
     /// The scrollers the reader knows, sent when they change or a rejected
-    /// move needs acknowledging. Nine words per scroller.
-    /// Id, flags, revision, then pairs of float bits for the current logical
-    /// offset in points, recorded offset in pixels, and logical maximum in
-    /// points. A claimed scroller (flag [`CLAIMED`]) has its claim's record
-    /// after them: the displacement its content is painted at past its offset
-    /// in points, its recording's offset being that displaced one, and its
-    /// reached port in pixels, so the reader places its rows and its edges
-    /// as the claim moves them (LLP 1123 D14). An omitted scroller is gone:
-    /// the reader forgets it.
+    /// move needs acknowledging. Eleven words per scroller: id, flags,
+    /// revision, then pairs of float bits for the current logical offset in
+    /// points, the recorded offset in pixels, and the logical maximum and
+    /// minimum in points. A scroller with flag [`CLAIMED`] has its claim's
+    /// record after them, as the acknowledged picture painted it: the
+    /// displacement its content is painted at past its offset in points, its
+    /// recording's offset being that displaced one, and its port in pixels, so
+    /// the reader places its rows and its edges as the claim moves them (LLP
+    /// 1123 D14); the first picture that shows a claim released gives the
+    /// record once more, at no displacement and the port as laid out. An
+    /// omitted scroller is gone: the reader forgets it.
     #[cfg(any(target_os = "android", test))]
     pub fn reader_scrollers(
         &mut self,
@@ -803,6 +909,7 @@ impl<D: DataSource> Presenter<D> {
         let limits = self.collection_scroll_limits();
         let ids: Vec<ViewId> = self.reader.tracked.keys().copied().collect();
         let mut out = Vec::with_capacity(ids.len() * STATEMENT_WORDS);
+        let mut claimed = std::collections::BTreeSet::new();
         for id in ids {
             let Some(mut s) = self.scroller(id, &limits) else {
                 self.reader.tracked.remove(&id);
@@ -815,24 +922,34 @@ impl<D: DataSource> Presenter<D> {
                 let pixel = |v| crate::paint::grid::device_pixel(v, scale) as f32;
                 (pixel(at.0), pixel(at.1))
             });
-            let claim = self.host.presented(id).scroll;
-            let flags = self.reader_flags(&s) | if claim.is_some() { CLAIMED } else { 0 };
+            // The record is the picture's, as the claim painted it: a scroller the picture shows claimed gives its
+            // displacement and its reached port, and the first picture that shows a claim released gives its record
+            // once, at no displacement and its port as laid out, which the reader keeps from the last record
+            let painted_box = self.box_of(id);
+            let claim = painted_box
+                .as_ref()
+                .and_then(|b| b.claim.as_deref().copied());
+            let released = claim.is_none() && self.reader.claimed.contains(&id);
+            if claim.is_some() {
+                claimed.insert(id);
+            }
+            let displaced = claim.map_or((0., 0.), |c| c.displacement((0., 0.)));
+            let record = claim.is_some() || released;
+            let flags = self.reader_flags(&s) | if record { CLAIMED } else { 0 };
             out.extend([id as i32, flags, rev as i32]);
             out.extend(
                 [
-                    s.offset.0, s.offset.1, at.0, at.1, s.max.0, s.max.1, s.min.0,
+                    s.offset.0, s.offset.1, at.0, at.1, s.max.0, s.max.1, s.min.0, s.min.1,
                 ]
                 .map(bits),
             );
-            if let Some(c) = claim {
-                let displaced = c.displacement((0., 0.));
-                let port = self
-                    .box_of(id)
-                    .map_or([0.; 4], |b| shown(b.for_hit().rect, b.clip));
+            if record {
+                let port = painted_box.map_or([0.; 4], |b| painted_port(&b));
                 out.extend([displaced.0, displaced.1].map(bits));
                 out.extend(port.map(|v| bits(v * scale)));
             }
         }
+        self.reader.claimed = claimed;
         if !missed && out == self.reader.last && scale == self.reader.last_scale {
             return None;
         }
@@ -1014,15 +1131,19 @@ impl<D: DataSource> Presenter<D> {
     /// frame's WebView is offered its contacts as a module's view is.
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn reader_module(&mut self, x: f32, y: f32, scale: f32) -> [i32; 13] {
-        let module = self.hit(x / scale, y / scale).filter(|id| {
-            // A video with `controls` takes its gestures as a module's view does (LLP 1042.001 D4).
-            self.host.kernel().node(*id).is_some_and(|node| {
-                (matches!(node.node_type, NodeType::NativeView | NodeType::WebView)
-                    || (node.node_type == NodeType::Video
-                        && node.props.bool(PropId::Controls) == Some(true)))
-                    && self.host.retained_action_eligible(node.key)
-            })
-        });
+        let module = self
+            .reader
+            .scoped_hit
+            .unwrap_or_else(|| self.hit(x / scale, y / scale))
+            .filter(|id| {
+                // A video with `controls` takes its gestures as a module's view does (LLP 1042.001 D4).
+                self.host.kernel().node(*id).is_some_and(|node| {
+                    (matches!(node.node_type, NodeType::NativeView | NodeType::WebView)
+                        || (node.node_type == NodeType::Video
+                            && node.props.bool(PropId::Controls) == Some(true)))
+                        && self.host.retained_action_eligible(node.key)
+                })
+            });
         let painted = module.and_then(|id| self.box_of(id));
         let rect = painted.as_ref().map(|b| b.rect).unwrap_or_default();
         let node = module.and_then(|id| self.host.kernel().node(id));

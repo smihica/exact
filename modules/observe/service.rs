@@ -113,6 +113,13 @@ fn app_meta(app: &Value, config: &Value, development: bool) -> Map<String, Value
     }))
 }
 
+/// [`app_meta`] with what the platform knows, which wins: Android's APK version and build number.
+fn build_meta(app: &Value, config: &Value, development: bool) -> Map<String, Value> {
+    let mut meta = app_meta(app, config, development);
+    meta.extend(platform_meta().into_iter().filter(|(_, v)| !v.is_null()));
+    meta
+}
+
 /// The launch part: no I/O, no parsing, no thread until startup is reported.
 pub fn launch(ctx: LaunchContext) {
     let session = session_id();
@@ -136,7 +143,7 @@ pub fn launch(ctx: LaunchContext) {
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_default();
         let parse = |text: &str| serde_json::from_str::<Value>(text).unwrap_or_default();
-        let meta = app_meta(&parse(app), &parse(config), development);
+        let meta = build_meta(&parse(app), &parse(config), development);
         let record = json!({
             "session": crash_session, "sessionStart": start, "time": journal::wall(),
             "meta": meta, "type": "panic", "message": message,
@@ -166,9 +173,42 @@ pub fn launch(ctx: LaunchContext) {
 /// The log name of `Observe.reportFeedback`, which is sent out of the sample too.
 const FEEDBACK: &str = "expo.feedback";
 
+/// When a startup metric ended: the event's `wall` less the time from the metric's end
+/// mark to `reported`, the mark at which the host recorded the event. Each metric then
+/// sits at its own place in a session's timeline, as expo-observe's do.
+fn startup_time(marks: &Value, name: &str, wall: f64) -> f64 {
+    let end = match name {
+        "coldLaunchTime" | "warmLaunchTime" => "didFinishLaunching",
+        "timeToFirstRender" => "present",
+        "timeToInteractive" => "interactive",
+        _ => return wall,
+    };
+    match (marks[end].as_f64(), marks["reported"].as_f64()) {
+        // A present projected onto a later vsync can be after `reported`.
+        (Some(end), Some(reported)) => wall - (reported - end).max(0.0) / 1000.0,
+        _ => wall,
+    }
+}
+
 /// Observe's custom-event validation, copied from expo-app-metrics (`LogEvents`).
 mod rules {
     use super::*;
+
+    /// A UUID as Observe's ingest accepts one, in any case: 8-4-4-4-12 hex digits with
+    /// version 1 to 8 and the RFC 9562 variant, or the nil or max UUID.
+    pub fn uuid(s: &str) -> bool {
+        let s = s.to_ascii_lowercase();
+        let b = s.as_bytes();
+        let shaped = b.len() == 36
+            && b.iter().enumerate().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => *c == b'-',
+                _ => c.is_ascii_hexdigit(),
+            });
+        shaped
+            && ((b'1'..=b'8').contains(&b[14]) && b"89ab".contains(&b[19])
+                || s == "00000000-0000-0000-0000-000000000000"
+                || s == "ffffffff-ffff-ffff-ffff-ffffffffffff")
+    }
 
     pub fn name(raw: &str) -> Option<String> {
         let n = raw.trim();
@@ -203,9 +243,15 @@ mod rules {
             (f.fract() == 0.0 && f.abs() < 1e15).then_some(f as i64)
         };
         let rating = if e["rating"].is_number() {
-            let r = (whole(&e["rating"], 0.0), whole(&e["min"], 0.0), whole(&e["max"], 10.0));
+            let r = (
+                whole(&e["rating"], 0.0),
+                whole(&e["min"], 0.0),
+                whole(&e["max"], 10.0),
+            );
             match r {
-                (Some(v), Some(min), Some(max)) if 0 <= min && min < max && max <= 10 && (min..=max).contains(&v) => {
+                (Some(v), Some(min), Some(max))
+                    if 0 <= min && min < max && max <= 10 && (min..=max).contains(&v) =>
+                {
                     Some((v, min, max))
                 }
                 _ => {
@@ -220,7 +266,11 @@ mod rules {
             eprintln!("observe: dropped feedback with no id, or with neither message nor rating");
             return None;
         }
-        Some(Feedback { id, message, rating })
+        Some(Feedback {
+            id,
+            message,
+            rating,
+        })
     }
 
     fn reserved(k: &str) -> bool {
@@ -413,8 +463,7 @@ impl Service {
             session,
             config: Value::Object(config),
         };
-        let mut meta = platform_meta();
-        meta.extend(app_meta(app, &s.config, development));
+        let meta = build_meta(app, &s.config, development);
         s.entry = json!({ "start": start, "meta": meta });
         if log_enabled() {
             eprintln!("observe: service started, session {}", s.session);
@@ -438,7 +487,14 @@ impl Service {
                 d.saturating_duration_since(Instant::now())
             });
             match rx.recv_timeout(wait) {
-                Ok(e) => self.event(&e),
+                Ok(e) => {
+                    self.event(&e);
+                    // A send that `background` makes due carries the events queued behind it,
+                    // such as a startup the journal replays after it.
+                    for e in rx.try_iter() {
+                        self.event(&e);
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return self.dispatch(),
             }
@@ -567,6 +623,11 @@ impl Service {
                 return;
             }
             "navigation" => self.navigation(e, wall),
+            "background" => {
+                // Send now, not after the debounce: Android may stop the process.
+                self.due = Some(Instant::now());
+                return;
+            }
             "app.attributes" => {
                 self.globals = rules::attributes(&e["attributes"]).0;
                 return;
@@ -701,7 +762,14 @@ impl Service {
                     params.insert("exact.tti.trace".into(), steps.join(" → ").into());
                 }
             }
-            self.metric("appStartup", name, value, wall, None, params);
+            self.metric(
+                "appStartup",
+                name,
+                value,
+                startup_time(marks, name, wall),
+                None,
+                params,
+            );
         }
         // The launch route's `cold_ttr` and `tti`, measured from boot. Observe measures
         // from its integration start, which has no Exact equivalent.
@@ -813,9 +881,11 @@ impl Service {
                 continue;
             };
             if !self.sessions.contains_key(crashed) {
-                // The device's metadata is this process's; the build's is the record's.
+                // The device's metadata is this process's; the build's is the record's,
+                // which has no EAS build id when the build that crashed had none.
                 let mut meta = self.sessions[&self.session]["meta"].clone();
                 if let (Some(meta), Some(build)) = (meta.as_object_mut(), o["meta"].as_object()) {
+                    meta.remove("easBuildId");
                     meta.extend(build.clone());
                 }
                 self.sessions.insert(
@@ -863,6 +933,11 @@ impl Service {
         s("service.name", &meta["appIdentifier"]);
         s("service.version", &meta["appVersion"]);
         s("expo.app.name", &meta["appName"]);
+        s("expo.app.build_number", &meta["appBuildNumber"]);
+        // Observe drops a whole resource whose build id is not a UUID.
+        if meta["easBuildId"].as_str().is_some_and(rules::uuid) {
+            s("expo.eas_build.id", &meta["easBuildId"]);
+        }
         s("expo.environment", &meta["environment"]);
         json!({ "attributes": a })
     }
@@ -943,7 +1018,10 @@ impl Service {
     /// Whether this install is in the `sampleRate` sample. Out of it, only feedback is sent,
     /// as expo-observe sends it (`ObservabilityManager.dispatchUnsentLogs`).
     fn in_sample(&self) -> bool {
-        let rate = self.config["sampleRate"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0);
+        let rate = self.config["sampleRate"]
+            .as_f64()
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
         uniform(&self.client_id) < rate
     }
 

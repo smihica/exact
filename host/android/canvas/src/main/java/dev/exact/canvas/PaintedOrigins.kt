@@ -8,7 +8,8 @@ import java.util.WeakHashMap
 
 /** A path through the recordings that paint a hosted view, from the view to the reader. */
 internal class PaintedOrigins {
-    data class Placement(val node: RenderNode, val x: Float, val y: Float, val clip: Rect? = null, val kept: Matrix? = null)
+    /** [matrix]: what a hosted view's node is drawn under after [x] and [y], where a CSS transform scales or turns it. */
+    data class Placement(val node: RenderNode, val x: Float, val y: Float, val clip: Rect? = null, val kept: Matrix? = null, val matrix: Matrix? = null)
 
     companion object {
         /** The host asks for WebView features when the plan first contains an iframe, before its first drawing. */
@@ -29,6 +30,7 @@ internal class PaintedOrigins {
     // A worker's new row matters only once a displayed parent references it.
     private val recordings = WeakHashMap<RenderNode, List<Placement>>()
     private var root: List<Placement> = emptyList()
+    @Volatile private var hasRecordings = false
 
     @Synchronized fun moved(node: RenderNode) {
         if (!tracksFrames) return
@@ -41,9 +43,22 @@ internal class PaintedOrigins {
         if ((node.setTranslationX(x) or node.setTranslationY(y)) && tracksFrames) moved(node)
     }
 
-    @Synchronized fun record(node: RenderNode?, children: List<Placement>) {
-        if (tracksFrames && children == (if (node == null) root else recordings[node].orEmpty())) return
-        if (node == null) root = children else recordings[node] = children
+    fun record(node: RenderNode?, children: List<Placement>) {
+        if (children.isEmpty() && !hasRecordings) return
+        recordLocked(node, children)
+    }
+
+    @Synchronized private fun recordLocked(node: RenderNode?, children: List<Placement>) {
+        if (children.isEmpty()) {
+            if (node == null) {
+                if (root.isEmpty()) return
+                root = emptyList()
+            } else if (recordings.remove(node) == null) return
+        } else {
+            hasRecordings = true
+            if (tracksFrames && children == (if (node == null) root else recordings[node].orEmpty())) return
+            if (node == null) root = children else recordings[node] = children
+        }
         if (tracksFrames || paths.isNotEmpty()) {
             paths.clear(); owners.clear(); changed.clear()
             topology = ++version
@@ -80,6 +95,7 @@ internal class PaintedOrigins {
         for (edge in route) {
             edge.node.getMatrix(matrix)
             matrix.postTranslate(edge.node.left + edge.x, edge.node.top + edge.y)
+            edge.matrix?.let { matrix.postConcat(it) }
             edge.kept?.let { matrix.postConcat(it) }
             localToReader.postConcat(matrix)
             if (visible != null) {

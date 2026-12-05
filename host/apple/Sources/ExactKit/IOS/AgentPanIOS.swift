@@ -140,11 +140,51 @@ extension Agent {
         #endif
     }
 
+    /// The `pinch` or `pinchrelease` binding a pair of fingers about `point` (in `window`) reports to, as
+    /// `ReportingPinch` receives a real pair: the fingers start 40 points to either side, where the real pinch
+    /// puts them (`realPinch`, `touches.mjs`), and the binding is this session's innermost enabled one that
+    /// holds both, neither through a control. Nil where none hears that pair.
+    func reportingPinchBinding(about point: CGPoint, in window: UIWindow) -> NodeView? {
+        #if os(iOS)
+        let fingers = ([-40, 40] as [CGFloat]).compactMap { window.hitTest(CGPoint(x: point.x + $0, y: point.y), with: nil) }
+        guard fingers.count == 2 else { return nil }
+        return Agent.enclosing(fingers[0]).first { node in
+            node.extras?.reportingPinch != nil && presenter.views[node.id] === node && SwipeInput.allows(node)
+                && fingers.allSatisfy { $0.isDescendant(of: node) && ReportingPinch.allowsHit($0, on: node, in: presenter) }
+        }
+        #else
+        return nil // tvOS touches no node (PointerIOS.swift)
+        #endif
+    }
+
+    /// The agent's `tap … pinch <scale>` to `binding` (LLP 1057.001 §4.1, §5): the spread in eight moves, then
+    /// its one release, about `point` (a window point). Each is sent to the node as it then stands: nothing more
+    /// once it is gone or its view is another node's, and once it is disabled the release at scale 1 that a
+    /// cancelled pair ends on, as `ReportingPinch` sends it.
+    func reportRecognizedPinch(_ binding: NodeView, scale: Double, about point: CGPoint) {
+        #if os(iOS)
+        let held = HeldNode(binding)
+        for step in 1...9 {
+            guard let node = held.live(in: presenter) else { return }
+            let at = presenter.client(point), x = Double(at.x), y = Double(at.y)
+            guard SwipeInput.allows(node) else {
+                if step > 1 { presenter.pinch(node, ended: true, scale: 1, x: x, y: y, cancelled: true) }
+                return
+            }
+            // From the eighth move on, the scale itself, which `1 + (scale - 1)` rounds away when it is tiny.
+            presenter.pinch(node, ended: step == 9, scale: step < 8 ? 1 + (scale - 1) * (Double(step) / 8) : scale, x: x, y: y)
+        }
+        #endif
+    }
+
     /// Native projections activate without traversing the ordinary press path.
     /// Their pointer observers still hear the contact before the control acts.
     func nativePointer(_ node: NodeView, request: [String: Any], at point: CGPoint? = nil) -> Bool {
         let snapshot = HeldNode(node)
         let positioned = ["at", "x", "y"].contains { request[$0] != nil }
+        // A finger lands only at a point the activation drew, given here or found
+        // below: a tab in More's list or an unrevealed swipe action has none.
+        var lands = point != nil
         var point = point
         if positioned || point == nil {
             // The tap already checked coverage. Waiting for UIKit again here
@@ -153,10 +193,12 @@ extension Agent {
             if let (control, segment) = presenter.segments.drawn(node) { frame = box(control, region: segment) }
             else if case .success(let item)? = barItem(node) { frame = box(item.bar, region: item.item) }
             else if case .success(let tab)? = tabItem(node) { frame = box(tab) }
+            lands = lands || frame != nil
             point = tapPoint(request, node: node, drawn: frame).map(windowPoint)
         }
-        let at = point ?? windowPoint(.zero)
-        let path = Agent.fingerPath(from: node), held = Agent.heldPrefix(request)
+        let at = point ?? windowPoint(.zero), held = Agent.heldPrefix(request)
+        if lands { passingDown(at: at) }
+        let path = Agent.fingerPath(from: node) // after a handle's down, as `touchesBegan` resolves it
         fingerPointer(.down, path, at: at, held: held)
         fingerPointer(.up, path, at: at, held: held)
         return snapshot.live(in: presenter) != nil && !node.disabled && !node.inert && node.window != nil
@@ -190,6 +232,25 @@ extension Agent {
                 if presenter.propagationStopped { break }
             }
         }
+    }
+
+    /// The `pointerdown` a finger landing at `window` (a window point) sends
+    /// each passing handle it begins in, as `passingReceive` sends a real
+    /// touch's: before the hit view's, without the modifiers, and in a
+    /// dispatch of its own, so stopping one does not stop the other. Each
+    /// handle is asked again at its turn: an earlier one's handler may have
+    /// hidden or covered it. Returns whether any heard it.
+    @discardableResult
+    func passingDown(at window: CGPoint) -> Bool {
+        var heard = false
+        #if os(iOS)
+        for snapshot in presenter.passingHandles(at: window, in: presenter.viewport.window).map(HeldNode.init) {
+            guard let handle = snapshot.live(in: presenter), handle.hearsPassingDown, handle.passingTakes(at: window) else { continue }
+            heard = true
+            presenter.propagating { presenter.pointer(handle.id, .down, fingerSample(.down, handle, at: window, held: "")) }
+        }
+        #endif
+        return heard
     }
 
     private func fingerSample(_ kind: PointerKind, _ node: NodeView, at window: CGPoint, held: String) -> PointerSample {
@@ -268,7 +329,7 @@ extension Agent {
         // activation, no press and no focus change.
         guard reach.layoutHit?.isLive ?? true, reach.lifetime?.isLive(in: presenter) ?? true, reach.presentationsOpen, reach.path?.isLive(in: presenter) ?? true, reach.invocation?.isLive(in: presenter) ?? true,
               let node = reach.reached?.live(in: presenter), !node.disabled else { return ["pressed": NSNull()] }
-        if let run = reach.run, !node.inert, node.activateInline(run) { return ["pressed": Int(run)] }
+        if let run = reach.run, !node.inert, node.activateInline(run, at: p) { return ["pressed": Int(run)] }
         if let href = reach.href {
             if node.pressReaderAtom(href) { return ["pressed": Int(node.id)] } // an inline atom (LLP 1045.000 D7)
             presenter.session?.follow(href)
@@ -500,7 +561,8 @@ extension Agent {
             // lands (a button inside the named row), when that is in the target.
             let p = windowPoint(at), seen = win.hitTest(p, with: nil)
             let hit = seen.flatMap { $0 === v || $0.isDescendant(of: v) ? $0 : nil } ?? v
-            let reach = Agent.heldReach(from: hit, x: p.x)
+            // A passing handle the touch begins in is offered it too, from the window (PassingHandleIOS.swift).
+            let reach = presenter.passingHandles(at: p, in: win).isEmpty ? Agent.heldReach(from: hit, x: p.x) : .contested
             guard case .pan(let node) = reach else {
                 // A drag's contact (`pan`) is a pan's or none: a finger held elsewhere moves nothing.
                 if req["pan"] != nil { return nil }
@@ -518,7 +580,8 @@ extension Agent {
                 var contact = AgentPan(node: nil, pressing: true, pointer: Agent.pointerNode(from: touched).map(HeldNode.init), path: Agent.fingerPath(from: touched),
                                        reach: fingerReach(touched, at: p), at: at, t: t, held: Agent.heldPrefix(req))
                 panPointer(contact, .down)
-                contact.reach?.rearm(presenter)
+                if presenter.navigation.holdsAgentTargets { contact.reach = nil }
+                else { contact.reach?.rearm(presenter) }
                 if let reach = contact.reach, reach.layoutHit?.isLive ?? true, reach.element == nil, reach.run == nil, reach.href == nil,
                    let target = reach.action?.live(in: presenter), !target.disabled, !target.inert,
                    target.handlers.contains("press") || target.defaultLink != nil || target.isNativeButton && presenter.invocation(of: target) != nil {
@@ -540,7 +603,8 @@ extension Agent {
             MainActor.assumeIsolated { HeldState.input(at: hit) } // where the finger lands, a held node inside the pan's included
             panContact = contact
             panPointer(contact, .down)
-            panContact?.reach?.rearm(presenter)
+            if presenter.navigation.holdsAgentTargets { panContact?.reach = nil }
+            else { panContact?.reach?.rearm(presenter) }
             return ["contact": Int(node.id), "phase": "down", "at": point(at), "delivery": "recognized"]
         }
         guard var contact = panContact else { return nil }
@@ -584,7 +648,12 @@ extension Agent {
             return ["phase": "hold", "at": point(contact.at), "delivery": "recognized"]
         case "up":
             panContact = nil
+            let moving = presenter.navigation.holdsAgentTargets
             panPointer(contact, .up)
+            if moving || presenter.navigation.holdsAgentTargets {
+                if contact.began { presenter.panRelease(node.id, 0, 0) }
+                return ["phase": "up", "cancelled": true, "at": point(contact.at), "delivery": "recognized"]
+            }
             if contact.began {
                 guard contact.node?.live(in: presenter) != nil else { return ["phase": "up", "delivery": "recognized"] }
                 // The lift is one frame after the last move, where it lands
@@ -656,6 +725,7 @@ extension Agent {
             return ["phase": "hold", "at": point(contact.at), "delivery": "recognized"]
         case "up", "cancel":
             panContact = nil
+            let moving = presenter.navigation.holdsAgentTargets
             // Released before the press runs, as `touchesEnded` releases it;
             // the pool reuses no pressed view, so this is still the one shown.
             if let node = contact.shown?.node, !node.hasPressContact { node.pressed = false; highlight(node, false) }
@@ -664,7 +734,7 @@ extension Agent {
             // The press its lift makes, against what it reached where it went
             // down: a lift beside that presses nothing, as a touch up outside
             // a control does.
-            guard phase == "up", let reach = contact.reach,
+            guard phase == "up", !moving, !presenter.navigation.holdsAgentTargets, let reach = contact.reach,
                   let start = reach.reached?.live(in: presenter),
                   let pressing = reach.action?.live(in: presenter) ?? reach.reached?.live(in: presenter),
                   pressing.window != nil else { return reply }
