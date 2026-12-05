@@ -81,6 +81,8 @@ The last row's 99th-percentile flip interval was 16.67 ms in every run.
 With only the DRM flip tracepoint enabled and no Vulkan audit, the integration
 reached 50.56 flips/s in one run. Three runs per candidate gave 59.68–59.87
 flips/s for both, with 15.06–15.09 and 14.74–14.79 GPU ms/flip respectively.
+Two 32-second runs of the final eight-draw build delivered 1,915 and 1,916 flips
+(59.84 and 59.87 flips/s). Five of the 3,829 intervals spanned two refreshes.
 The four settled scroll positions matched the reference along the shadows.
 The full frame differed by one colour level on ten pixels in one row number;
 the cause of that text difference remains open.
