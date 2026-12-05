@@ -1,6 +1,6 @@
 //! Draw a large solid interior without running its edge coverage shader, and
 //! exclude a large outer shadow's saturated border-box interior so the fragment
-//! shader only runs over its four outer strips.
+//! shader only runs around its perimeter.
 use crate::instance::{flags, Instance, Scissor};
 
 /// Minimal pass hooks shared by wgpu and direct Metal for solid/shadow splitting.
@@ -19,7 +19,7 @@ fn clip1_radii(i: &Instance) -> [f32; 4] {
     ]
 }
 
-fn shadow_interior(i: &Instance, scissor: Scissor) -> Option<Scissor> {
+fn shadow_interior(i: &Instance, scissor: Scissor) -> Option<(Scissor, f32)> {
     if i.flags & flags::CLIP1 == 0
         || !i.param[0].is_finite()
         || (i.param[0] > 0. && i.param[0] < 1.0e-30)
@@ -37,17 +37,35 @@ fn shadow_interior(i: &Instance, scissor: Scissor) -> Option<Scissor> {
     // so SrcOver shading produces transparent zero and can be skipped entirely.
     let radius = clip1_radii(i).into_iter().fold(0f32, f32::max);
     let margin = (radius + 1.).max(9.);
+    let inner = inset_scissor(i.clip1, margin, scissor);
+    (inner.width >= 32 && inner.height >= 32).then_some((inner, radius))
+}
+
+fn inset_scissor([x, y, w, h]: [f32; 4], margin: f32, scissor: Scissor) -> Scissor {
+    let right = x + w;
+    let bottom = y + h;
     let left = (x + margin).ceil().max(0.) as u32;
     let top = (y + margin).ceil().max(0.) as u32;
     let right = (right - margin).floor().max(0.) as u32;
     let bottom = (bottom - margin).floor().max(0.) as u32;
-    let inner = scissor.intersect(Scissor {
+    scissor.intersect(Scissor {
         x: left,
         y: top,
         width: right.saturating_sub(left),
         height: bottom.saturating_sub(top),
-    });
-    (inner.width >= 32 && inner.height >= 32).then_some(inner)
+    })
+}
+
+fn draw_scissored<P: SolidPass>(pass: &mut P, [l, t, r, b]: [u32; 4], index: u32) {
+    if l < r && t < b {
+        pass.set_scissor(Scissor {
+            x: l,
+            y: t,
+            width: r - l,
+            height: b - t,
+        });
+        pass.draw(index, index + 1);
+    }
 }
 
 fn draw_rim<P: SolidPass>(pass: &mut P, s: Scissor, center: Scissor, index: u32) {
@@ -59,15 +77,7 @@ fn draw_rim<P: SolidPass>(pass: &mut P, s: Scissor, center: Scissor, index: u32)
         (s.x, center.y, center.x, inner_bottom),
         (inner_right, center.y, right, inner_bottom),
     ] {
-        if l < r && t < b {
-            pass.set_scissor(Scissor {
-                x: l,
-                y: t,
-                width: r - l,
-                height: b - t,
-            });
-            pass.draw(index, index + 1);
-        }
+        draw_scissored(pass, [l, t, r, b], index);
     }
     pass.set_scissor(s);
 }
@@ -263,13 +273,31 @@ pub(super) fn draw<P: SolidPass>(
 pub(super) fn draw_shadow<P: SolidPass>(pass: &mut P, s: Scissor, start: u32, run: &[Instance]) {
     let mut pending = start;
     for (index, instance) in (start..).zip(run) {
-        let Some(center) = shadow_interior(instance, s) else {
+        let Some((center, radius)) = shadow_interior(instance, s) else {
             continue;
         };
         if pending < index {
             pass.draw(pending, index);
         }
-        draw_rim(pass, s, center, index);
+        if instance.flags == flags::CLIP1 {
+            // Both straight bands miss every corner: their clip coverage is saturated.
+            let outer = inset_scissor(instance.clip1, 2., s);
+            let corner = inset_scissor(instance.clip1, (radius + 1.).max(2.), s);
+            draw_rim(pass, s, outer, index);
+            let (right, bottom) = (outer.x + outer.width, outer.y + outer.height);
+            let (inner_right, inner_bottom) = (corner.x + corner.width, corner.y + corner.height);
+            for (l, t, r, b) in [
+                (outer.x, outer.y, corner.x, corner.y),
+                (inner_right, outer.y, right, corner.y),
+                (outer.x, inner_bottom, corner.x, bottom),
+                (inner_right, inner_bottom, right, bottom),
+            ] {
+                draw_scissored(pass, [l, t, r, b], index);
+            }
+            pass.set_scissor(s);
+        } else {
+            draw_rim(pass, s, center, index);
+        }
         pending = index + 1;
     }
     let end = start + run.len() as u32;
@@ -568,3 +596,6 @@ mod tests {
         assert_eq!(device.readback(target).unwrap(), expected_mixed);
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod shadow_rim_tests;

@@ -57,6 +57,34 @@ frame rate on the same panel and input trace. Several upstream changes separate
 that release from the December builds, so the remaining gap cannot be
 attributed to the dedicated shader alone.
 
+### Rounded shadow coverage during the photo-list scroll
+
+On the same Pi 4, skipping only the card-shadow draws reduced V3D time per
+completed flip from 18.61 to 7.98 ms on the integration and from 13.14 to
+8.20 ms on the previous fork. The rotation pass stayed near 1.9 ms in both.
+
+For a large rounded card with a single clip, Ink can omit two intersecting
+bands inside its opaque border box. It draws the four outer strips and up to
+four corners. Beyond an edge of the box the rounded clip also has zero
+coverage, so that fragment can use the original shadow without evaluating
+the corner clip. Both shortcuts keep the upstream shadow integral and its
+fallback.
+
+| 16 s photo-list drag, 90° direct Vulkan | Runs | V3D ms / flip | Completed flips/s | Consecutive 60 Hz refreshes |
+| --- | ---: | ---: | ---: | ---: |
+| Integrated upstream renderer | 2 | 18.58–18.64 | 51.00–51.12 | 82.82–82.86% |
+| One wider interior and the exterior clip shortcut | 5 | 15.06–15.12 | 57.87–59.87 | 96.54–100% |
+| Both interior bands and the same clip shortcut | 4 | 14.75–14.80 | 59.62–59.81 | 99.68–99.90% |
+
+The ranges are individual runs with Vulkan and kernel tracing enabled.
+The last row's 99th-percentile flip interval was 16.67 ms in every run.
+With only the DRM flip tracepoint enabled and no Vulkan audit, the integration
+reached 50.56 flips/s in one run. Three runs per candidate gave 59.68–59.87
+flips/s for both, with 15.06–15.09 and 14.74–14.79 GPU ms/flip respectively.
+The four settled scroll positions matched the reference along the shadows.
+The full frame differed by one colour level on ten pixels in one row number;
+the cause of that text difference remains open.
+
 ### V3D fragment statistics
 
 Separate cold runs used `V3D_DEBUG=shaderdb`. The fixed `Shadow/Solid/CLIP1`
