@@ -201,7 +201,7 @@ impl<D: DataSource> Runner<D> {
     fn report_cause(&mut self, by: Reporter) -> Cause {
         match by {
             Reporter::Answer(target) => (self.pending.iter())
-                .filter(|p| p.target == target && p.reask_at.is_none())
+                .filter(|p| p.target == target && !p.unsent())
                 .map(|p| self.ticket_cause(p.ticket))
                 .fold(self.cause_for(target), |a, b| self.join_causes(a, b)),
             Reporter::Tool => {
@@ -214,6 +214,8 @@ impl<D: DataSource> Runner<D> {
                 self.data_cause().fresh(id)
             }
         }
+        // A package's report is its own event: no lineage (LLP 1123 D6).
+        .untraced()
     }
 
     /// Request `p` is let go by the commit being made: one with effects is
@@ -295,16 +297,7 @@ impl<D: DataSource> Runner<D> {
         if self.poisoned {
             letting.clear();
         }
-        let in_flight: Vec<InFlight<'_>> = letting
-            .iter()
-            .map(|(p, _)| InFlight {
-                target: p.target,
-                source: &p.source,
-                args: &p.args,
-                fetch: p.fetch,
-                continuation: p.continuation,
-            })
-            .collect();
+        let in_flight: Vec<InFlight<'_>> = letting.iter().map(|(p, _)| p.source_flight()).collect();
         let kept = self.data.keep_sent(&self.store, &in_flight, refused);
         for ((p, authority), token) in letting.iter().zip(kept) {
             if let Some(token) = token {
@@ -396,6 +389,8 @@ impl<D: DataSource> Runner<D> {
     /// turn's writes standing: they were in the store before its checkpoint.
     fn module_commit(&mut self, wrote: bool) -> Result<CommitReceipt, RunnerError> {
         let mut now = Vec::new();
+        // A turn with no lineage asks its readers again with none (LLP 1123 D6).
+        let untraced = !self.cause().independent();
         if wrote {
             let revision = self.store.revision();
             // An upload is asked once for its arguments (LLP 1016.000 D10).
@@ -411,6 +406,7 @@ impl<D: DataSource> Runner<D> {
                         && !p.held
                     {
                         p.ask_again.refresh = true;
+                        p.ask_again.untraced |= untraced;
                         p.module_again = Some(revision);
                         again.push(p.ticket);
                     }

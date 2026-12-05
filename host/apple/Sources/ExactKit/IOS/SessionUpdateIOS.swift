@@ -1,12 +1,15 @@
 // The session's update on iOS (LLP 1123 D2): what the session view reports in the document's space, which the boxes
 // outside every owner read, sampled from the same UIKit values as an owner's update.
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 
 extension Presenter {
     /// The session's update for the session view `view`, in the document's space as the kernel reads each field.
     ///
-    /// The band is how far the session view's unsafe area reaches into the document on each edge (`band(document:safe:)`).
+    /// The band is how far the session view's unsafe area reaches into the document on each edge (`band(document:safe:)`);
+    /// the margins, how far the view's safe area sets the page's area in from the view's edges where the page is fitted
+    /// inside it (`pageMargins`, LLP 1123 D13, "The session's margins"), at most the band's depth there and 0 where the
+    /// document covers the view.
     /// The targets are the chain of the controller holding the session view, its own entry that controller's view, and
     /// the relations beside it, the session view among them; with no controller the chain is empty. The keyboard and
     /// the reserved regions are where a person sees them in the document (`documentRect`), as an owner's are in its
@@ -19,7 +22,9 @@ extension Presenter {
     package func sessionUpdate(of view: UIView) -> SessionUpdateWire {
         var update = SessionUpdateWire()
         let safe = viewport.convert(view.bounds.inset(by: view.safeAreaInsets), from: view)
-        update.band = Self.band(document: viewport.bounds.inset(by: pageMargins), safe: safe)
+        let page = viewport.bounds.inset(by: pageMargins)
+        update.band = Self.band(document: page, safe: safe)
+        update.margins = Self.margins(page: page, whole: viewport.convert(view.bounds, from: view), safe: safe)
         var responder = view.next
         while let next = responder, !(next is UIViewController) { responder = next.next }
         let controller = responder as? UIViewController
@@ -33,9 +38,12 @@ extension Presenter {
         }
         update.keyboardPolicy = policy
         guard let window = view.window else { return update }
+        // tvOS's keyboard is a screen of its own, which the document never lies under
+        #if os(iOS)
         if let sampler = KeyboardSampleIOS.existing(in: window) {
             update.keyboard = sampler.sample.map { .shown(frame: documentRect($0.frame, from: window), docked: $0.docked) } ?? .dismissed
         }
+        #endif
         if let controller {
             let tabs = sequence(first: controller, next: \.parent).lazy.compactMap { $0 as? UITabBarController }.first
             update.configuration = OwnerUpdateIOS.configuration(of: controller, view: view, tabs: tabs)
@@ -57,6 +65,15 @@ extension Presenter {
     /// less the page's origin, its scroll and margins (`viewportPoints`), scaled as the viewport is.
     package func documentRect(_ rect: CGRect, from view: UIView?) -> CGRect {
         viewportPoints(viewport.convert(rect, from: view))
+    }
+
+    /// How far the page's area `page` lies in from the view's edges `whole` on each edge where the view's safe area `safe`
+    /// sets it in, all in one space: the session's margins, at most the safe-area inset there, 0 where the page reaches
+    /// the view's edge (LLP 1123 D13).
+    package static func margins(page: CGRect, whole: CGRect, safe: CGRect) -> OwnerUpdateWire.Edges {
+        let inset = { (depth: CGFloat, band: CGFloat) in min(max(0, depth), max(0, band)) }
+        return .init(top: inset(page.minY - whole.minY, safe.minY - whole.minY), right: inset(whole.maxX - page.maxX, whole.maxX - safe.maxX),
+                     bottom: inset(whole.maxY - page.maxY, whole.maxY - safe.maxY), left: inset(page.minX - whole.minX, safe.minX - whole.minX))
     }
 
     /// How far the unsafe area reaches into `document` on each edge, both in one space: `safe` is the safe area's

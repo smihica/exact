@@ -1,17 +1,18 @@
 import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { captureWebProducts, cargoContractReads, changedContractReads, contractReadReceipt, loopWebDist, privateNativeBuild, privateWebBuild } from './web-build.mjs';
 import { appleArtifacts } from '../host/apple/build.mjs';
 import { buildFirst, failureSummary, nativeBuild, planOverride } from './agent-build.mjs';
 import { oneScheme, webBuildFailure } from './app-cli.mjs';
+import { BESIDE_APP_MARKER, generatedPin } from './app-shells.mjs';
 import { linkedBakeDir } from './linked-plan.mjs';
 import { bakeTarget, buildBake, pendingBuildInputs, resolveApp } from './app.mjs';
 import { pinned } from './test-workspace.mjs';
-import { webChanges, webInputDigests, webInputPresent } from './agent-launch.mjs';
+import { receiptChanges, webChanges, webInputDigests, webInputPresent } from './agent-launch.mjs';
 import { replaceBuild } from '../host/web/serve.mjs';
 
 // A recorded input in a tree the build copies whole is still one only when no part of its path from the tree's root is a
@@ -48,7 +49,7 @@ test("a failed build's summary keeps the compiler's first error", () => {
 // mixed app's bake says its refusals there (js/bake, the generated shell's build.rs).
 test("a failed build script's stderr is said under Cargo's line", () => {
   const line = 'error: failed to run custom build command for `demo-web v0.1.0 (/app/.exact/shells/web)`';
-  const ran = "process didn't exit successfully: `/app/target/debug/build/demo-web-1/build-script-build` (exit status: 1)";
+  const ran = "process didn't exit successfully: `/app/target/debug/build/demo-web/0123456789abcdef/out/build_script_build` (exit status: 1)";
   const failed = (stderr, { stdout = ['cargo:rerun-if-env-changed=EXACT_VARIANT'], causes = [ran], note = false } = {}) => [
     '   Compiling demo-web v0.1.0 (/app/.exact/shells/web)',
     line,
@@ -78,7 +79,7 @@ test("a failed build script's stderr is said under Cargo's line", () => {
   expect(webBuildFailure(failed(['refused'], { stdout: ['cargo:rerun-if-changed=x', 'error: on stdout'] }))).toEqual(said('error: on stdout', 'refused'));
   // A script that wrote nothing to stderr: how it ended, and what it wrote to stdout besides Cargo's directives.
   expect(webBuildFailure(failed(null, { stdout: ['cargo:rerun-if-changed=x', 'error: missing schema'] }))).toEqual(said(ran, 'error: missing schema'));
-  const never = ['could not execute process `/app/target/debug/build/demo-web-1/build-script-build` (never executed)', '', 'Caused by:', 'Permission denied (os error 13)'];
+  const never = ['could not execute process `/app/target/debug/build/demo-web/0123456789abcdef/out/build_script_build` (never executed)', '', 'Caused by:', 'Permission denied (os error 13)'];
   expect(webBuildFailure(failed(null, { stdout: null, causes: never }))).toEqual(said(never[0], never[3]));
   // A colour warning the script quotes is its own line, not a site the colours' one line folds in.
   const colour = (n) => `app.contract:${n}:3 warning [lower-colour-one-scheme] colour ${n}`;
@@ -201,6 +202,26 @@ test.each(['app.wasm', 'app.hbc', 'app.js'])('packaging retains %s after another
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a web build is stale once app.ts is deleted, and its rebuild is fresh though the earlier TypeScript record stays', () => {
+  const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-web-deleted-app-ts-')));
+  const app = { dir, manifest: {} }, dist = resolve(dir, 'dist'), source = resolve(dir, 'app.ts'), text = "export const grants = '';\n";
+  try {
+    mkdirSync(dist);
+    mkdirSync(resolve(dir, '.exact'));
+    writeFileSync(source, text);
+    const recorded = { modules: [['app.ts', source]], types: [], reads: [{ kind: 'file', path: source, digest: createHash('sha256').update(text).digest('hex') }] };
+    const build = sourceInputs => writeFileSync(resolve(dist, '.exact-build.json'), JSON.stringify({ target: 'js', inputs: webInputDigests(app, true, [], sourceInputs), inputRoots: [], sourceInputs }));
+    writeFileSync(resolve(dir, '.exact/typescript-inputs.json'), JSON.stringify(recorded));
+    build(recorded);
+    expect(webChanges(dist, app).all).toEqual([]);
+    rmSync(source);
+    expect(webChanges(dist, app).all).toEqual([source]);
+    // The rebuild records no TypeScript inputs. The earlier build's record beside the app, kept here, still names app.ts.
+    build();
+    expect(webChanges(dist, app).all).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('native verification owns its captures, products, bundle and receipt through launch', () => {
   const app = resolveApp('caltrain'), builds = ['test', 'verify', 'agent'].map(kind => privateNativeBuild(app, kind));
   const previous = process.env.EXACT_APPLE_OUTPUT;
@@ -224,29 +245,35 @@ test('native verification owns its captures, products, bundle and receipt throug
   }
 });
 
+/** An Apple host crate whose build script writes what a bake's receipt reads, for the app id in `FIXTURE_APP`. */
+const hostCrate = target => ({
+  'Cargo.toml': '[package]\nname="receipt-apple"\nversion="0.1.0"\nedition="2021"\n',
+  'src/lib.rs': 'pub const APP: &str = include_str!(concat!(env!("OUT_DIR"), "/logic.rs"));',
+  'build.rs': `fn main() {
+    println!("cargo:rerun-if-env-changed=FIXTURE_APP");
+    let id = std::env::var("FIXTURE_APP").unwrap();
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    std::fs::write(out.join("logic.rs"), &id).unwrap();
+    std::fs::write(out.join("app.plan"), b"plan").unwrap();
+    std::fs::write(out.join("compat.json"), r#"${JSON.stringify({ target, inputs: { platform: 'macos', app: 'APP_ID', keys: [], store: { L: '0' } } })}"#.replace("APP_ID", &id)).unwrap();
+    std::fs::write(out.join("artifacts.json"), r#"{"version":1,"artifacts":[],"sources":{}}"#).unwrap();
+  }`,
+});
+
 test.skipIf(process.platform !== 'darwin')('each Apple receipt stays fresh after Cargo builds the other install', () => {
   const dir = pinned(realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-variant-receipt-'))));
   const write = (file, text) => writeFileSync(resolve(dir, file), text);
-  const base = 'dev.exact.receipt', target = bakeTarget('macos');
+  const base = 'dev.exact.receipt', target = bakeTarget('macos'), crate = hostCrate(target);
   try {
     mkdirSync(resolve(dir, 'src'));
     mkdirSync(resolve(dir, 'cargo-home'));
     const configure = name => write('cargo-home/config.toml', `[build]\nbuild-dir=${JSON.stringify(resolve(dir, name))}\n`);
     configure('intermediates');
     const prepare = () => {
-      if (!existsSync(resolve(dir, 'Cargo.toml'))) write('Cargo.toml', '[workspace]\n[package]\nname="receipt-apple"\nversion="0.1.0"\nedition="2021"\n');
+      if (!existsSync(resolve(dir, 'Cargo.toml'))) write('Cargo.toml', `[workspace]\n${crate['Cargo.toml']}`);
     };
     write('app.contract', 'component App\n  text "Receipt"\n');
-    write('src/lib.rs', 'pub const APP: &str = include_str!(concat!(env!("OUT_DIR"), "/logic.rs"));');
-    write('build.rs', `fn main() {
-      println!("cargo:rerun-if-env-changed=FIXTURE_APP");
-      let id = std::env::var("FIXTURE_APP").unwrap();
-      let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-      std::fs::write(out.join("logic.rs"), &id).unwrap();
-      std::fs::write(out.join("app.plan"), b"plan").unwrap();
-      std::fs::write(out.join("compat.json"), r#"${JSON.stringify({ target, inputs: { platform: 'macos', app: 'APP_ID', keys: [], store: { L: '0' } } })}"#.replace("APP_ID", &id)).unwrap();
-      std::fs::write(out.join("artifacts.json"), r#"{"version":1,"artifacts":[],"sources":{}}"#).unwrap();
-    }`);
+    for (const file of ['src/lib.rs', 'build.rs']) write(file, crate[file]);
     const bake = id => {
       const manifest = { app: { id, name: 'Receipt' }, rust: false, ...(id === base ? {} : { variant: { name: 'dev', base } }) };
       const app = { dir, workspace: dir, target: resolve(dir, 'target'), name: 'receipt', id, manifest, prepare, crate: () => 'receipt-apple' };
@@ -264,6 +291,37 @@ test.skipIf(process.platform !== 'darwin')('each Apple receipt stays fresh after
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 60_000);
 
+test.skipIf(process.platform !== 'darwin')("an Apple build that writes its generated workspace is fresh; an edit to what it generated makes it stale", () => {
+  const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-first-build-'))), workspace = resolve(dir, '.exact/shells');
+  const id = 'dev.exact.receipt', target = bakeTarget('macos'), authored = new Date(Date.now() - 60_000), started = new Date(Date.now() - 30_000);
+  try {
+    writeFileSync(resolve(dir, 'app.contract'), 'component App\n  text "Receipt"\n');
+    utimesSync(resolve(dir, 'app.contract'), authored, authored);
+    // The build's own step writes the workspace and the pin beside the app, as a first build does: each is newer than the build's start.
+    const prepare = () => {
+      writeFileSync(resolve(dir, 'rust-toolchain.toml'), BESIDE_APP_MARKER + readFileSync(resolve(import.meta.dir, '../rust-toolchain.toml'), 'utf8'));
+      for (const [file, text] of [['Cargo.toml', '[workspace]\nmembers=["apple"]\nresolver="2"\n'], ...Object.entries(hostCrate(target)).map(([file, text]) => [`apple/${file}`, text])]) {
+        mkdirSync(dirname(resolve(workspace, file)), { recursive: true });
+        writeFileSync(resolve(workspace, file), text);
+      }
+    };
+    const app = { dir, workspace, generated: true, target: resolve(dir, 'target'), name: 'receipt', id, manifest: { app: { id, name: 'Receipt' }, rust: false }, prepare, crate: () => 'receipt-apple' };
+    const build = buildBake(app, 'macos', target, { profile: 'dev', output: resolve(dir, 'target/bakes'), env: { FIXTURE_APP: id, EXACT_UPDATE_TRUST: 'development' } });
+    const receipt = resolve(dir, 'target/receipt.json'), generated = [resolve(workspace, 'apple/build.rs'), resolve(dir, 'rust-toolchain.toml')];
+    writeFileSync(receipt, JSON.stringify({ target, started: started.toISOString(), build }));
+    const changed = () => receiptChanges(receipt, app).map(path => resolve(import.meta.dir, '..', path));
+    for (const file of generated) expect(statSync(file).mtimeMs).toBeGreaterThan(+started);
+    expect(changed()).toEqual([]);
+    for (const file of generated) {
+      writeFileSync(file, `${readFileSync(file, 'utf8')}\n`);
+      expect(changed()).toContain(file);
+    }
+    // A pin the app wrote is no build's: it keeps the build's start as its bound.
+    writeFileSync(generated[1], '[toolchain]\nchannel = "stable"\n');
+    expect(generatedPin(dir)).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 60_000);
+
 test.each(['ios', 'macos'])('repeated private %s drives reuse a validated build', async host => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-native-reuse-')), saved = { ...process.env };
   const sha256 = text => createHash('sha256').update(text).digest('hex');
@@ -275,6 +333,8 @@ test.each(['ios', 'macos'])('repeated private %s drives reuse a validated build'
     writeFileSync(resolve(dir, 'app.contract'), 'component App\n  text "Ready"\n');
     const source = resolve(dir, 'native.swift'); writeFileSync(source, 'native source');
     const base = resolveApp(dir);
+    const withFrameworkLink = host === 'macos' && process.platform !== 'win32';
+    const frameworkVersions = 'Contents/Frameworks/Fixture.framework/Versions';
     const drive = async (plan = false, exit = 0, app = base) => {
       const module = { appId: app.id, abi: 1, grants: '', surfaces: {}, bytecodeVersion: 96 };
       const owned = privateNativeBuild(app, 'agent'); outputs.push(owned);
@@ -289,6 +349,12 @@ test.each(['ios', 'macos'])('repeated private %s drives reuse a validated build'
         const paths = appleArtifacts(app, { destination: host === 'ios' ? 'ios-simulator' : 'macos' });
         const bin = host === 'ios' ? resolve(paths.bundle, paths.executable) : resolve(paths.bundle, 'Contents/MacOS', paths.executable);
         mkdirSync(resolve(bin, '..'), { recursive: true }); writeFileSync(bin, 'executable');
+        if (withFrameworkLink) {
+          const versions = resolve(paths.bundle, frameworkVersions);
+          mkdirSync(resolve(versions, 'A'), { recursive: true });
+          const current = resolve(versions, 'Current');
+          if (!existsSync(current)) symlinkSync('A', current, 'dir');
+        }
         const generated = resolve(owned.env.EXACT_BAKE_OUTPUT, 'module.bin');
         mkdirSync(resolve(generated, '..'), { recursive: true }); writeFileSync(generated, 'captured input');
         const linked = linkedBakeDir(process.env, host, paths.target);
@@ -309,6 +375,7 @@ test.each(['ios', 'macos'])('repeated private %s drives reuse a validated build'
       if (plan) expect(planOverride(host, app, state)).not.toBeNull();
       else expect(state.changed).toEqual([]);
       const paths = appleArtifacts(app, { destination: host === 'ios' ? 'ios-simulator' : 'macos' });
+      if (withFrameworkLink) expect(readlinkSync(resolve(paths.bundle, frameworkVersions, 'Current'))).toBe('A');
       expect(readFileSync(host === 'ios' ? resolve(paths.bundle, 'receipt.json') : resolve(paths.bundle, 'Contents/Resources/receipt.json'), 'utf8')).toBe(receipts.get(app.id));
       owned.close(exit);
       expect(existsSync(owned.env.EXACT_APPLE_OUTPUT)).toBe(false);
@@ -317,6 +384,9 @@ test.each(['ios', 'macos'])('repeated private %s drives reuse a validated build'
     const cache = resolve(base.target, 'native-reuse', identity, host, 'development/current');
     await drive();
     const firstArtifact = readFileSync(resolve(cache, 'artifact.json'), 'utf8');
+    if (withFrameworkLink) {
+      expect(JSON.parse(firstArtifact).files.find(([path]) => path.endsWith(`/${frameworkVersions}/Current`))?.slice(1)).toEqual(['link', 'A']);
+    }
     await drive();
     expect(readFileSync(resolve(cache, 'artifact.json'), 'utf8')).toBe(firstArtifact);
     expect(builds).toBe(1);
@@ -437,25 +507,28 @@ test('paired module capture includes bytecode named only by the embedded receipt
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('JS Rust producers generate privately and read grants from their captured module', async () => {
-  const { cpSync } = await import('node:fs');
+test('JS Rust producers generate privately and read grants and host imports from their captured module', async () => {
+  const { copyBytes } = await import('../host/web-js/glue.mjs');
   const source = readFileSync(resolve(import.meta.dir, '../host/web-js/build.mjs'), 'utf8');
   const start = source.indexOf('if (rustLinked) {\n  mkdirSync');
   const body = source.slice(start, source.indexOf('// The granted secrets:', start));
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-js-rust-owner-')), out = resolve(dir, 'out'), gen = resolve(out, '.gen');
   try {
-    mkdirSync(gen, { recursive: true }); writeFileSync(resolve(gen, 'app.bind.plan'), 'plan');
-    const env = { resolve, mkdirSync, existsSync, dirname: path => resolve(path, '..'), cpSync, readFileSync, createHash,
-      rustLinked: true, root: dir, sep: '/', moduleSourceDirs: () => [], devReload: true, production: false, devLogic: [], opt: () => null, out, gen, app: 'fixture', canvas2d: false, appDir: dir, ts: false,
+    let read, inspected;
+    const env = { resolve, mkdirSync, copyBytes,
+      rustLinked: true, devReload: true, production: false, devLogic: [], out, ts: false,
       normalizeGrants: () => ({ entries: [] }),
       builtModule() {
         const at = resolve(gen, 'rust-module'); mkdirSync(at, { recursive: true });
         const path = resolve(at, 'app.module.wasm'); writeFileSync(path, 'captured'); return path;
       },
-      async moduleGrants(path) { expect(path).toBe(resolve(out, 'rust/wasm/app.module.wasm')); return ''; },
+      async moduleGrants(path) { read = [path, readFileSync(path, 'utf8')]; return ''; },
+      moduleHostImports(path) { inspected = [path, readFileSync(path, 'utf8')]; return { loader: 'rust-data.js', clock: false, sha256: 'captured' }; },
     };
-    await new Function('env', `return (async () => {const {${Object.keys(env).join(',')}} = env; let moduleStorage, rustGrants, rustGrantSet; ${body}})();`)(env);
-    expect(readFileSync(resolve(out, 'rust/wasm/app.module.wasm'), 'utf8')).toBe('captured');
+    await new Function('env', `return (async () => {const {${Object.keys(env).join(',')}} = env; let moduleStorage, rustGrants, rustHost, rustGrantSet; ${body}})();`)(env);
+    expect(read).toEqual([resolve(out, 'rust/wasm/app.module.wasm'), 'captured']);
+    expect(inspected).toEqual(read);
+    expect(env.devLogic).toEqual([['rust', 'captured']]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -463,16 +536,24 @@ test('a Rust module holds its Cargo product claim from writing inputs through ca
   const { awaitBuildOutput } = await import('./app.mjs');
   const { lockHeld } = await import('../host/web/build-lock.mjs');
   const source = readFileSync(resolve(import.meta.dir, '../host/web-js/module.mjs'), 'utf8');
-  const body = source.slice(source.indexOf('function module('), source.indexOf('\nexport function buildModule'));
+  // A top-level function's source runs to the first line that is only `}`, its own closing brace.
+  const body = ['module', 'prepareModule'].map((name) => {
+    const start = source.indexOf(`\nfunction ${name}(`);
+    expect(start).toBeGreaterThan(-1);
+    return source.slice(start, source.indexOf('\n}\n', start) + 2);
+  }).join('');
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-js-rust-cargo-')), out = resolve(dir, 'private');
-  const lock = resolve(dir, '.claims/fixture.lock.flock');
+  const lock = resolve(dir, '.claims/fixture.lock.flock'), manifest = resolve(dir, 'Cargo.toml');
   try {
-    const env = { TARGET: dir, WEB: 'fixture', createHash, readFileSync, writeFileSync,
+    const env = { TARGET: dir, createHash, readFileSync, writeFileSync,
       WASM_OPT: () => 'fixture', OPT: [],
-      moduleMetadata: () => ({ metadata: { packages: [] }, locked: false }), refreshCargoRustBindings() {},
-      resolve, dirname: path => resolve(path, '..'), realpathSync, mkdirSync, cpSync, existsSync, statSync, awaitBuildOutput, moduleDepInfo: new Map(),
-      fresh: () => false, cargoWasm() {
+      moduleMetadata: () => ({ metadata: { packages: [] }, locked: false }), refreshCargoRustBindings() {}, usesWasmGetrandom: () => false,
+      checkWasmModuleImports() { expect(lockHeld(lock)).toBe(true); },
+      resolve, dirname: path => resolve(path, '..'), mkdirSync, existsSync, awaitBuildOutput, moduleDepInfo: new Map(),
+      cpSync(...args) { expect(lockHeld(lock)).toBe(true); cpSync(...args); },
+      cargoWasm() {
         expect(lockHeld(lock)).toBe(true);
+        expect(readFileSync(manifest, 'utf8')).toBe('wrapper manifest');
         const wasm = resolve(dir, 'wasm32-unknown-unknown/release/fixture.wasm');
         mkdirSync(resolve(wasm, '..'), { recursive: true }); writeFileSync(wasm, 'module');
         return { status: 0 };
@@ -480,7 +561,6 @@ test('a Rust module holds its Cargo product claim from writing inputs through ca
       replace: (path, write) => write(path), optimize(from, to) { expect(lockHeld(lock)).toBe(true); writeFileSync(to, 'captured module'); },
     };
     const build = new Function('env', `const {${Object.keys(env).join(',')}} = env; ${body}; return module;`)(env);
-    const manifest = resolve(dir, 'Cargo.toml');
     const built = build(manifest, 'fixture', out, 'fixture', () => {
       expect(lockHeld(lock)).toBe(true);
       writeFileSync(manifest, 'wrapper manifest');
@@ -526,12 +606,13 @@ test('Windows test, agent and verify allocate private outputs before preparing c
 });
 
 test.each([
-  [[], undefined, 'development'],
-  [['--release'], undefined, 'production'],
-  [['--release'], 'development', 'development'],
-])('Windows packaging selects the executable and trust for %j with %s trust', async (args, trust, expected) => {
+  [[], undefined, false, 'development', false],
+  [['--release'], undefined, false, 'production', true],
+  [['--release'], 'development', false, 'development', true],
+  [['--release'], undefined, true, 'production', false],
+])('Windows packaging selects executable, CRT runtime and trust for %j (trust=%p, staticCrt=%p)', async (args, trust, staticCrt, expected, expectsRuntime) => {
   const { copyFileSync } = await import('node:fs');
-  const { windowsRuntime, writePackagedReceipt } = await import('../host/windows/build.mjs');
+  const { assertNoVcRuntimeImports, readPackagedProducts, removeStalePackagedDlls, windowsRuntime, writeAtomic, writePackagedReceipt } = await import('../host/windows/build.mjs');
   const { windowsBuild } = await import('./agent-build.mjs');
   const source = readFileSync(resolve(import.meta.dir, '../host/windows/build.mjs'), 'utf8');
   const start = source.indexOf('if (import.meta.main) {') + 'if (import.meta.main) {'.length;
@@ -549,30 +630,57 @@ test.each([
       for (const dll of ['vcruntime140.dll', 'msvcp140.dll']) writeFileSync(resolve(crt, dll), arch);
       writeFileSync(resolve(crt, 'runtime.pdb'), 'symbols');
     }
+    const output = build.env.EXACT_WINDOWS_OUTPUT;
+    mkdirSync(output, { recursive: true });
+    // Seed one owned stale DLL (matching prior receipt digest), one user-modified DLL (mismatched digest),
+    // and one unrelated user DLL so cleanup deletes only unmodified prior packaged DLLs.
+    const staleSha = createHash('sha256').update('stale-owned').digest('hex');
+    const oldModifiedSha = createHash('sha256').update('original-msvcp').digest('hex');
+    writeFileSync(resolve(output, 'vcruntime140.dll'), 'stale-owned');
+    writeFileSync(resolve(output, 'msvcp140.dll'), 'user-replacement');
+    writeFileSync(resolve(output, 'user.dll'), 'keep');
+    writeFileSync(resolve(output, 'receipt.json'), JSON.stringify({
+      build: { products: [
+        { path: 'fixture.exe', sha256: createHash('sha256').update('old-exe').digest('hex') },
+        { path: 'vcruntime140.dll', sha256: staleSha },
+        { path: 'msvcp140.dll', sha256: oldModifiedSha },
+      ] },
+    }));
+    let runtimeCalls = 0;
+    const warnings = [];
     const env = { process: { platform: 'win32', argv: [], env: { ...build.env, EXACT_UPDATE_TRUST: trust } }, guardFlags: () => args, resolveApp: () => app, noWindowsHost: () => null, prepareShaders() {},
-      bakeTarget: () => 'x86_64-pc-windows-msvc', pickIcon: () => null, resolve, mkdirSync, developmentBuildEnv: () => build.env,
-      copyFileSync, readFileSync, writeFileSync, createHash, windowsFile: (_app, path) => path.endsWith('.exe') ? 'fixture.exe' : basename(path), closeOpened() {}, syncStaticTree() {}, copyShaders() {},
-      windowsRuntime: target => windowsRuntime(target, { VCToolsRedistDir: redist }), writePackagedReceipt, unclaimedNote: () => null, console: { log() {} },
+      bakeTarget: () => 'x86_64-pc-windows-msvc', prepareWindowsIcon: () => '', resolve, tmpdir, mkdirSync, realpathSync: p => p, developmentBuildEnv: () => build.env,
+      copyFileSync, readFileSync, writeFileSync, createHash, windowsFile: (_app, path) => path.endsWith('.exe') ? 'fixture.exe' : basename(path), closeOpened() {}, packageStaticTrees() {}, copyShaders() {},
+      awaitBuildOutput: () => () => {}, readPackagedProducts, assertNoVcRuntimeImports, writeAtomic,
+      windowsRuntime: target => { runtimeCalls++; return windowsRuntime(target, { VCToolsRedistDir: redist }); },
+      removeStalePackagedDlls: (out, prev, kept, opts) => removeStalePackagedDlls(out, prev, kept, { ...opts, warn: line => warnings.push(line) }),
+      writePackagedReceipt, unclaimedNote: () => null, console: { log() {}, error(line) { warnings.push(line); } },
       buildBake(app, kind, target, options) {
         expect(options.env.EXACT_UPDATE_TRUST).toBe(expected);
+        options.beforeBuild?.({ staticCrt });
         const receipt = { products: [{ path, sha256: createHash('sha256').update('first executable').digest('hex') }], compat: {} };
         options.capture(receipt); writeFileSync(path, 'later executable'); return receipt;
       },
     };
     await new Function('env', `return (async()=>{const {${Object.keys(env).join(',')}} = env; ${body}})();`)(env);
+    expect(runtimeCalls).toBe(expectsRuntime ? 1 : 0);
     const selected = windowsBuild(app).bin;
-    expect(selected).toBe(resolve(build.env.EXACT_WINDOWS_OUTPUT, 'fixture.exe'));
+    expect(selected).toBe(resolve(output, 'fixture.exe'));
     expect(readFileSync(selected, 'utf8')).toBe('first executable');
-    const output = build.env.EXACT_WINDOWS_OUTPUT;
     const receipt = JSON.parse(readFileSync(resolve(output, 'receipt.json'), 'utf8')).build;
-    for (const dll of ['vcruntime140.dll', 'msvcp140.dll']) {
-      const packaged = resolve(output, dll);
-      expect(existsSync(packaged)).toBe(args.includes('--release'));
-      if (args.includes('--release')) {
-        expect(readFileSync(packaged, 'utf8')).toBe('x64');
+    expect(existsSync(resolve(output, 'vcruntime140.dll'))).toBe(expectsRuntime);
+    if (expectsRuntime) {
+      for (const dll of ['vcruntime140.dll', 'msvcp140.dll']) {
+        expect(readFileSync(resolve(output, dll), 'utf8')).toBe('x64');
         expect(receipt.products).toContainEqual({ path: dll, sha256: createHash('sha256').update('x64').digest('hex') });
       }
+    } else {
+      expect(receipt.products.map(product => product.path)).toEqual(['fixture.exe']);
+      // User-modified replacement DLL is left untouched with a warning rather than deleted.
+      expect(readFileSync(resolve(output, 'msvcp140.dll'), 'utf8')).toBe('user-replacement');
+      expect(warnings.some(line => line.includes('msvcp140.dll'))).toBe(true);
     }
+    expect(readFileSync(resolve(output, 'user.dll'), 'utf8')).toBe('keep');
     expect(existsSync(resolve(output, 'runtime.pdb'))).toBe(false);
   } finally {
     if (before === undefined) delete process.env.EXACT_WINDOWS_OUTPUT; else process.env.EXACT_WINDOWS_OUTPUT = before;

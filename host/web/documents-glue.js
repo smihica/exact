@@ -12,7 +12,8 @@
 // browser's do.
 import { coversPath } from './grant-admission.js';
 import { storageKey } from './storage-environment.js';
-import { carries } from './drag-in.js';
+import { applyHoverVerdict, carries, dragEvent, editableFieldAt, evaluateAt, hasTransferData, offerFromTransfer, stopPreGlueDropGuard } from './drag-in.js';
+import { captureLiftForDrop, currentLift, endLift } from './page-drag.js';
 const handles = new Map(); // n → FileSystemHandle
 const names = new Map(); // n → the name its path was given (a kept entry's, the name at the choice)
 let next = 0;
@@ -26,8 +27,10 @@ function mint(handle) {
   handles.set(n, handle); names.set(n, handle.name);
   return `doc:/${n}/${handle.name}`;
 }
-async function numbered(handle) {
+async function numbered(handle, stillLive = null) {
+  const live = typeof stillLive === 'function' ? stillLive : null;
   for (;;) {
+    if (live && !live()) return null;
     const path = mint(handle);
     if (path || !kept?.loaded) return path ?? mint(handle);
     await reserve();
@@ -113,16 +116,23 @@ function inTurn(work) {
  * entry it already was when chosen again (the browser's `isSameEntry`),
  * now the most recent; else a new one. Its path, or a session handle's
  * when nothing is kept. */
-async function choose(handle) {
+async function choose(handle, stillLive = null) {
+  const live = typeof stillLive === 'function' ? stillLive : null;
   await kept?.ready;
-  if (!kept?.loaded || !storable(handle)) return numbered(handle);
+  if (live && !live()) return null;
+  if (!kept?.loaded || !storable(handle)) return numbered(handle, live);
   return inTurn(async () => {
     await refresh().catch(() => {});
+    if (live && !live()) return null;
     let was = null;
     for (const r of kept.records.values()) if (r.kind === handle.kind && await Promise.resolve().then(() => r.handle.isSameEntry(handle)).catch(() => false)) { was = r; break; }
-    const n = was?.n ?? Number((await numbered(handle)).split('/')[1]);
-    handles.set(n, handle); names.set(n, was?.name ?? handle.name);
+    if (live && !live()) return null;
     const mode = await handle.queryPermission?.({ mode: 'readwrite' }).catch(() => null) === 'granted' ? 'readwrite' : 'read';
+    if (live && !live()) return null;
+    const allocated = was?.n ?? await numbered(handle, live);
+    if (allocated == null) return null;
+    const n = typeof allocated === 'number' ? allocated : Number(allocated.split('/')[1]);
+    handles.set(n, handle); names.set(n, was?.name ?? handle.name);
     const entry = { n, name: names.get(n), kind: handle.kind, mode, opened: Date.now(), handle };
     try {
       const db = await kept.db, tx = db.transaction('kept', 'readwrite'), store = tx.objectStore('kept');
@@ -361,15 +371,27 @@ async function operate(op, path, bytes, scope, expect = null) {
  * the bytes never pass through JavaScript. */
 async function copyFile(from, to, scope, fs) {
   if (!coversPath(scope, 'fs.read', from)) throw failure(`denied: fs.copyFile ${from}: needs \`fs.read doc:/\``, 'denied');
-  return fs.copyIn(to, async () => {
-    const found = await locate('copyFile', from, false, false);
-    if (found.root !== undefined) throw failure(`fs.copyFile ${from}: a handle's own directory is read-only`);
-    try {
-      const h = await entry(found);
-      if (h.kind === 'directory') throw failure(`fs.copyFile ${from}: it is a folder`, 'EISDIR');
-      return await h.getFile();
-    } catch (e) { throw failed('copyFile', from, e, true); }
-  });
+  return fs.copyIn(to, () => documentFile('copyFile', from));
+}
+
+/** `compressImage` or `transformImage` (`method`) from a document into an
+ * app file (LLP 1069.002 A1.13), as `copyFile` takes one: `fs.read` on
+ * `from`, then `fs` admits `to` and the options before the document is
+ * opened, and reads its File as a picked entry's. */
+async function image(method, from, to, options, scope, fs) {
+  if (!coversPath(scope, 'fs.read', from)) throw failure(`denied: fs.${method} ${from}: needs \`fs.read doc:/\``, 'denied');
+  return fs[method](from, to, options, () => documentFile(method, from));
+}
+
+/** The File of the document `from` names, for `op`, which reads it in the host. */
+async function documentFile(op, from) {
+  const found = await locate(op, from, false, false);
+  if (found.root !== undefined) throw failure(`fs.${op} ${from}: a handle's own directory is read-only`);
+  try {
+    const h = await entry(found);
+    if (h.kind === 'directory') throw failure(`fs.${op} ${from}: it is a folder`, 'EISDIR');
+    return await h.getFile();
+  } catch (e) { throw failed(op, from, e, true); }
 }
 
 function base64(bytes) { let text = ''; for (let i = 0; i < bytes.length; i += 16384) text += String.fromCharCode(...bytes.subarray(i, i + 16384)); return btoa(text); }
@@ -496,66 +518,562 @@ function entryHandle(entry) {
 // relatedTarget)` test does, without relying on `relatedTarget`, which
 // Safari leaves null). HTML fires the new target's dragenter before the old
 // one's dragleave (HTML §6.11.5), so a dragleave at the element last entered
-// is the drag leaving the page or cancelled. A drop a node takes ends the
-// drag with no dragleave, as the DOM's does: the drop's own action clears
-// what the enter drew. A drop no node takes, a field's included, and one
-// that carried nothing that arrived (`exactLeave`, files.js, input-glue.js)
-// is a leave at each element the drag was over when it dropped
-// (LLP 1094.001 D2). Each hearing element keeps its handlers itself
-// (`exactDrags`), so one gone from the page is forgotten with it.
-let over = [], last = null, at = null, tracking = false;
-// An element a drop still waiting for its files was over (each to its count of such drops) holds a newer drag's
-// `dragenter` (`held`) until those drops land, or until the newer drag drops, so a waiting drop's action cannot
-// clear what the newer drag drew; a leave of the held drag cancels its enter
-const waiting = new Map(), held = new Set();
-const dragged = (ev) => carries(ev.dataTransfer);
-const enter = (el) => el.exactDrags?.kinds.get('dragenter')?.(at);
-// A held enter is heard, unless the element has since stopped hearing it (the waiting drop's action disabled it or
-// made it inert): then the drag is over it no longer, with no leave for an enter it never heard
-function release(el) {
-  if (el.isConnected && el.exactDrags?.allowed()) enter(el);
-  else over = over.filter((o) => o !== el);
+// is the drag leaving the page or cancelled. Once the taker claims the drop,
+// the other entered nodes hear their leaves. If delivery fails,
+// the taker hears its leave. When nothing takes the drop, a field's included,
+// the whole chain hears its leaves (LLP 1094.001 D2). Retirement closes any
+// visit still open on the element.
+//
+// An element that hears `dragover` (LLP 1094.000 D18) is in the chain too, and hears where the drag is at a display
+// frame: while a tracked drag is over the page and an element hears `dragover`, the page asks for one animation frame
+// at a time, as native scrolling and CSS motion move what is under it outside the glue; the frame finds the chain again
+// with `elementFromPoint` at the latest native event's point, and each element in it that hears `dragover` hears its
+// record there with the host's answer for it, only when that record differs from the last it heard on this visit. The
+// answer comes from the offer each native event saves as it is dispatched (the browser's data store is the event's
+// own): what the drag carries and whether its source allows a copy. Every record of a step is taken by the element's
+// binding (`capture`) before any handler of that step runs, and is the record the element hears. A release sends no
+// waiting `dragover`.
+const LAST_DROP_OUTCOME = Symbol.for('exact.lastDropOutcome');
+let over = new Map(), last = null, at = null, tracking = false, frame = 0, offer = null, seen = 0, quiet = false, holding = false;
+const heard = new WeakMap(), hovering = new Set(), dropZones = new Set(); // hovering: WeakRef to `dragover` nodes; dropZones: WeakRef to `drop` nodes
+// Standing bound `dropAccept` refusals journaled once per node + message.
+const dropRefused = (globalThis[Symbol.for('exact.dropRefused')] ??= new WeakMap());
+let dropLog = () => {};
+function logDropRefusal(el, line) {
+  let seenLines = dropRefused.get(el);
+  if (!seenLines) dropRefused.set(el, seenLines = new Set());
+  if (seenLines.has(line)) return;
+  seenLines.add(line);
+  dropLog(line);
 }
-function retarget(target) {
-  const now = []; // the innermost first, as the DOM's events bubble
-  for (let el = target; el; el = el.parentNode) if (el.exactDrags?.allowed()) now.push(el);
+// An element still owed a drop or a leave holds a newer drag's `dragenter` (`held`) until its pending releases land
+// or the newer drag drops. Otherwise a late end could clear what the newer drag drew. A leave cancels a held enter.
+const waiting = new Map(), held = new Set(), retired = new WeakSet();
+// The Chrome driver's probe of what a page accepts (agent-drag.mjs) is no drag the hover follows (LLP 1094.000 D18)
+const dragged = (ev, lift = currentLift()) => !ev.exactProbe && carries(ev.dataTransfer, lift);
+// A native event's point and modifiers, kept for the frames after it
+const pointOf = (ev) => ({ clientX: ev.clientX, clientY: ev.clientY, shiftKey: ev.shiftKey, ctrlKey: ev.ctrlKey, altKey: ev.altKey, metaKey: ev.metaKey });
+const dragBinding = (el) => el?.exactDrags ?? el?.exactEarlyDrags;
+// The event `el` hears at `ev`'s point, its record and `types` taken by its binding at this layout
+function taken(el, ev, answer, types = offer?.types ?? []) {
+  const e = { ...pointOf(ev), ...(answer ? { exactAnswer: answer } : {}), exactTypes: types };
+  e.exactLine = dragBinding(el)?.capture?.(e);
+  return e;
+}
+const hasDropAccept = (el) => el.hasAttribute?.('data-dropaccept') === true;
+const hasReactiveDrop = (el) =>
+  el.hasAttribute?.('data-dropaccept') === true
+  || el.hasAttribute?.('data-dropreject') === true
+  || (el.hasAttribute?.('data-springload') === true && el.getAttribute?.('data-springload') !== 'false');
+function retarget(target, evalResult = null) { return hear(crossings(target, evalResult)); }
+const canEnter = (el) => el.isConnected && dragBinding(el)?.allowed() && !retired.has(el) && !el.closest?.('[data-exiting]');
+// Take the end out of the tracker before dispatch, since a leave can itself retire a view.
+function close(visit, e, leave, retiring = false) {
+  const el = visit.el;
+  if (!el) return;
+  visit.el = null;
+  visit.claim = null;
+  if (visit.leaveAt) {
+    const drops = waiting.get(el);
+    if (!drops?.delete(visit)) throw new Error('drop: finished a visit with no pending release');
+    if (!drops.size) waiting.delete(el);
+    visit.leaveAt = null;
+  }
+  if (!visit.entered) return;
+  const binding = dragBinding(el);
+  const fire = leave && binding?.kinds.get('dragleave');
+  const connected = retiring && el.isConnected;
+  return () => {
+    if (fire && (connected || el.isConnected)) fire(e);
+    else binding?.retainLeave?.(false);
+  };
+}
+function retireVisit(visit, e, leave) {
+  const end = close(visit, e, leave, true);
+  // The record belongs to the retiring element's last layout. Run its action
+  // after the tree update, which cannot be reentered while it removes the view.
+  if (end) queueMicrotask(end);
+}
+function retireDrags(el) {
+  if (retired.has(el)) return;
+  retired.add(el);
+  const visit = over.get(el);
+  over.delete(el);
+  held.delete(el);
+  heard.delete(el);
+  for (const drop of waiting.get(el) ?? []) {
+    retireVisit(drop, drop.leaveAt, !drop.claim?.exactDelivered);
+  }
+  if (visit) retireVisit(visit, visit.entered && taken(el, at, undefined, visit.types), true);
+}
+// An enter to an element an earlier handler made refuse goes nowhere and owes no leave.
+function hear(records) {
+  let ranAny = false, threw = false, firstErr;
+  for (const [kind, visit, e] of records) {
+    const el = visit.el;
+    if (!el) continue;
+    try {
+      if (kind === 'dragleave') {
+        const end = close(visit, e, true);
+        if (end) { end(); ranAny = true; }
+      } else if (canEnter(el)) {
+        const binding = dragBinding(el);
+        visit.entered = true;
+        binding.retainLeave?.(true);
+        binding.kinds.get(kind)?.(e);
+        ranAny = true;
+      } else if (over.get(el) === visit) over.delete(el);
+    } catch (err) {
+      if (!threw) { threw = true; firstErr = err; }
+    }
+  }
+  if (threw) throw firstErr;
+  return ranAny;
+}
+// The chain under `target` becomes the hover's: the records of the enters and leaves it owes, every one taken before
+// any is heard, since a handler may move what the next one measures. A node with `dropAccept` joins the chain iff it
+// is the winning `copy` drop owner (LLP 1094.002 D3); nodes without `dropAccept` retain LLP 1094.000 D18 membership.
+function crossings(target, evalResult = null, activeOffer = offer) {
   const was = over;
+  const currentTypes = activeOffer?.types ?? [];
+  const resolved = target ? (evalResult ?? evaluateAt(target, activeOffer, retired, logDropRefusal)) : { owner: null, verdict: 'cancel', rule: null, reject: [] };
+  const now = new Map(); // the innermost first, as the DOM's events bubble
+  for (let el = target; el; el = el.parentNode) {
+    if (el.exactDrop) noteDropZone(el);
+    if (!canEnter(el)) continue;
+    if (hasDropAccept(el) && !(resolved.verdict === 'copy' && resolved.owner === el)) continue;
+    const visit = was.get(el) ?? { el, entered: false, types: currentTypes };
+    visit.types = currentTypes;
+    now.set(el, visit);
+  }
   over = now;
-  for (const el of now) if (!was.includes(el)) waiting.has(el) ? held.add(el) : enter(el);
-  for (const el of was) if (!now.includes(el) && !held.delete(el) && el.isConnected) el.exactDrags?.kinds.get('dragleave')?.(at);
+  const records = [];
+  // An element's visit begins as it joins the chain and ends as it leaves it
+  for (const [el, visit] of now) {
+    if (was.has(el)) continue;
+    heard.delete(el);
+    if (waiting.has(el)) held.add(el);
+    else records.push(['dragenter', visit, taken(el, at, undefined, visit.types)]);
+  }
+  for (const [el, visit] of was) {
+    if (now.has(el)) continue;
+    heard.delete(el);
+    const leaveTypes = activeOffer ? currentTypes : visit.types;
+    visit.types = leaveTypes;
+    if (!held.delete(el)) records.push(['dragleave', visit, el.isConnected ? taken(el, at, undefined, leaveTypes) : null]);
+  }
+  return records;
 }
-function hearDrags(el, kind, allowed, fire) {
-  (el.exactDrags ??= { kinds: new Map(), allowed }).kinds.set(kind, fire);
+// A held enter is heard, unless the element has since stopped hearing it (the settled drop's action disabled it or
+// made it inert): then the drag is over it no longer, with no leave for an enter it never heard
+function released(el, visit) {
+  if (canEnter(el)) return [['dragenter', visit, taken(el, at, undefined, visit.types)]];
+  over.delete(el);
+  return [];
+}
+// What the drag offers, saved from the native event as it is dispatched
+function offered(ev, lift = currentLift()) {
+  offer = offerFromTransfer(ev.dataTransfer, lift);
+}
+// A native event of the tracked drag: its point and its offer kept for the frames after it
+function reported(ev, lift = currentLift()) {
+  at = pointOf(ev);
+  seen = performance.now();
+  offered(ev, lift);
+}
+const trackedDropSet = new WeakSet();
+function noteDropZone(el) {
+  if (!el || trackedDropSet.has(el)) return;
+  trackedDropSet.add(el);
+  dropZones.add(new WeakRef(el));
+}
+// Asks for the next frame's look while a tracked drag is over the page and any mounted node hears `dragover` or
+// declares `dropAccept`, `dropReject`, or `springload` (LLP 1094.002 D2 stationary-hover invalidation).
+function owe() {
+  if (frame || quiet || !(over.size || last)) return;
+  let hears = false;
+  for (const ref of hovering) {
+    const el = ref.deref();
+    if (!el) hovering.delete(ref);
+    else hears ||= el.isConnected;
+  }
+  if (!hears) {
+    for (const ref of dropZones) {
+      const el = ref.deref();
+      if (!el) dropZones.delete(ref);
+      else if (el.isConnected && !retired.has(el) && hasReactiveDrop(el)) { hears = true; break; }
+    }
+  }
+  if (hears) frame = requestAnimationFrame(look);
+}
+// Called when `dropAccept`, `dropReject`, or `springload` changes dynamically (or mounts) while a drag may be tracked.
+function refreshDrag(el = null) {
+  if (el) {
+    noteDropZone(el);
+    ensureTracking();
+  }
+  owe();
+}
+// No more frames once the drag has gone
+function stop() {
+  if (frame) cancelAnimationFrame(frame);
+  frame = 0;
+}
+// The agent's drag step runs one hover frame of its own before it answers (LLP 1094.000 D18)
+function hoverNow() {
+  stop();
+  look();
+}
+// The agent's drop brings the drag to its point just before the release (agent-drag.mjs): no frame runs between them,
+// as the release sends no waiting `dragover`. The driver ends the hold once its release is through, whatever came of
+// it, as do the drop, a leave and the drag's end.
+function releasing(on = true) {
+  quiet = on;
+  if (on) stop();
+  else owe();
+}
+// The hover ends with no native event: the page's own drag ended where no leave reached the glue, or Chrome refused the
+// driver's release (agent-drag.mjs)
+function endHover() {
+  quiet = false;
+  offer = null;
+  if (!last && !over.size) return;
+  last = null;
+  stop();
+  retarget(null);
+}
+// The agent's drag held over the page, which repeats no native event as a person's does: the hover does not end for
+// their silence (`look`) while the driver holds it (agent-drag.mjs)
+function holds(on) {
+  holding = on;
+}
+// The frame's look: the chain found again at the latest point, every record taken before any element hears its own,
+// and each element checked again before it does. A browser that loses the drag's exit (the element it last entered
+// was removed, so its `dragleave` reaches no listener here) sends no more native events: a second without one ends
+// the hover.
+function look() {
+  frame = 0;
+  if (!at || !(over.size || last)) return;
+  if (!holding && last && !last.deref()?.isConnected && performance.now() - seen > 1000) {
+    last = null;
+    retarget(null);
+    offer = null;
+    return;
+  }
+  if (!offer) return;
+  // Every record of the frame, its enters', its leaves' and its `dragover`s', is taken before any handler runs; a
+  // handler's change is a later frame's. A point no element is under (a window that shrank under it) leaves the
+  // chain empty until one is, while the browser's own target tells an exit.
+  const hit = document.elementFromPoint(at.clientX, at.clientY);
+  const evalResult = hit ? evaluateAt(hit, offer, retired, logDropRefusal) : { owner: null, verdict: 'cancel', rule: null, reject: [] };
+  const crossed = crossings(hit, evalResult);
+  const taker = evalResult.verdict === 'copy' ? evalResult.owner : null, point = at, currentTypes = offer?.types ?? [];
+  const records = [...over.keys()].filter((el) => !held.has(el) && dragBinding(el)?.kinds.has('dragover')).map((el) => {
+    const e = taken(el, point, taker === el ? 'copy' : 'none', currentTypes);
+    return [el, e, JSON.stringify([e.exactLine, e.clientX, e.clientY, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey, e.exactAnswer, e.exactTypes])];
+  });
+  hear(crossed);
+  for (const [el, e, record] of records) {
+    if (!over.has(el) || held.has(el) || !canEnter(el) || heard.get(el) === record) continue;
+    heard.set(el, record);
+    dragBinding(el)?.kinds.get('dragover')?.(e);
+  }
+  owe();
+}
+const trustedHoverLift = (ev) => (ev.isTrusted !== false && !ev.exactProbe ? currentLift() : null);
+const trustedDropLift = (ev) => (ev.isTrusted !== false && !ev.exactProbe ? captureLiftForDrop() : null);
+
+function resumeHover() {
+  const owed = over.size && at
+    ? crossings(typeof document.elementFromPoint === 'function' ? document.elementFromPoint(at.clientX, at.clientY) : last?.deref())
+    : [];
+  for (const [el, visit] of over) if (!waiting.has(el) && held.delete(el)) owed.push(...released(el, visit));
+  hear(owed);
+  owe();
+}
+function ensureTracking() {
   if (tracking) return;
   tracking = true;
-  document.addEventListener('dragenter', (ev) => { if (dragged(ev)) { at = ev; last = ev.target; retarget(ev.target); } }, true);
-  document.addEventListener('dragover', (ev) => { if (dragged(ev)) at = ev; }, true);
-  document.addEventListener('dragleave', (ev) => { if (dragged(ev) && ev.target === last) { at = ev; last = null; retarget(null); } }, true);
+  const handoff = stopPreGlueDropGuard(globalThis.document);
+  if (handoff) {
+    if (handoff.over) {
+      for (const [el, visit] of handoff.over) {
+        over.set(el, visit);
+        if (dragBinding(el)?.kinds.has('dragover')) hovering.add(new WeakRef(el));
+      }
+    }
+    if (handoff.waiting) {
+      for (const [el, drops] of handoff.waiting) {
+        let dst = waiting.get(el);
+        if (!dst) waiting.set(el, dst = new Set());
+        for (const d of drops) dst.add(d);
+      }
+    }
+    if (handoff.hovering) for (const ref of handoff.hovering) hovering.add(ref);
+    if (handoff.held) for (const el of handoff.held) held.add(el);
+    if (handoff.heard) for (const [el, rec] of handoff.heard) heard.set(el, rec);
+    if (handoff.last?.ref) last = handoff.last.ref;
+    if (handoff.last?.at) { at = handoff.last.at; seen = handoff.seen || performance.now(); }
+    if (handoff.last?.offer) offer = handoff.last.offer;
+    handoff.waiting = waiting;
+    handoff.held = held;
+    handoff.resume = resumeHover;
+    if (over.size || last) owe();
+  }
+  document.addEventListener('dragenter', (ev) => {
+    const lift = trustedHoverLift(ev);
+    const currentOffer = offerFromTransfer(ev.dataTransfer, lift, false, ev.exactProbe ? (ev.exactProbeFiles ?? true) : false);
+    if (!currentOffer.items.length) {
+      if (hasTransferData(ev.dataTransfer)) {
+        const evalResult = evaluateAt(ev.target, currentOffer, retired, logDropRefusal);
+        if (evalResult.verdict === 'forbidden') applyHoverVerdict(ev, evalResult);
+      }
+      return;
+    }
+    const evalResult = evaluateAt(ev.target, currentOffer, retired, logDropRefusal);
+    if (ev.exactProbe) {
+      applyHoverVerdict(ev, evalResult);
+      return;
+    }
+    at = pointOf(ev);
+    seen = performance.now();
+    offer = currentOffer;
+    last = new WeakRef(ev.target);
+    const enteredAny = retarget(ev.target, evalResult);
+    const finalResult = enteredAny ? evaluateAt(ev.target, currentOffer, retired, logDropRefusal) : evalResult;
+    applyHoverVerdict(ev, finalResult);
+    owe();
+  }, true);
+  document.addEventListener('dragover', (ev) => {
+    const lift = trustedHoverLift(ev);
+    const currentOffer = offerFromTransfer(ev.dataTransfer, lift, false, ev.exactProbe ? (ev.exactProbeFiles ?? true) : false);
+    if (!currentOffer.items.length) {
+      if (hasTransferData(ev.dataTransfer)) {
+        const evalResult = evaluateAt(ev.target, currentOffer, retired, logDropRefusal);
+        if (evalResult.verdict === 'forbidden') {
+          applyHoverVerdict(ev, evalResult);
+          if (!ev.exactProbe) globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: 'forbidden', dropped: false, claimed: false, tracked: true, pending: null };
+        }
+      }
+      return;
+    }
+    const evalResult = evaluateAt(ev.target, currentOffer, retired, logDropRefusal);
+    if (ev.exactProbe) {
+      applyHoverVerdict(ev, evalResult);
+      return;
+    }
+    at = pointOf(ev);
+    seen = performance.now();
+    offer = currentOffer;
+    // A hover ended for a lost exit comes back with the drag's next native event
+    let finalResult = evalResult;
+    if (!last) {
+      last = new WeakRef(ev.target);
+      if (retarget(ev.target, evalResult)) finalResult = evaluateAt(ev.target, currentOffer, retired, logDropRefusal);
+    }
+    applyHoverVerdict(ev, finalResult);
+    globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: finalResult.verdict, dropped: false, claimed: false, tracked: true, pending: null };
+    owe();
+  }, true);
+  document.addEventListener('dragleave', (ev) => {
+    const lift = trustedHoverLift(ev);
+    if (!dragged(ev, lift) || ev.target !== last?.deref()) return;
+    quiet = false;
+    reported(ev, lift);
+    last = null;
+    stop();
+    retarget(null);
+    offer = null;
+  }, true);
+  // A drag of the page's own that ends with no leave heard here (its target removed) ends the hover
+  document.addEventListener('dragend', endHover, true);
   document.addEventListener('drop', (ev) => {
-    if (!dragged(ev)) return;
-    // A held enter comes before the drop of its own drag
-    for (const el of over) if (held.delete(el)) release(el);
-    const dropped = over, point = at;
-    last = null; over = [];
-    let left = false;
-    ev.exactLeave = () => {
-      if (left) return;
-      left = true;
-      for (const el of dropped) if (el.isConnected) el.exactDrags?.kinds.get('dragleave')?.(point);
+    if (ev.exactProbe) return;
+    let rawLift = trustedDropLift(ev);
+    let dropOffer = offerFromTransfer(ev.dataTransfer, rawLift, true);
+    let verifiedLift = dropOffer.localProvenance ? rawLift : null;
+    rawLift = null;
+    if (!dropOffer.items.length) {
+      if (hasTransferData(ev.dataTransfer)) {
+        const evalResult = evaluateAt(ev.target, dropOffer, retired, logDropRefusal);
+        if (evalResult.verdict === 'forbidden') {
+          globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: 'forbidden', dropped: true, claimed: false, tracked: true, pending: null };
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'none';
+          if (verifiedLift) { verifiedLift.refusedOnDrop = true; endLift(verifiedLift); verifiedLift = null; }
+          ev.preventDefault?.();
+          ev.stopPropagation?.();
+          endHover();
+        }
+      }
+      dropOffer = null;
+      offer = null;
+      return;
+    }
+    quiet = false;
+    // The release sends no waiting `dragover`. Its target, the target's record and the chain's are taken at its own
+    // point before any handler runs; the target takes nothing if a handler below makes it refuse (LLP 1094.000 D18).
+    stop();
+    at = pointOf(ev);
+    seen = performance.now();
+    // Do not retain `dropOffer` (which carries `dataTransfer`) in module-level `offer` past release.
+    offer = null;
+    const evalResult = evaluateAt(ev.target, dropOffer, retired, logDropRefusal);
+    if (evalResult.invalidCustomErrors?.length) {
+      for (const err of evalResult.invalidCustomErrors) dropLog(err);
+    }
+    const taker = evalResult.verdict === 'copy' ? evalResult.owner : null;
+    ev.exactDropAt = { el: taker, line: taker?.exactDrop.capture?.(ev) };
+    const dropMeta = { rule: evalResult.rule, reject: evalResult.reject, types: dropOffer.types, lift: verifiedLift, retireLift: null };
+    const retireLift = () => {
+      const l = verifiedLift;
+      verifiedLift = null;
+      dropMeta.lift = null;
+      if (l) endLift(l);
     };
-    // A drop waiting for its files (drag-in.js `receive`) holds the enters at the elements it was over until it lands
-    ev.exactWaits = () => { for (const el of dropped) waiting.set(el, (waiting.get(el) ?? 0) + 1); };
-    ev.exactLands = () => {
-      for (const el of dropped) {
-        const still = waiting.get(el) - 1;
-        if (still) { waiting.set(el, still); continue; }
-        waiting.delete(el);
-        if (held.delete(el) && over.includes(el)) release(el);
+    dropMeta.retireLift = retireLift;
+    ev.exactDropMeta = dropMeta;
+    if (evalResult.verdict === 'forbidden') {
+      // Exact-owned refusal at release (LLP 1094.002 D3): synchronously set dropEffect="none" alongside
+      // preventDefault/stopPropagation per WHATWG HTML (suppressing native field editing on a refusing own-drop
+      // field), dispatch no drop action, and settle leaves. Chromium, Firefox, and WebKit all lock external
+      // `dragend.dropEffect` to the final `dragover` regardless of `drop`'s `dropEffect` or `defaultPrevented`;
+      // `refusedOnDrop` ensures Exact's own `dragend` action still receives `"none"`.
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'none';
+      if (verifiedLift) verifiedLift.refusedOnDrop = true;
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
+    } else if (evalResult.verdict === 'cancel' && evalResult.owner && !evalResult.fieldKeepsNative) {
+      // Refused own-source self-drop yields semantic Cancel (no preventDefault), so mark the verified lift
+      // refused so Exact's own `dragend` action reports `"none"` instead of inheriting an earlier hover `"copy"`.
+      if (verifiedLift) verifiedLift.refusedOnDrop = true;
+    }
+    const rawRecords = crossings(ev.target, evalResult, dropOffer);
+    const offerHasText = dropOffer.items.some((it) => it.has_text);
+    dropOffer = null;
+    // Any non-owner leave caused by a filtered ancestor yielding to a winning child (or to a native editable field
+    // keeping native text insertion), or a child under/within the release leaving because it became disabled/refusing,
+    // must not run before the taker or native field handles the drop (LLP 1094.002 D3). Enabled non-filtered
+    // descendants left by moving off them keep pre-drop leave order.
+    const nativeFieldKeeps = !taker && evalResult.verdict === 'cancel' && Boolean(editableFieldAt(ev.target)) && offerHasText;
+    globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: evalResult.verdict, dropped: true, claimed: nativeFieldKeeps, tracked: true, pending: null };
+    const records = [], deferredLeaves = [];
+    for (const rec of rawRecords) {
+      const el = rec[1]?.el;
+      if (
+        rec[0] === 'dragleave'
+        && el
+        && (
+          (taker && el !== taker && (el.contains?.(taker) || el.contains?.(ev.target) || (taker.contains?.(el) && !canEnter(el))))
+          || (nativeFieldKeeps && el.contains?.(ev.target))
+        )
+      ) {
+        deferredLeaves.push(rec);
+      } else {
+        records.push(rec);
+      }
+    }
+    // A held enter comes before the drop of its own drag
+    for (const [el, visit] of over) if (held.delete(el)) records.push(...released(el, visit));
+    const point = at;
+    // Take each leave's record before any handler can change layout. Until the drop is claimed, every node
+    // is still owed an end and holds newer enters.
+    let pending = [...over.values()];
+    for (const visit of pending) {
+      const el = visit.el;
+      let drops = waiting.get(el);
+      if (!drops) waiting.set(el, drops = new Set());
+      drops.add(visit);
+      if (el === taker) visit.claim = ev;
+      visit.leaveAt = taken(el, point, undefined, visit.types);
+      heard.delete(el);
+    }
+    for (const [, visit, leaveAt] of deferredLeaves) {
+      const el = visit.el;
+      let drops = waiting.get(el);
+      if (!drops) waiting.set(el, drops = new Set());
+      drops.add(visit);
+      visit.leaveAt = leaveAt;
+      pending.push(visit);
+    }
+    last = null; over = new Map();
+    let waits = false;
+    const finish = (visits, leave) => {
+      const ends = visits.map(visit => close(visit, visit.leaveAt, leave));
+      let threw = false, firstErr;
+      for (const end of ends) {
+        try { end?.(); } catch (err) { if (!threw) { threw = true; firstErr = err; } }
+      }
+      return threw ? { firstErr } : null;
+    };
+    // The newer drag may have moved off an element since its enter was held.
+    const resume = resumeHover;
+    const settle = (leave) => {
+      if (!pending) return;
+      const leaves = pending;
+      pending = null;
+      if (!leaves.length || leaves.some(visit => visit.el)) {
+        const failed = finish(leaves, leave);
+        resume();
+        if (failed) throw failed.firstErr;
       }
     };
-    // The node that takes the drop marks it as the event reaches it, after this capturing listener
-    setTimeout(() => { if (!ev.exactTaken) ev.exactLeave(); });
+    // An ancestor's leave can disable the taker. Let it claim the native event and read its data first.
+    ev.exactRelease = () => {
+      if (!pending) return;
+      const others = pending.filter(visit => visit.el && visit.el !== taker);
+      if (!others.length) return;
+      pending = pending.filter(visit => visit.el === taker);
+      const leaving = others.map(visit => visit.el);
+      const failed = finish(others, true);
+      if (leaving.some(el => held.has(el) && !waiting.has(el))) resume();
+      if (failed) throw failed.firstErr;
+    };
+    ev.exactLeave = () => settle(true);
+    ev.exactWaits = () => {
+      waits = true;
+      return () => pending !== null && !retired.has(taker);
+    };
+    ev.exactLands = () => settle(false);
+    const refused = evalResult.verdict === 'forbidden' || (evalResult.verdict === 'cancel' && evalResult.owner && !evalResult.fieldKeepsNative);
+    let hearThrew = false, hearErr;
+    try { hear(records); } catch (err) { hearThrew = true; hearErr = err; }
+    if (refused) {
+      retireLift();
+      try { settle(true); } catch (err) { if (!hearThrew) { hearThrew = true; hearErr = err; } }
+    } else {
+      // The node that takes the drop marks it as the event reaches it, after this capturing listener
+      setTimeout(() => {
+        retireLift();
+        if (!ev.exactTaken) ev.exactLeave();
+        else if (!waits) settle(false);
+      });
+    }
+    if (hearThrew) throw hearErr;
   }, true);
+}
+/** Registers a `drop` target so the single document-level owner is installed even when no element listens to
+ * `dragenter`/`dragover`/`dragleave`, and tracks reactive `dropAccept`/`dropReject` nodes for stationary hover. */
+function registerDrop(el) {
+  noteDropZone(el);
+  ensureTracking();
+  owe();
+}
+/** `allowed()` admits enters and overs. A leave closes a visit even when the element has since become ineligible.
+ * `capture(event)` takes the record `fire(event)` reads as `event.exactLine`. The wasm binding retains the leave's
+ * scope on enter and discards it if the visit ends without dispatching a leave. */
+function hearDrags(el, kind, allowed, fire, capture, retainLeave) {
+  const early = el.exactEarlyDrags;
+  if (early) {
+    delete el.exactEarlyDrags;
+    const b = el.exactDrags ??= { kinds: new Map(early.kinds), allowed, capture };
+    if (early.retainLeave && !b.retainLeave) b.retainLeave = early.retainLeave;
+  }
+  (el.exactDrags ??= { kinds: new Map(), allowed, capture }).kinds.set(kind, fire);
+  if (retainLeave) el.exactDrags.retainLeave = retainLeave;
+  if (el.exactDrop) noteDropZone(el);
+  // The first element to hear `dragover` while a drag is over the page starts the frames
+  if (kind === 'dragover') { hovering.add(new WeakRef(el)); owe(); }
+  ensureTracking();
 }
 
 // The manifest's `file_handlers`, the only types a picker offers (D2), each
@@ -579,8 +1097,18 @@ async function declaredFile(handle) {
   return (await types().catch(() => [])).some((t) => Object.values(t.accept ?? {}).flat().some((suffix) => name.endsWith(suffix)));
 }
 
+// Point line matching input-glue.js `dragLine`, used when documents-glue.js loads before input-glue.js on WASM.
+function dragLine(el, e) {
+  const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+  const sx = el.offsetWidth ? r.width / el.offsetWidth : 1, sy = el.offsetHeight ? r.height / el.offsetHeight : 1;
+  const x = (e.clientX - r.left) / (sx || 1) - parseFloat(cs.borderLeftWidth) - parseFloat(cs.paddingLeft);
+  const y = (e.clientY - r.top) / (sy || 1) - parseFloat(cs.borderTopWidth) - parseFloat(cs.paddingTop);
+  const mods = (e.shiftKey ? 'Shift+' : '') + (e.ctrlKey ? 'Control+' : '') + (e.altKey ? 'Alt+' : '') + (e.metaKey ? 'Meta+' : '');
+  return `${x},${y},${e.clientX},${e.clientY},${mods}`;
+}
+
 globalThis.exact.documents = {
-  mint, run, files, copyFile, observe, hearDrags, keeping, recent, forget, permission,
+  mint, run, files, copyFile, image, observe, hearDrags, registerDrop, refreshDrag, retireDrags, hoverNow, releasing, holds, endHover, dragLine, dragEvent, keeping, recent, forget, permission,
   /** `listen` hears the kept list change (`storage.fs.watch('doc:/')`, D5). */
   onList(listen) { listeners.add(listen); },
   /** A paste's files (`clipboardData.files`), each a read-only copy minted
@@ -591,6 +1119,7 @@ globalThis.exact.documents = {
    * past the numbers it has reserved. */
   pasted(dt, driver) { if (kept && !kept.loaded) return []; return (driver ? fromDriver(driver).map(mint) : [...(dt?.files ?? [])].map((f) => mint(copied(f)))).filter(Boolean); },
   install(host) {
+    dropLog = host.log ?? (() => {});
     // host: { dispatch(id, kind, payload), generation() (none on the JS target), log(line), openFile(value) }
     // A view id names a view only in the generation that asked: an answer that
     // outlives a restart, which reuses ids, is dropped. `at(g)` is these
@@ -610,19 +1139,25 @@ globalThis.exact.documents = {
       if (!found.length) { host.log(`${name}: cancelled`); return dispatch(view, 27, ''); }
       host.log(`${name}: chosen`);
       if (!kept) return dispatch(view, 1, found.map(mint).join('\n'));
-      return Promise.all(found.map(choose)).then((paths) => dispatch(view, 1, paths.join('\n')));
+      return Promise.all(found.map((h) => choose(h))).then((paths) => dispatch(view, 1, paths.join('\n')));
     };
     const api = {
       /** Files and folders dropped on the page, of any type (the any-file
        * waiver, rules/DEFERRED.md): each handle the browser gave, else a
        * folder's entry, else its File, read-only. */
-      async dropped(handles, files, entries = []) {
+      async dropped(handles, files, entries = [], stillLive = null) {
+        const live = typeof stillLive === 'function' ? stillLive : null;
         await kept?.ready;
+        if (live && !live()) return [];
         // Each file is minted alone, in order, so one that cannot be read leaves the others
-        const minted = await Promise.allSettled(files.map(async (file, i) => kept?.loaded && handles[i] && await declaredFile(handles[i]) ? choose(handles[i])
-          : numbered(handles[i] ?? (entries[i] ? entryHandle(entries[i]) : copied(file)))));
+        const minted = await Promise.allSettled(files.map(async (file, i) => {
+          const isDeclared = kept?.loaded && handles[i] && await declaredFile(handles[i]);
+          if (live && !live()) return null;
+          return isDeclared ? choose(handles[i], live)
+            : numbered(handles[i] ?? (entries[i] ? entryHandle(entries[i]) : copied(file)), live);
+        }));
         for (const [i, m] of minted.entries()) if (m.status === 'rejected') host.log(`drop: ${files[i]?.name ?? 'a file'} could not be read: ${m.reason?.message ?? m.reason}`);
-        return minted.filter((m) => m.status === 'fulfilled').map((m) => m.value);
+        return minted.filter((m) => m.status === 'fulfilled' && m.value != null).map((m) => m.value);
       },
       /** A picker command's ruling `r`: call the browser's picker (the
        * press's activation is still live), then report what was chosen. */

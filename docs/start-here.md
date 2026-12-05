@@ -33,7 +33,8 @@ The only required reading; the rest is lookup. A website reads [Start here: a we
    build warns (`lower-screen-by-state`). Tabs (a sidebar) need no code; a list beside its
    detail on a wide window is one attribute on the list's route, `navigationSplit="split"`,
    on a route positioned as the patterns place it (`position="absolute" inset=0`), which the web
-   needs (in an iOS tab only an iPad splits, where the tab's first route asks). The rows of a list the person deletes from swipe to
+   needs (in an iOS tab only an iPad splits, where the tab's first route asks). What a Back while narrow leaves when the
+   split widens again is a choice (`contract vocab navigationSplitRestore`). The rows of a list the person deletes from swipe to
    delete and open a menu on a long press (`list-detail`, `contract vocab swipe`).
    `haptic("selection")` marks a choice in your own control, `haptic("success")` a task done.
    A chat's messages are bubbles in a transcript that opens at the newest and follows each
@@ -52,7 +53,7 @@ For an SDK-named folder such as `exact`, `--name Everbloom` supplies the crate p
 a prefix that still collides gains `-app`. The prefix stays in `package.json`'s `name` across
 updates and directory renames. Authored host crates keep their own names.
 `bun <exact2>/scripts/exact.mjs setup` takes a few minutes, a first macOS or iOS build ten to fifteen on a laptop, later builds a minute or two.
-A machine without Rust can check a Contract and TypeScript app and build it for the web with matching prebuilt tools. From the app directory, `bun <exact2>/scripts/exact.mjs setup --check --platform web` reports the tools available for this checkout. Native builds and apps containing Rust need the Rust toolchain.
+A machine without Rust can check a Contract and TypeScript app and build it for the web with matching prebuilt tools. From the app directory, `bun <exact2>/scripts/exact.mjs setup --platform web` installs what the web needs, and with `--check` reports it. Native builds and apps containing Rust need the Rust toolchain.
 Before a platform's first build, `bun <exact2>/scripts/exact.mjs setup --check --platform ios` (or `macos`, `android`, …) names what it lacks, the Xcode it needs among them: `exact new`'s table shows the web's rows alone. On a booted iOS simulator, the check also reports accessibility settings that slow [app launches](recipes/porting-and-release.md). A build for a phone (`share`, `ios --device`) needs more than a simulator's: add `--device`.
 Run each once and let it finish, in the background with a completion notification if your tool has one, rather than polling its log.
 
@@ -182,7 +183,8 @@ or `app.ts` edit updates the running app without rebuilding the APK.
 
 A bare `bun exact.mjs verify`, `test` or `agent` runs on a target `app.json` names:
 the web when it names the web or nothing, else the first that runs on this machine (iOS,
-Windows or Android; for `test` and `agent`, macOS and Linux too). There is no `verify macos` or `verify linux`. Inspect the launched native app for
+Windows or Android; for `test` and `agent`, also macOS on a Mac and Linux on a Mac or
+Linux). There is no `verify macos` or `verify linux`. Inspect the launched native app for
 features that headless checks cannot exercise, such as hardware capture or native
 panels, and say what remains untested. Read the whole verification report:
 counted findings can accompany exit zero. Fix app findings for at most three
@@ -200,7 +202,7 @@ bun exact.mjs contract vocab for match persist grouped-form choice   # keywords,
 bun exact.mjs contract vocab timers dates-and-days task        # a timer, a day's log
 ```
 
-For EAS Build, use [iOS](recipes/eas-ios.md) or [Android](recipes/eas-android.md).
+For Expo Build, use [iOS](recipes/expo-build-ios.md) or [Android](recipes/expo-build-android.md).
 
 |Pattern|Already has|
 |---|---|
@@ -218,6 +220,7 @@ For EAS Build, use [iOS](recipes/eas-ios.md) or [Android](recipes/eas-android.md
 |rows added and removed in a form|`editable-rows`|
 |JSON from an HTTP endpoint (a `GET`, a GraphQL query) with no data module, so no JavaScript engine|`declared-source`|
 |a write that may be refused|`after-a-write`|
+|a slow screen, transition or hitch: measure, and whose it is|`performance`|
 |a failure the person must acknowledge (an alert with OK)|`error-alert`|
 |tabular digits: numeric columns or values changing in place|`numeric-readout`|
 |a number field, a stepper's `step`|`number-field`, `stepper`|
@@ -226,6 +229,7 @@ For EAS Build, use [iOS](recipes/eas-ios.md) or [Android](recipes/eas-android.md
 |a chat header with an avatar, and day pills|`chat-header`|
 |a voice note's waveform, a bubble's tail (SVG in a row)|`waveform-and-tail`|
 |data the app ships and only reads (a JSON file `app.ts` imports)|`shipped-data`|
+|keeping each feature's data sources in its own file|[`feature-sources`](recipes/feature-sources.md)|
 |a floating button, a pinned row, a scroll bar's place, the keyboard, an iPhone Duo's hinge|`edges`|
 |a long list or grid that loads more|`long-lists`|
 |a large local history with live arrivals and offline sends|[`large-live-list`](recipes/large-live-list.md)|
@@ -397,6 +401,7 @@ works (`new Date(ms)`, `Intl.DateTimeFormat`). `console.log` appears in the agen
 where anyone with the device can read it: keep tokens and personal data out of it. It imports its own `.ts`/`.js` and pure-JS npm
 packages (ESM or CommonJS, a `browser` build first); one needing Node (`fs`, `Buffer`), the DOM or a native
 addon — or calling forbidden globals such as `Date.now`, `setInterval`, `window`, `document`, `navigator`, or `process` anywhere in `node_modules` — is refused by name. Type an untyped one with `@types/<name>` or `declare module '<name>';` in a `.d.ts`.
+Use [feature sources](recipes/feature-sources.md) to compose `app.ts`'s answer table from feature files.
 
 ```ts
 import type { Answer, Result, Sources, Storage } from './app.contract.d.ts';
@@ -487,18 +492,18 @@ On iOS, `layout` measures the navigation bar for a projected `header`, its place
    button there says `"bordered"`, and Cancel or Edit says nothing. A field on its own is
    the platform's bordered one; a document's own text (a note's title and body, as Notes
    draws them) says `border="none"`, and a chat's composer is `chat-thread`'s.
-2. **A `header` holds a heading (`h1 "Title"`), one text after it (the subtitle) and
-   buttons** (or a search field, a `tablist`). On iOS that is a closed set: a button or
-   link of one symbol, one text or both (its children writing only their size; `color`
-   goes on the button), a one-part badge, and a readout (`role="status"`) of words,
+2. **A `header` holds a heading (`h1 "Title"`), a text with words after it (the subtitle)
+   and buttons** (or a search field, a `tablist`). On iOS a button or link holds one
+   symbol, one text or both, directly or in plain layout boxes. Write `color` on the
+   button. The bar also holds a one-part badge and a readout (`role="status"`) of words,
    symbols, dots and one spinner, drawn as written with no glass. Anything else (a
-   spinner or a picture alone, a second text, a switch, a button with a dot beside its
-   label) fails the build of an app that ships iOS (`lower-header-item`, naming the
-   repair): put it below the `header`, or say `navigationBar="none"` and draw the header
-   yourself. Inside a box around the heading, only the title shows. Android's top app
-   bar and tvOS's bar leave out a readout, Android the subtitle, the avatar and the tap
-   on the title too, and the Mac draws the header in the page for a readout holding a
-   spinner; `header-item-left-out` names each, but the title's own parts, for the
+   spinner or a picture alone, a second text with words, a switch, a button with a dot
+   beside its label) fails the build of an app that ships iOS (`lower-header-item`).
+   Put it below the `header`, or say `navigationBar="none"` and draw the header yourself. Inside a box around the heading, only the title shows. Android's top app
+   bar and tvOS's bar leave out a readout. Android projects a plain-text subtitle but
+   leaves out glyph-line subtitles, the avatar and the tap on the title. The Mac draws
+   the header in the page for a readout holding a spinner. `header-item-left-out` names
+   each, but the title's own parts, for the
    targets you ship. A readout's automatic size is at most a third of the bar's width
    and 44 points high, a trailing or bottom margin is not kept, and it takes the page's
    type and colour (write the `font-size` and `color` you want). Desktop Linux and the

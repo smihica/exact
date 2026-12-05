@@ -916,7 +916,7 @@ test('widgets share the owner Keychain groups and leave the host sample outside 
   assert.doesNotMatch(host, /application-groups/);
   assert.match(host, /SIMULATORX.com.exact.test.host/);
   assert.doesNotMatch(infoPlist(app,false,{id:app.id+'.host',executable:'ExactHostIOS'}), /ExactAppGroup|ExactAppIdentifier|ExactWidgetKinds/);
-  assert.match(infoPlist(app,false,{executable:'Test'}), /ExactAppGroup[^]*<key>ExactWidgetEntities<\/key><array><string>station<\/string><\/array>/, 'the app publishes the kinds its widgets offer');
+  assert.match(infoPlist(app,false,{executable:'Test'}), /ExactAppGroup[^]*<key>ExactWidgetEntities<\/key><array><string>station<\/string><\/array>\s*<key>ExactWidgetParameters<\/key><dict>\s*<key>next-trains<\/key><dict>\s*<key>names<\/key><array><string>station<\/string><\/array>\s*<key>digest<\/key><string>[0-9a-f]{16}<\/string>\s*<\/dict>\s*<\/dict>/, 'the app publishes the kinds its widgets offer, and knows the rows a placement record must be written for');
   assert.doesNotMatch(infoPlist(app,false,{executable:'Test'}), /NSSupportsLiveActivities/);
   assert.doesNotMatch(entitlements(app,null,true,null,{simulator:true}), /aps-environment/);
 });
@@ -1256,11 +1256,11 @@ test('a device watch app is arm64 from watchOS 26, signed with profiles of the i
     assert.deepEqual(watchProfiles({ app, udid: 'PHONE', like, installed: [like, watch, extension] }), [watch, extension]);
     assert.deepEqual(watchProfiles({ app: { ...app, manifest: { watch: app.manifest.watch } }, udid: 'PHONE', like, installed: [watch] }), [watch], 'no complications, no extension profile');
     assert.deepEqual(watchProfiles({ app: { ...app, manifest: {} }, udid: 'PHONE', like, installed: [] }), [], 'no watch app, no profiles');
-    for (const [changed, why] of [[{ groups: [] }, /does not grant the App Group group.com.exact.watchy.watchkitapp/], [{ team: 'OTHER' }, /is team OTHER's, not TEAM's/],
-      [{ devices: ['OTHER'] }, /does not include this phone/], [{ method: 'adhoc', dev: false }, /is Ad Hoc, not development/]]) {
+    for (const [changed, why] of [[{ groups: [] }, /does not grant the App Group group.com.exact.watchy.watchkitapp/], [{ team: 'OTHER' }, /team OTHER\) — team differs from the iPhone app's/],
+      [{ devices: ['OTHER'] }, /does not include this phone/], [{ method: 'adhoc', dev: false }, /uses the Ad Hoc signing method/]]) {
       assert.throws(() => watchProfiles({ app, udid: 'PHONE', like, installed: [{ ...watch, ...changed }, extension] }), why, JSON.stringify(changed));
     }
-    assert.throws(() => watchProfiles({ app, udid: 'PHONE', like, installed: [watch] }), /com.exact.watchy.watchkitapp.widgets.*none on this Mac is for it.*register the App ID com.exact.watchy.watchkitapp.widgets with App Groups/);
+    assert.throws(() => watchProfiles({ app, udid: 'PHONE', like, installed: [watch] }), /Complication profile \(com\.exact\.watchy\.watchkitapp\.widgets\): none installed\./);
     // An archive's: the App Store profiles of the iPhone app's, which name no device.
     const store = { method: 'appstore', dev: false, devices: [] };
     assert.deepEqual(watchProfiles({ app, udid: undefined, like: { ...like, ...store }, installed: [{ ...watch, ...store }, { ...extension, ...store }] }).length, 2);

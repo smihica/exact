@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from 'node:os';
 import { resolve, toNamespacedPath } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { appServer, serverChoice, serverUrl } from './app-server.mjs';
+import { appServer, requestServer, serverChoice, serverUrl } from './app-server.mjs';
 
 // Rust records Windows source paths in the extended-length form.
 function sourceRecord(dir, modules = ['app.ts']) {
@@ -114,11 +114,11 @@ test('server discovery reads the module list after a direct Cargo build', async 
     put('app.json', JSON.stringify(manifest));
     put('app.ts', "export { API } from './api';\n");
     put('api.ts', "export const API = import.meta.env.API_BASE_URL ?? 'http://127.0.0.1:8787';\n");
-    put('build/test/out/app.module.json', JSON.stringify({env:{API_BASE_URL:{value:'http://127.0.0.1:8787',source:'default'}}}));
-    put('build/test/out/app.sources.json', JSON.stringify({modules:['app.ts','api.ts'].map(file=>[file,resolve(dir,file)]),types:[],edges:[['app.ts','./api','import','api.ts']]}));
+    put('build/test/0123456789abcdef/out/app.module.json', JSON.stringify({env:{API_BASE_URL:{value:'http://127.0.0.1:8787',source:'default'}}}));
+    put('build/test/0123456789abcdef/out/app.sources.json', JSON.stringify({modules:['app.ts','api.ts'].map(file=>[file,resolve(dir,file)]),types:[],edges:[['app.ts','./api','import','api.ts']]}));
     const bin = resolve(dir, 'client');
     put('client', 'executable');
-    put('client.d', `${bin}: ${resolve(dir, 'build/test/out/app.hbc')}\n`);
+    put('client.d', `${bin}: ${resolve(dir, 'build/test/0123456789abcdef/out/app.hbc')}\n`);
     recordBuiltSettings(bin, {dir,manifest});
     assert.equal(serverUrl(dir, {}), 'http://127.0.0.1:8787');
   } finally { rmSync(dir, {recursive:true,force:true}); }
@@ -314,9 +314,10 @@ function stubServerRun(body) {
     writeFileSync(resolve(dir, 'server.ts'), serving);
     const record = () => JSON.parse(readFileSync(ready, 'utf8'));
     let taken = 0, given = 0;
-    mock.module(resolve(scripts, 'port-lock.mjs'), () => ({ holderOf: async () => null, takePort: async (port) => {
-      assert.equal(port, 4790); taken++; return () => { given++; };
-    } }));
+    // The port lock's stand-in: no holder, and the turn a case gives it; the module's other names stay real.
+    const portLockPath = resolve(scripts, 'port-lock.mjs'), portLock = { ...(await import(portLockPath)) };
+    const lockPort = (takePort) => mock.module(portLockPath, () => ({ ...portLock, holderOf: async () => null, takePort }));
+    lockPort(async (port) => { assert.equal(port, 4790); taken++; return () => { given++; }; });
     spyOn(globalThis, 'fetch').mockImplementation(async () => {
       if (!existsSync(ready)) throw new Error('not ready');
       return new Response('ready');
@@ -493,6 +494,37 @@ test('Android forwards the server an agent drive adopts or starts, and no app po
     assert.deepEqual(ports, [[port], [port], []]);
   } finally { await server.stop(true); rmSync(dir, { recursive: true, force: true }); }
 }, 30_000);
+
+// LLP 1156.006.000 D16: the page uses the API its own build named, which may not be a build of this directory.
+test('a page served elsewhere needs no build of the app here: its drive and its tests start no server', async () => {
+  const { main } = await import('./agent.mjs');
+  const { serverRequest } = await import('./agent-test.mjs');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-elsewhere-')), page = 'http://127.0.0.1:9/', said = [], quiet = [console.log, console.error];
+  console.log = () => {}; console.error = line => said.push(line);
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Test', app: { id: 'com.exact.test', name: 'Test' } }));
+    writeFileSync(resolve(dir, 'app.contract'), 'component App\n  view\n    text "Test"\n');
+    writeFileSync(resolve(dir, 'app.ts'), "export const api = 'http://127.0.0.1:8787';");
+    writeFileSync(resolve(dir, 'server.ts'), "new Database(process.env.DB ?? 'data.db');");
+    assert.equal(await main(['web', '--url', page, '--app', dir, 'state'], { open: async () => ({ state: async () => ({}), close: async () => {} }) }), 0);
+    let handed;
+    const tests = async options => { handed = options; return { results: [], passed: 1, failed: 0 }; };
+    assert.equal(await main(['web', '--url', page, '--app', dir, '--test', resolve(dir, 'app.test.contract')], { runTests: tests }), 0);
+    assert.deepEqual([handed.running, handed.appServerUrl], [null, undefined]);
+    assert.deepEqual(said.filter(line => line.includes('server.ts')), [
+      `agent: the page at ${page} uses the API its build named; server.ts is not started for this drive`,
+      `test: the page at ${page} uses the API its build named; server.ts is not started, and the tests share the data of whatever answers there`,
+    ]);
+    assert.equal(existsSync(resolve(dir, '.exact/test')), false);
+    // A `request` path is under the backend named for the run, else the address a build here recorded, else nothing.
+    assert.deepEqual(requestServer(dir, {}, true), { url: null, unbuilt: true });
+    await assert.rejects(serverRequest(null, { method: 'GET', path: '/items' }, true), /^Error: request: this app has no build here to read its server's address from, so "\/items" is under nothing; name a server on this machine with --backend <url>, or write the whole URL$/);
+    assert.deepEqual(requestServer(dir, { EXACT_BACKEND_ORIGIN: 'http://127.0.0.1:8788/' }, true), { url: 'http://127.0.0.1:8788' });
+    assert.throws(() => requestServer(dir, {}), /build the app before discovering its server/);
+    sourceRecord(dir);
+    assert.deepEqual(requestServer(dir, {}, true), { url: 'http://127.0.0.1:8787' });
+  } finally { [console.log, console.error] = quiet; rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('an agent drive passes server arguments without DB or a scratch database', () => {
   stubServerRun(`
@@ -710,7 +742,7 @@ test.each(['127.0.0.1', '::1'])('shutdown keeps storage and ownership until the 
     const probe = Bun.serve({hostname:${JSON.stringify(host)}, port:0, fetch:()=>new Response('held')}), port = probe.port;
     const server = {...appServer(dir), port, url:'http://'+${JSON.stringify(host === '::1' ? '[::1]' : host)}+':'+port};
     // The lock and readiness are stubbed, but the port probe must observe this real listener.
-    mock.module(resolve(scripts, 'port-lock.mjs'), () => ({takePort:async()=>()=>{given++;}}));
+    lockPort(async () => () => { given++; });
     const running = await startServer(dir, server, 'test');
     const net = await import('node:net'), create = net.createServer;
     let checked; const probed = new Promise(done => {checked=done;});
@@ -775,7 +807,7 @@ test('shutdown probes only the managed address when another address holds the sa
     const other = Bun.serve({hostname:'::1', port:0, fetch:()=>new Response('other')});
     const managed = Bun.serve({hostname:'127.0.0.1', port:other.port, fetch:()=>new Response('managed')});
     managed.stop(true);
-    mock.module(resolve(scripts, 'port-lock.mjs'), () => ({takePort:async()=>()=>{given++;}}));
+    lockPort(async () => () => { given++; });
     const server = {...appServer(dir), port:other.port, url:'http://127.0.0.1:'+other.port};
     const running = await startServer(dir, server, 'test');
     try { await running.stop(); assert.equal(given, 1); }
@@ -1046,7 +1078,8 @@ const ownerProcess = `
     const ownerScript = (call) => [
       "import { mock, spyOn } from 'bun:test';",
       "import { existsSync, writeFileSync } from 'node:fs';",
-      "mock.module(" + JSON.stringify(scripts + '/port-lock.mjs') + ", () => ({ holderOf: async () => null, takePort: async () => () => {} }));",
+      "import * as portLock from " + JSON.stringify(scripts + '/port-lock.mjs') + ";",
+      "mock.module(" + JSON.stringify(scripts + '/port-lock.mjs') + ", () => ({ ...portLock, holderOf: async () => null, takePort: async () => () => {} }));",
       "spyOn(globalThis, 'fetch').mockImplementation(async () => { if (!existsSync('ready.json')) throw new Error('not ready'); return new Response('ready'); });",
       "const { appServer, startServer, driveServer } = await import(" + JSON.stringify(scripts + '/verify.mjs') + ");",
       "await " + call + ";",
@@ -1190,13 +1223,15 @@ test('agent --test reports a crash between passing tests on a replacement server
       return fn(running);
     },options)}));
     let opened=0;
-    mock.module(at('agent-session.mjs'),()=>({clockSpan(){},open:async()=>{
+    const session={...await import(at('agent-session.mjs'))};
+    mock.module(at('agent-session.mjs'),()=>({...session,open:async()=>{
       if(++opened===2){assert.equal(children.length,2);writeFileSync(dir+'/replacement','passed');}
       return {host:'web',now:0,carrier:{reset:async()=>{}},clock:async()=>({}),
         state:async()=>({mutationRequests:0,resources:{},background:{done:0,failed:0}}),
         op:async()=>({clock:0,nodes:[],lines:[]}),logs:async()=>({lines:[]}),close:async()=>{}};
     }}));
-    mock.module(at('evidence.mjs'),()=>({recordRun(){}}));
+    const evidence={...await import(at('evidence.mjs'))};
+    mock.module(at('evidence.mjs'),()=>({...evidence,recordRun(){}}));
   `);
   sourceRecord(dir);
   try {

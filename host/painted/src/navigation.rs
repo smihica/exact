@@ -178,7 +178,7 @@ pub(crate) struct Navigation {
     /// 1115.000 D4.2); a key that matches no route leaves it as it was.
     pub(crate) stack: Option<Vec<ViewId>>,
     popovers: bool,
-    pub(crate) shown_popover: Option<ViewId>,
+    pub(crate) shown_popovers: Vec<ViewId>,
     /// A shell presents the top layer (LLP 1115.001 D10: Android's reader,
     /// as windows): a press on an invoker is then the presenter's to act on
     /// (`presenter/top.rs`), not refused here.
@@ -225,12 +225,18 @@ pub struct Projection {
     /// under a sheet's foot, in points. `None`: no
     /// shell has bars, and nothing is projected.
     pub(crate) room: Option<(f32, f32, f32)>,
+    /// Whether the shell's stage presents sheets, as one that serves bars does (`Presenter::serve_bars`): a route
+    /// the commits present then waits for the block the stage gives it.
+    pub(crate) presents: bool,
     /// Top bar room for a route whose header carries a supporting subtitle
     /// (equals `room.0` at normal font scales, grows at large text scales).
     pub(crate) subtitled_above: f32,
     /// Top bar content heights `(plain, subtitled)` without status bar padding,
     /// used for projected modal sheet headers (LLP 1156.008.001 B5).
     pub(crate) sheet_above: (f32, f32),
+    /// Per-sheet status-bar top overlap for `navigationFullSizeContent="true"`
+    /// modal routes (LLP 1115.001 D10), keyed by the modal route's `NodeKey`.
+    pub(crate) sheet_top_insets: BTreeMap<exact_kernel::NodeKey, f32>,
     /// The navigation root.
     pub root: Option<ViewId>,
     /// Its routes whose header is a bar, in every stack.
@@ -241,6 +247,13 @@ pub struct Projection {
     pub stacks: Vec<Vec<ViewId>>,
     /// What the bars cover of the tree, as the kernel was last told.
     pub(crate) covers: BTreeMap<ViewId, exact_kernel::HostCover>,
+    /// Safe-area insets overlapping the document frame when a window is attached
+    /// (top, right, bottom, left; bottom zeroed while a keyboard resizes content).
+    /// `None` when no window was set, so callers fall back to `kernel.env()`.
+    pub(crate) window_safe: Option<[f32; 4]>,
+    /// True under `viewport-fit="auto"` when a navigation root causes the document
+    /// to cover the whole window while `env()` stays 0 (LLP 1123 D1 rule 3).
+    pub(crate) whole_auto: bool,
     /// Each barred or sheeted route's local insets (LLP 1123 D9), top right
     /// bottom left, as the kernel was last told.
     pub(crate) locals: BTreeMap<ViewId, [f32; 4]>,
@@ -248,6 +261,23 @@ pub struct Projection {
     /// top right bottom left, barred or not: the room its local insets
     /// carry, or the window's insets where it has no bar.
     pub(crate) bands: BTreeMap<ViewId, [f32; 4]>,
+    /// Each stacked route's room its own bars take, top right bottom left, without the window's insets.
+    pub(crate) chrome: BTreeMap<ViewId, [f32; 4]>,
+    /// Each sheeted route's modal route key and flags (`full_size`, `fitted`).
+    pub(crate) sheet_modals: BTreeMap<ViewId, SheetModal>,
+    /// True while `project_navigation` runs `project_bars` before a commit's layout.
+    pub(crate) from_commit: bool,
+    /// Authored custom tablist (`appearance="none"` under `whole_auto`) and the frame its edge
+    /// cover was last projected from, so a post-layout frame change re-projects it.
+    pub(crate) authored_tablist: Option<(ViewId, exact_kernel::Frame)>,
+}
+
+/// Modal route metadata captured during bar projection for a route presented in a sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SheetModal {
+    pub(crate) modal: exact_kernel::NodeKey,
+    pub(crate) full_size: bool,
+    pub(crate) fitted: bool,
 }
 
 impl Navigation {
@@ -395,6 +425,11 @@ impl Navigation {
             .collect()
     }
 
+    /// Hidden and inert for the route `id` as the stacks' projection last left it, before a split speaks for its list.
+    pub(crate) fn projected(&self, id: ViewId) -> (bool, bool) {
+        self.routes.get(&id).copied().unwrap_or_default()
+    }
+
     pub fn visibility(&self, kernel: &Kernel, id: ViewId) -> (bool, bool) {
         self.visibility_of(kernel, id, true)
     }
@@ -402,7 +437,7 @@ impl Navigation {
     /// [`Navigation::visibility`], and whether what a shell's bar stands
     /// for counts as gone from the page (`lifted`).
     pub(crate) fn visibility_of(&self, kernel: &Kernel, id: ViewId, lifted: bool) -> (bool, bool) {
-        self.visibility_to(kernel, id, lifted, None)
+        self.visibility_to(kernel, id, lifted, &[])
     }
 
     /// A separately presented subtree inherits visibility only through its root.
@@ -411,16 +446,16 @@ impl Navigation {
         kernel: &Kernel,
         id: ViewId,
         lifted: bool,
-        root: Option<ViewId>,
+        roots: &[ViewId],
     ) -> (bool, bool) {
-        self.visibility_with(kernel, id, lifted, root, &[])
+        self.visibility_with(kernel, id, lifted, roots, &[])
     }
 
     /// Whether `id` is hidden, the routes in `shown` counting as shown: the
     /// presenter's stage draws them though the stack hides them (a route a
     /// push covers, while it slides out).
     pub(crate) fn hidden_but(&self, kernel: &Kernel, id: ViewId, shown: &[ViewId]) -> bool {
-        self.visibility_with(kernel, id, true, None, shown).0
+        self.visibility_with(kernel, id, true, &[], shown).0
     }
 
     fn visibility_with(
@@ -428,7 +463,7 @@ impl Navigation {
         kernel: &Kernel,
         id: ViewId,
         lifted: bool,
-        root: Option<ViewId>,
+        roots: &[ViewId],
         shown: &[ViewId],
     ) -> (bool, bool) {
         // No route, popover or inert node anywhere: nothing to climb for.
@@ -451,7 +486,7 @@ impl Navigation {
             hidden &= !shown.contains(&id);
             // Closed popovers retain their tree but neither paint nor take input.
             let closed = self.popovers
-                && Some(id) != self.shown_popover
+                && !self.shown_popovers.contains(&id)
                 && node.props.str(PropId::Popover).is_some();
             // What a shell's bar stands for shows in the bar, not the page.
             let gone = closed || lifted && self.lifted.contains(&id);
@@ -460,7 +495,7 @@ impl Navigation {
                 || gone
                 || Some(id) == self.arriving
                 || node.props.bool(PropId::Inert) == Some(true);
-            if Some(id) == root {
+            if roots.contains(&id) {
                 break;
             }
             at = node.parent;

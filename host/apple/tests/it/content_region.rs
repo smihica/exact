@@ -40,6 +40,52 @@ fn registration() -> ContentRegionRegistration {
 }
 
 #[test]
+fn deferred_intrinsics_report_an_owed_layout_failure_like_an_empty_report() {
+    use crate::host::view;
+
+    let plan = contract::compile(
+        r#"component App
+  state showing = true
+  action remove
+    showing = false
+  view
+    column
+      button press=remove testId="remove" width=60 height=20
+      if showing
+        image "fixture.png" testId="image"
+      view id="owner" width=300 height=200 overflow-x="hidden" overflow-y="hidden"
+        view id="content" width="100%" height="100%"
+          text "Content"
+        if showing
+          text "Preparing" id="pending"
+"#,
+    )
+    .unwrap()
+    .encode();
+    let report = |include_removed| {
+        let (mut host, _) = Host::boot_region(
+            &plan,
+            Data,
+            Box::new(MonospaceMeasurer::default()),
+            600.,
+            800.,
+            registration(),
+            exact_runner::time::Launch::NONE,
+        )
+        .unwrap();
+        let removed = view(&host, "image");
+        let failed = host.dispatch_at(view(&host, "remove"), Event::Press, 0.);
+        assert!(failed.contains("two direct branches"), "{failed}");
+        assert!(host.runner().kernel().node(removed).is_none());
+        let sizes = [(removed, Some((19., 23.)))];
+        host.set_intrinsics(if include_removed { &sizes } else { &[] })
+    };
+    let empty = report(false);
+    assert!(empty.contains("two direct branches"), "{empty}");
+    assert_eq!(report(true), empty);
+}
+
+#[test]
 fn a_direct_region_boot_knows_the_launch_facts_before_settlement() {
     region_launch_facts(false);
 }
@@ -234,7 +280,7 @@ fn a_region_carries_the_paragraphs_indent_and_hyphenation_settings() {
         assert_eq!(wire["hyphens"], code, "{hyphens}");
         assert_eq!(wire["direction"], 1);
         assert_eq!(wire["whiteSpace"], 1);
-        assert_eq!(wire["language"], h.runner().resolved_locale());
+        assert_eq!(wire["language"], h.runner().page_lang());
     }
 }
 #[test]
@@ -287,6 +333,34 @@ fn a_region_run_says_whether_its_colour_is_fixed() {
             &snapshot[snapshot.len().saturating_sub(200)..]
         );
     }
+}
+/// A `display: none` text in a region's paragraph makes no run, so its
+/// request carries the runs either side of it, each with its own leaf.
+#[test]
+fn a_region_request_leaves_out_a_hidden_run() {
+    let source = r##"component App
+  view
+    column width="100%" height="100%"
+      view id="owner" width="100%" height=400 flex-shrink=0 overflow-x="hidden" overflow-y="hidden"
+        view id="content" width="100%" height="100%"
+          text
+            text "ab"
+            text "cd" display="none"
+            text "ef" color="#0000ff"
+        text "Preparing" id="pending"
+"##;
+    let plan = contract::compile(source).unwrap().encode();
+    let measurer = Box::new(MonospaceMeasurer::default());
+    let launch = exact_runner::time::Launch::NONE;
+    let (h, _) =
+        Host::boot_region(&plan, Data, measurer, 600., 800., registration(), launch).unwrap();
+    let (id, _) = h.pending_region_request().unwrap();
+    let wire: serde_json::Value =
+        serde_json::from_str(&h.region_request_json(id).unwrap()).unwrap();
+    let runs = wire["runs"].as_array().unwrap();
+    let texts: Vec<_> = runs.iter().map(|r| r["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["ab", "ef"]);
+    assert_eq!(runs[1]["color"], serde_json::json!([0, 0, 255, 255]));
 }
 #[test]
 fn stale_bad_metrics_drop_only_their_owner_and_cannot_publish() {

@@ -119,6 +119,7 @@ extension NodeView {
     /// What this view keeps beyond its props and style, as a new view has it.
     fileprivate func renew() {
         renewals &+= 1
+        if renewals == 1 { NodeView.mountEpoch &+= 1 } // its row is now kept (`inKeptRow`)
         holdGone()
         lookState(hovered: false, focus: false)
         if pressed { pressed = false }
@@ -131,6 +132,10 @@ extension NodeView {
         refreshPressOpacity()
         applyTransform()
         liveText = nil
+        // A rasterized label shows the old item's text until the new item's
+        // pixels land: a fresh row has none, and rasterizes its first ones as
+        // it shows (`TextRasterizer.ensure`, urgent).
+        if textRaster != nil { dropTextRaster() }
         renewScroll()
     }
 
@@ -138,6 +143,7 @@ extension NodeView {
     /// `scroll` and `scrollend` its move would send the new item.
     private func renewScroll() {
         guard let sv = scroll else { return }
+        let clip = sv.contentView, easing = sv.snapSettling
         cancelElementScroll()
         scrollEnd?.reset()
         pendingScrollTop = nil; pendingScrollLeft = nil
@@ -146,18 +152,24 @@ extension NodeView {
         // Its snapping is a new scroller's: rested on no area (a mandatory
         // one would follow the old item's), no wheel's snap waiting, no ease.
         sv.snapWheel?.work.cancel(); sv.snapWheel = nil
-        sv.snapRested = [ScrollSnap.Rested(), ScrollSnap.Rested()]
+        sv.snap = ScrollSnap.State()
+        sv.liveScrolling = false
         sv.snapDropsMomentum = false; sv.wheelAt = 0
-        let clip = sv.contentView, easing = sv.snapSettling
         sv.snapSettling = false
-        guard clip.bounds.origin != .zero || easing else { return }
+        ScrollInsetsMac.clearPendingMove(sv)
+        sv.contentShift = .zero
+        contentOrigin = .zero
+        sv.documentView?.setBoundsOrigin(.zero)
+        let inset = sv.contentInsets, z = max(sv.magnification, 0.01)
+        let start = NSPoint(x: -inset.left / z, y: -inset.top / z)
+        guard clip.bounds.origin != start || easing else { return }
         let center = NotificationCenter.default
         center.removeObserver(self, name: NSView.boundsDidChangeNotification, object: clip)
         if easing {
             // A snap's ease is an animation of the bounds: one of no length replaces it.
-            NSAnimationContext.runAnimationGroup { context in context.duration = 0; clip.animator().setBoundsOrigin(.zero) }
+            NSAnimationContext.runAnimationGroup { context in context.duration = 0; clip.animator().setBoundsOrigin(start) }
         }
-        clip.scroll(to: .zero)
+        clip.scroll(to: start)
         sv.reflectScrolledClipView(clip)
         center.addObserver(self, selector: #selector(clipScrolled), name: NSView.boundsDidChangeNotification, object: clip)
         presenter?.onScrolled?(id, 0, 0)

@@ -163,8 +163,20 @@ impl super::Images {
     }
 
     pub(super) fn sync_camera(&mut self) {
-        self.camera
-            .request(self.views.values().any(|v| v.source == SOURCE && v.visible));
+        if !self.camera.enabled {
+            return;
+        }
+        let mut wanted = false;
+        for (id, view) in &self.views {
+            if view.source == SOURCE {
+                let shown = view.visible && view.displayed;
+                wanted |= shown;
+                if !shown {
+                    self.bitmaps.remove(id);
+                }
+            }
+        }
+        self.camera.request(wanted);
     }
 
     pub(super) fn poll_camera(&mut self) -> Vec<Report> {
@@ -185,7 +197,7 @@ impl super::Images {
                 };
                 let bitmap = Arc::new(Bitmap::decoded(pixels, natural, charge));
                 for (id, view) in &mut self.views {
-                    if view.source == SOURCE && view.visible {
+                    if view.source == SOURCE && view.visible && view.displayed {
                         self.bitmaps.insert(*id, bitmap.clone());
                         view.displayed_source = view.source.clone();
                         self.load_events.extend(view.settle(*id, None));
@@ -341,6 +353,99 @@ fn portrait_frame(bytes: &[u8], width: usize, height: usize) -> Pixmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::control_tests::{kernel, source};
+    use crate::image::{Assets, Images};
+    use exact_kernel::{Display, Kernel, Op, StyleId, StyleProps};
+
+    fn preview(count: u32) -> (Images, Kernel) {
+        let mut kernel = kernel(count);
+        for id in 1..=count {
+            source(&mut kernel, id, SOURCE);
+        }
+        let mut images = Images::local(Assets::embedded(Default::default()));
+        images.camera.enabled = true;
+        // Keep the real poll/stop path without opening a device or changing process env.
+        images.camera.session = Some(Session {
+            stop: Arc::new(AtomicBool::new(false)),
+            latest: Arc::new(Mutex::new(None)),
+            thread: std::thread::spawn(|| {}),
+        });
+        images.sync(&kernel, &kernel.roots());
+        (images, kernel)
+    }
+
+    #[test]
+    fn kiosk_camera_hidden_preview_releases_pixels_and_last_unmount_reaps() {
+        let (mut images, mut kernel) = preview(2);
+        let session = images.camera.session.as_ref().unwrap();
+        let latest = session.latest.clone();
+        let stop = session.stop.clone();
+        *latest.lock().unwrap() = Some(Output::Frame(Pixmap::new(2, 2).unwrap()));
+        assert_eq!(images.poll().len(), 2);
+        for id in [1, 2] {
+            let mut style = StyleProps::default();
+            style.display = Display::None;
+            style.mask.set(StyleId::Display);
+            kernel
+                .apply(
+                    0,
+                    kernel.epoch() + 1,
+                    &[Op::SetStyle {
+                        id,
+                        patch: Box::new(style),
+                    }],
+                )
+                .unwrap();
+            images.sync(&kernel, &kernel.roots());
+            assert!(images.views[&id].visible && !images.views[&id].displayed);
+            assert!(!images.bitmaps.contains_key(&id));
+            assert_eq!(stop.load(Ordering::Relaxed), id == 2);
+            *latest.lock().unwrap() = Some(Output::Frame(Pixmap::new(2, 2).unwrap()));
+            let reports = images.poll();
+            if id == 1 {
+                assert_eq!(reports, vec![(2, Some((2., 2.)))]);
+            } else {
+                assert!(reports.is_empty());
+            }
+        }
+        *latest.lock().unwrap() = Some(Output::Finished(Ok(())));
+        images.sync(&kernel, &[]);
+        assert!(images.camera.session.is_none());
+    }
+
+    #[test]
+    fn kiosk_camera_preview_is_not_awaited_or_admitted_to_reveal() {
+        use crate::image::reveal::RevealCause;
+        use crate::paint::reveal_walk::{RevealWalk, VisiblePicture};
+        let (mut images, kernel) = preview(1);
+        assert!(!images.awaited());
+        let walk = RevealWalk {
+            pictures: vec![VisiblePicture {
+                id: 1,
+                rect: (0., 0., 16., 16.),
+                clip: None,
+                on_screen: true,
+                rank: 1,
+                zoom: 1.0,
+                decoding_sync: true,
+                depends_on_natural_size: false,
+            }],
+            walk_us: 0.,
+        };
+        for expired in [false, true] {
+            let now = std::time::Instant::now();
+            images.frame_submitted();
+            images.begin_reveal(RevealCause::Press);
+            images.reveal.clock = Some(now);
+            images.reveal.set_frame_deadline(expired.then_some(now));
+            let (reports, journal) =
+                images.prepare_reveal_before_paint(&kernel, &walk, 1., false, false, false);
+            assert!(reports.is_empty() && journal.is_empty());
+            assert_eq!(images.reveal.waits, 0);
+            assert!(images.views[&1].source_id.is_none());
+        }
+    }
+
     #[test]
     fn kiosk_camera_reader_is_bounded_and_unsubscribes() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);

@@ -1,25 +1,44 @@
-import { navigableURL } from "./urls.js";
+import { leavesApp, linkHref, navigableURL } from "./urls.js";
+
+function linkTarget(link, href) {
+  const external = leavesApp(href);
+  if (external === link.hasAttribute("target")) return;
+  if (external) {
+    link.target = "_blank";
+    link.rel = "external noopener";
+  } else {
+    link.removeAttribute("target");
+    link.removeAttribute("rel");
+  }
+}
+
 // LLP 1045 D4: a list marker ends at the paragraph indent, like an outside HTML list marker.
 export function renderMarkup(el, json, adopting = false) {
   let pieces;
   try {
-    pieces = JSON.parse(json);
+    pieces = json == null ? [] : JSON.parse(json);
   } catch {
     pieces = [];
   }
   // Atom pills need activation even when an empty label left no server placeholder.
-  if (adopting && !pieces.some(piece => piece[6])) return false;
-  el.replaceChildren();
-  let box = el, start = true;
+  if (adopting && !pieces.some(piece => piece[6])) {
+    // A built page can be served under a different scheme from the one it was rendered for.
+    for (const link of el.querySelectorAll("a[href]")) linkTarget(link, link.getAttribute("href"));
+    return false;
+  }
+  // Build the pieces off the page and insert them once: WebKit checks the look's `:has()` rules again on each
+  // insertion into the page
+  const content = document.createDocumentFragment();
+  let box = content, start = true, markerIndent = null;
   const paragraph = (indent) => {
     if (start) {
       start = false;
-      box = el;
+      box = content;
       if (indent > 0) {
         box = document.createElement("span");
         box.style.display = "block";
         box.style.paddingLeft = `${indent}px`;
-        el.appendChild(box);
+        content.appendChild(box);
       }
     }
     return box;
@@ -52,20 +71,18 @@ export function renderMarkup(el, json, adopting = false) {
         span.style.opacity = "0.62";
       }
       if (destination) {
-        span.href = href.trim();
+        const written = linkHref(href);
+        span.href = written;
+        linkTarget(span, written);
       }
-      if (destination && /^(https?:)?\/\//i.test(href.trim())) {
-        span.target = "_blank";
-        span.rel = "external noopener";
-      }
-      // it leaves the app, as natively (element.rs `leaves_app`)
       return paragraph(indent).appendChild(span);
     };
     if (flags & 32) {
       const marker = make();
       marker.style.cssText += "display:inline-flex;justify-content:flex-end;width:40px;white-space:pre;text-indent:0";
       marker.textContent = text;
-      box.style.textIndent = "-40px";
+      if (box === content) markerIndent = "-40px";
+      else box.style.textIndent = "-40px";
       continue;
     }
     // Newlines are `<br>`s: the node's own white-space row still applies to the rest.
@@ -81,5 +98,7 @@ export function renderMarkup(el, json, adopting = false) {
       }
     });
   }
+  if (markerIndent) el.style.textIndent = markerIndent;
+  el.replaceChildren(content);
   return true;
 }

@@ -25,6 +25,174 @@ impl Drop for App {
 }
 
 #[test]
+fn cargo_rebakes_the_watch_entry_and_its_import_for_generated_hosts() {
+    check_watch_rebake(
+        "cargo_rebakes_the_watch_entry_and_its_import_for_generated_hosts",
+        true,
+    );
+}
+
+#[test]
+fn cargo_rebakes_the_watch_entry_and_its_import_for_handwritten_hosts() {
+    check_watch_rebake(
+        "cargo_rebakes_the_watch_entry_and_its_import_for_handwritten_hosts",
+        false,
+    );
+}
+
+fn check_watch_rebake(test: &str, generated: bool) {
+    if std::env::var_os("EXACT_TEST_WATCH_BAKE").is_some() {
+        println!(); // Start the first Cargo directive on its own line after libtest's output.
+        if generated {
+            exact_bake::host::bake(
+                "ios",
+                "",
+                &exact_bake::host::Shape::APP,
+                (),
+                false,
+                "()",
+                "()",
+                |_| Some(String::new()),
+            );
+        } else {
+            let app = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+            let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let target = std::env::var("TARGET").unwrap();
+            println!("cargo:rerun-if-changed=app.json");
+            let source = app.join("app.contract");
+            let plan = if source.exists() {
+                contract::compile_path(&source).unwrap()
+            } else {
+                contract::compile("component App\n  view\n    text \"PREBUILT\"\n").unwrap()
+            };
+            let baked = contract::bake(plan, ()).unwrap();
+            std::fs::write(out.join("app.plan"), baked.encode()).unwrap();
+            let manifest = contract::Manifest::read(&app).unwrap();
+            exact_bake::compatibility_id(&app, "ios", &target, &manifest, Some(""), false).unwrap();
+        }
+        return;
+    }
+
+    let mut app = App::new(test);
+    app.0 = app.0.canonicalize().unwrap();
+    app.write(
+        "Cargo.toml",
+        "[workspace]\n[package]\nname = 'watch-fixture'\nversion = '0.0.0'\nedition = '2021'\n[lib]\npath = 'lib.rs'\n",
+    );
+    app.write("lib.rs", "");
+    // Reuse this binary as the baker so the fixture only compiles its own crate.
+    app.write(
+        "build.rs",
+        &format!(
+            r#"fn main() {{
+                let status = std::process::Command::new({:?})
+                    .args(["--exact", "{test}", "--nocapture"])
+                    .env("EXACT_TEST_WATCH_BAKE", "1")
+                    .status().unwrap();
+                assert!(status.success());
+            }}"#,
+            std::env::current_exe().unwrap(),
+        ),
+    );
+    let manifest = r#"{"app":{"id":"com.exact.watch-fixture","name":"Watch fixture"},"rust":false,"deploy":{"store":{"ios":"0"}}}"#;
+    let mut with_watch: Value = serde_json::from_str(manifest).unwrap();
+    with_watch["watch"] = serde_json::json!({"source":"wrist.contract","component":"Watch"});
+    app.write("app.json", &with_watch.to_string());
+    let main = app.write(
+        "app.contract",
+        "component App\n  view\n    text \"PHONE\"\n",
+    );
+    std::fs::create_dir_all(app.0.join("node_modules/@fixture/caption")).unwrap();
+    let package = app.write(
+        "node_modules/@fixture/caption/package.json",
+        r#"{"name":"@fixture/caption","exports":"./caption.contract"}"#,
+    );
+    let watch_source = |text: &str| {
+        format!("use Caption from \"@fixture/caption\"\ncomponent Watch\n  view\n    view\n      text \"{text}\"\n      Caption()\n")
+    };
+    let caption_source = |text: &str| format!("component Caption\n  view\n    text \"{text}\"\n");
+    let watch = app.write("wrist.contract", &watch_source("WATCH_BEFORE"));
+    let caption = "node_modules/@fixture/caption/caption.contract";
+    app.write(caption, &caption_source("CAPTION_BEFORE"));
+
+    let build = || {
+        let output = Command::new(env!("CARGO"))
+            .args(["build", "--offline", "-vv", "--message-format=json"])
+            .current_dir(&app.0)
+            .env("CARGO_TARGET_DIR", app.0.join("target"))
+            .env("EXACT_ASSET_ROOTS", "")
+            .env("EXACT_UPDATE_TRUST", "development")
+            .env_remove("EXACT_BAKE_OUTPUT")
+            .env_remove("EXACT_RUST_BUNDLE")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let out = stdout
+            .lines()
+            .filter(|line| line.starts_with('{'))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|line| line["reason"] == "build-script-executed")
+            .expect("Cargo must report the build script's output directory");
+        let directives = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("[watch-fixture 0.0.0] cargo:"))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>();
+        (PathBuf::from(out["out_dir"].as_str().unwrap()), directives)
+    };
+    let assert_text = |out: &Path, expected: &str| {
+        let plan = exact_plan::Plan::decode(&std::fs::read(out.join("plans/watch.plan")).unwrap())
+            .unwrap();
+        assert!(
+            plan.strings.iter().any(|text| text == expected),
+            "watch plan lacks {expected}"
+        );
+    };
+    let changed = |path: &Path| format!("rerun-if-changed={}", path.display());
+    let (out, mut watch_directives) = build();
+    assert_text(&out, "WATCH_BEFORE");
+    assert_text(&out, "CAPTION_BEFORE");
+    app.write("wrist.contract", &watch_source("WATCH_AFTER"));
+    assert_text(&build().0, "WATCH_AFTER");
+    app.write(caption, &caption_source("CAPTION_AFTER"));
+    assert_text(&build().0, "CAPTION_AFTER");
+    for _ in 0..2 {
+        assert!(build().1.is_empty(), "Cargo reran the unchanged bake");
+    }
+
+    assert!(watch_directives.contains(&changed(&watch)));
+    assert!(watch_directives.contains(&changed(&app.0.join(caption))));
+    assert!(watch_directives.contains(&changed(&package)));
+    let graph: Value =
+        serde_json::from_slice(&std::fs::read(out.join("artifacts.json")).unwrap()).unwrap();
+    assert_eq!(graph["contractSources"], serde_json::json!([main]));
+    assert_eq!(
+        graph["watchContractSources"],
+        serde_json::json!([app.0.join(caption), watch])
+    );
+    app.write("app.json", manifest);
+    app.write("app.contract", &watch_source("WATCH_AFTER"));
+    let (_, app_directives) = build();
+    assert!(app_directives.contains(&changed(&main)));
+    watch_directives.remove(&changed(&watch));
+    assert_eq!(watch_directives, app_directives);
+
+    if !generated {
+        std::fs::remove_file(&main).unwrap();
+        assert!(
+            !build().1.is_empty(),
+            "removing app.contract must trigger a bake"
+        );
+        assert!(
+            build().1.is_empty(),
+            "Cargo reran the bake without app.contract"
+        );
+    }
+}
+
+#[test]
 fn help_succeeds_without_reading_or_changing_files() {
     let app = App::new("help");
     for command in [None, Some("compat")] {
@@ -396,4 +564,281 @@ fn android_bake_output_uses_android_stem_for_linux_and_android_platform_flags() 
         outputs.push(written);
     }
     assert_eq!(outputs[0], outputs[1]);
+}
+
+#[test]
+fn android_plan_graph_requires_bound_package_manifest_and_app_permissions() {
+    let app = App::new("android-graph-permissions");
+    let network = "android.permission.ACCESS_NETWORK_STATE";
+    let capture = "android.permission.DETECT_SCREEN_CAPTURE";
+    let device = app.0.join("node_modules/@exact/device");
+    std::fs::create_dir_all(&device).unwrap();
+    std::fs::write(
+        device.join("exact.json"),
+        r#"{"kind":"interface","name":"@exact/device","version":"1.0.0","grants":[],"shapes":{"BatteryManager":{"level":"number"}},"names":[{"source":"getBattery","live":true,"answers":"BatteryManager","substitute":{"default":{"level":1}}}],"views":[],"hatches":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        device.join("package.json"),
+        r#"{"name":"@exact/device","exports":{"contract":"./exact.json","default":"./exact.json"}}"#,
+    )
+    .unwrap();
+    let provider = app.0.join("node_modules/@fixture/provider/android");
+    std::fs::create_dir_all(&provider).unwrap();
+    std::fs::write(
+        provider.join("../package.json"),
+        r#"{"name":"@fixture/provider","exports":{"./android":"./android/exact.json"}}"#,
+    )
+    .unwrap();
+    app.write(
+        "package.json",
+        r#"{"dependencies":{"@exact/device":"1.0.0"}}"#,
+    );
+    let target = "aarch64-linux-android";
+    let run_graph = |imports: bool,
+                     provider_manifest: Value,
+                     app_permissions: &[&str],
+                     override_impl: bool| {
+        std::fs::write(
+            provider.join("exact.json"),
+            serde_json::json!({
+                "kind": "implementation",
+                "implements": "@exact/device@^1.0",
+                "platform": "android",
+                "targets": ["android"],
+                "sources": { "kotlin": ["."] },
+                "class": "capture.Module",
+                "manifest": provider_manifest,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut manifest = serde_json::json!({
+            "app": { "id": "com.example.perms", "name": "Perms" },
+            "host": { "android": { "permissions": app_permissions } },
+        });
+        if override_impl {
+            manifest["implementations"] = serde_json::json!({
+                "@exact/device": { "android": "@fixture/provider/android" }
+            });
+        }
+        app.write("app.json", &manifest.to_string());
+        let contract = if imports {
+            "use getBattery, BatteryManager from \"@exact/device\"\ncomponent App\n  resource battery = getBattery() as shape BatteryManager else empty(level=-1)\n  view\n    text \"battery\"\n"
+        } else {
+            "component App\n  view\n    text \"battery\"\n"
+        };
+        app.write("app.contract", contract);
+        let plan = contract::compile_path(&app.0.join("app.contract"))
+            .unwrap()
+            .encode();
+        let plan_path = app.0.join("out.plan");
+        let compat_path = app.0.join("compat.json");
+        std::fs::write(&plan_path, &plan).unwrap();
+        std::fs::write(
+            &compat_path,
+            serde_json::json!({
+                "inputs": {
+                    "app": "com.example.perms",
+                    "platform": "android",
+                    "grantCeiling": "",
+                    "androidLinked": { "uses": [], "extensions": ["device"], "permissions": [] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_exact-bake"))
+            .arg("graph")
+            .arg(&plan_path)
+            .arg(&compat_path)
+            .arg(target)
+            .arg(&app.0)
+            .env_remove("OUT_DIR")
+            .output()
+            .unwrap()
+    };
+
+    // Initially no manifest permissions on the bound package or app.
+    let initial = run_graph(true, serde_json::json!({}), &[], true);
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let initial_graph: Value = serde_json::from_slice(&initial.stdout).unwrap();
+    assert_eq!(
+        initial_graph["artifacts"][0]["requires"]["androidPermissions"],
+        serde_json::json!([])
+    );
+
+    // Adding ACCESS_NETWORK_STATE only to the bound package's Android exact.json requires it on app.plan.
+    let added = run_graph(
+        true,
+        serde_json::json!({ "permissions": [network] }),
+        &[],
+        true,
+    );
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let added_graph: Value = serde_json::from_slice(&added.stdout).unwrap();
+    assert_eq!(
+        added_graph["artifacts"][0]["requires"]["androidPermissions"],
+        serde_json::json!([network])
+    );
+
+    // App-declared host.android.permissions merges and deduplicates with the bound package's permissions.
+    let both = run_graph(
+        true,
+        serde_json::json!({ "permissions": [network] }),
+        &[capture, network],
+        true,
+    );
+    assert!(
+        both.status.success(),
+        "{}",
+        String::from_utf8_lossy(&both.stderr)
+    );
+    let both_graph: Value = serde_json::from_slice(&both.stdout).unwrap();
+    assert_eq!(
+        both_graph["artifacts"][0]["requires"]["androidPermissions"],
+        serde_json::json!([network, capture])
+    );
+
+    // Dropping the package import drops the bound package's permission while keeping host.android.permissions.
+    let unbound = run_graph(
+        false,
+        serde_json::json!({ "permissions": [network] }),
+        &[capture],
+        true,
+    );
+    assert!(
+        unbound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unbound.stderr)
+    );
+    let unbound_graph: Value = serde_json::from_slice(&unbound.stdout).unwrap();
+    assert_eq!(
+        unbound_graph["artifacts"][0]["requires"]["androidPermissions"],
+        serde_json::json!([capture])
+    );
+
+    // Tier-3 carried Android implementation inside the interface package itself is also resolved.
+    std::fs::create_dir_all(device.join("android")).unwrap();
+    std::fs::write(
+        device.join("package.json"),
+        r#"{"name":"@exact/device","exports":{".":"./exact.json","./android":"./android/exact.json"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        device.join("android/exact.json"),
+        serde_json::json!({
+            "kind": "implementation",
+            "implements": "@exact/device",
+            "platform": "android",
+            "targets": ["android"],
+            "sources": { "kotlin": ["."] },
+            "class": "exact.device.DeviceModule",
+            "manifest": { "permissions": [network] }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let carried = run_graph(true, serde_json::json!({}), &[], false);
+    assert!(
+        carried.status.success(),
+        "{}",
+        String::from_utf8_lossy(&carried.stderr)
+    );
+    let carried_graph: Value = serde_json::from_slice(&carried.stdout).unwrap();
+    assert_eq!(
+        carried_graph["artifacts"][0]["requires"]["androidPermissions"],
+        serde_json::json!([network])
+    );
+
+    // Malformed manifest.permissions refuses loudly instead of silently dropping permissions.
+    let bad = run_graph(
+        true,
+        serde_json::json!({ "permissions": "android.permission.ACCESS_NETWORK_STATE" }),
+        &[],
+        true,
+    );
+    assert!(
+        !bad.status.success(),
+        "expected non-array permissions to fail"
+    );
+}
+
+#[test]
+fn graph_validates_named_live_activity_entries_and_rejects_mismatched_entries() {
+    let dir = App::new("activity-graph");
+    let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/activity-fixture");
+    let manifest = contract::Manifest::read(&app).unwrap();
+    let entries = contract::snapshot::compile_entries(&app, &manifest).unwrap();
+    let departure_path = dir.0.join("departure.plan");
+    std::fs::write(&departure_path, entries["departure"].plan.encode()).unwrap();
+
+    let compat_out = Command::new(env!("CARGO_BIN_EXE_exact-bake"))
+        .args([
+            "compat",
+            app.to_str().unwrap(),
+            "--platform",
+            "ios",
+            "--target",
+            "aarch64-apple-ios",
+            "--json",
+        ])
+        .env_remove("OUT_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        compat_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compat_out.stderr)
+    );
+    let compat_path = dir.0.join("compat.json");
+    std::fs::write(&compat_path, &compat_out.stdout).unwrap();
+
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_exact-bake"))
+            .arg("graph")
+            .arg(&departure_path)
+            .arg(&compat_path)
+            .arg("aarch64-apple-ios")
+            .arg(&app)
+            .args(extra)
+            .env_remove("OUT_DIR")
+            .output()
+            .unwrap()
+    };
+
+    for extra in [&[][..], &["--entry", "departure"][..]] {
+        let out = run(extra);
+        assert!(
+            out.status.success(),
+            "extra={extra:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let graph: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(graph["entry"], "departure");
+        assert_eq!(
+            graph["artifacts"][0]["requires"]["app"],
+            "com.exact.activityfixture"
+        );
+    }
+
+    // Main-app check and mismatched/undeclared entries must still refuse.
+    for (extra, needle) in [
+        (&["--entry", ""][..], "WrongEntry"),
+        (&["--entry", "alert"][..], "WrongEntry"),
+        (&["--entry", "unknown"][..], "unknown entry"),
+    ] {
+        let out = run(extra);
+        assert!(!out.status.success(), "expected failure for {extra:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "extra={extra:?}: {stderr}");
+    }
 }

@@ -1,9 +1,11 @@
 use TextStyles from "./text-styles.contract"
 use DragDrop, DragNote, DropPreview from "./drag.contract"
+use SafeAreasIndex from "./safe-areas.contract"
 
 shape Display
   colorGamut: string
   dynamicRange: string
+  keyboardHeight: number
 
 shape NativeFeatures
   reference: bool
@@ -98,7 +100,7 @@ style Page
   margin-left="auto"
   margin-right="auto"
 
-fn sectionTitle(s: string): string = s == "typography" ? "Typography" : s == "textcolors" ? "Text colors" : s == "css" ? "CSS color spaces" : s == "profiles" ? "Platform profiles" : s == "images" ? "Image profiles" : s == "hdr" ? "HDR" : s == "effects" ? "Effects & controls" : s == "media" ? "Canvas & video" : s == "menus" ? "Context menus" : s == "drag" ? "Drag and drop" : ""
+fn sectionTitle(s: string): string = s == "typography" ? "Typography" : s == "textcolors" ? "Text colors" : s == "css" ? "CSS color spaces" : s == "profiles" ? "Platform profiles" : s == "images" ? "Image profiles" : s == "hdr" ? "HDR" : s == "effects" ? "Effects & controls" : s == "media" ? "Canvas & video" : s == "menus" ? "Context menus" : s == "drag" ? "Drag and drop" : s == "safe-areas" ? "Safe areas" : ""
 
 component GalleryDemo
   props
@@ -132,6 +134,7 @@ component GalleryDemo
     dragDevice: string
     dropPreviews: DropPreview[]
     dropFiles: action
+    openSafe: action
     active: bool
     chooseVideo: action
     toggleVideo: action
@@ -141,18 +144,20 @@ component GalleryDemo
     pickLift: action
   view
     column navigationKey=navigationId -exact-safe-area="left right" navigationBar=(authoredHeader ? "none" : "auto") dynamic-range-limit=limit navigationScroll=`gallery-${section}` position="absolute" inset=0 display="flex" flex-direction="column"
-      header display="flex" align-items="center" column-gap=16 padding="12px 16px"
+      // On the web the header is written as the list's "UI Gallery" header is, its padding and its title's type unsaid,
+      // so the split's two bars are one height (the web does not level them, LLP 1127 D17)
+      header display="flex" align-items="center" column-gap=16 padding=(host == "web" and not authoredHeader ? none : "12px 16px")
         if authoredHeader and compact
           button id="back" press=back aria-label="Back to UI Gallery" testId="gallery-back" appearance="none" padding=8
             image "symbol:back"
-        // Under a native bar (iOS, the Mac) the heading is the platform's
+        // Under a bar (iOS, the Mac, the web) the heading is the platform's
         // title, its type unsaid: iOS draws its bold large title, at the
         // reader's Dynamic Type size. A header the page draws keeps its own.
-        if sectionTitle(section) != "" and (authoredHeader or host == "web")
-          text sectionTitle(section) role="heading" aria-level=1 font-size=(authoredHeader ? 22 : 34) font-weight=600
-        if sectionTitle(section) != "" and not authoredHeader and host != "web"
+        if sectionTitle(section) != "" and authoredHeader
+          text sectionTitle(section) role="heading" aria-level=1 font-size=22 font-weight=600
+        if sectionTitle(section) != "" and not authoredHeader
           text sectionTitle(section) role="heading" aria-level=1
-      if section != "hdr" and section != "menus" and section != "drag" and (host != "web" or section == "images") and (section != "media" or nativeFeatures.video)
+      if section != "hdr" and section != "menus" and section != "drag" and section != "safe-areas" and (host != "web" or section == "images" or section == "media") and (section != "media" or nativeFeatures.video)
         // Keep it as tall as the list column's inline navigation bar at least, while the split is expanded, so
         // both columns' headers end level once scrolled and the page's bar hides (the Duo, iOS 27.1); a wrapped
         // label or a larger text size makes it taller.
@@ -331,6 +336,8 @@ component GalleryDemo
             if nativeFeatures.video
               text "Video color profiles" class=Section
               text "The same three-second clip without controls and with native controls. A moving dark bar confirms playback. The page limit applies to both players." class=Legend
+              if host == "web"
+                text "PQ, HLG and P3 SDR are HEVC videos, which Safari plays and Chrome does not." class=Legend
               column row-gap=12 padding-top=8 padding-bottom=12
                 row role="tablist" aria-label="Video color profile" testId="video-formats"
                   button "SDR" role="tab" aria-selected=(videoSource == "assets/sdr.mp4") press=chooseVideo("assets/sdr.mp4") testId="video-sdr"
@@ -396,6 +403,8 @@ component GalleryDemo
           if section == "drag"
             text "Try dragging a card into another app." font="-exact-subheadline" color="-exact-secondary-label" padding-bottom=8 testId=`intro-${section}`
             DragDrop(host=os, device=dragDevice, note=dragNote, previews=dropPreviews, dropFiles=dropFiles)
+          if section == "safe-areas"
+            SafeAreasIndex(host=os, open=openSafe)
 
 component LimitControl
   props

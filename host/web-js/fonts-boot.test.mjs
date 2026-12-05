@@ -8,37 +8,46 @@
 // prepareFonts), drew Inter. The JS page now does the same (build.mjs's
 // main.js): every face starts loading before the first render, which waits
 // for them up to 100 ms.
-import { test, expect } from 'bun:test';
+import { beforeAll, test, expect } from 'bun:test';
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import { webCompiler } from './module.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
+import { drivable } from '../../scripts/coverage.mjs';
+import { warmRustRenderer } from './rendered-pages.mjs';
 
 const root = resolve(import.meta.dir, '../..');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.ttf': 'font/ttf', '.wasm': 'application/wasm' };
 
-async function built(contract, faces) {
+beforeAll(warmRustRenderer, 1_800_000);
+
+// `how`: Bun's renderer over an app of its own, or the render host (`rust`) over Caltrain with this contract.
+async function built(contract, faces, picture, files = {}, how = 'js') {
   const dir = mkdtempSync(resolve(root, 'target/fonts-boot-test-'));
   writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Fonts Boot Test', app: { id: 'test.fontsboot', name: 'Fonts Boot Test' }, host: { web: {} } }));
   mkdirSync(resolve(dir, 'assets'));
   if (faces) cpSync(resolve(root, 'host/apple/tests/fonts/InterVariable.ttf'), resolve(dir, 'assets/InterVariable.ttf'));
+  if (picture) writeFileSync(resolve(dir, 'assets/icon.png'), Buffer.from(picture, 'base64'));
   writeFileSync(resolve(dir, 'app.contract'), contract);
-  const build = Bun.spawn([process.execPath, 'host/web-js/build.mjs', 'fonts-boot-test', '--out', resolve(dir, 'dist')], {
-    cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, stdout: 'pipe', stderr: 'pipe',
+  for (const [path, body] of Object.entries(files)) { mkdirSync(resolve(dir, path, '..'), { recursive: true }); writeFileSync(resolve(dir, path), body); }
+  const app = how === 'rust' ? ['caltrain', '--contract', resolve(dir, 'app.contract'), '--render', 'rust'] : ['fonts-boot-test'];
+  const build = Bun.spawn([process.execPath, 'host/web-js/build.mjs', ...app, '--out', resolve(dir, 'dist')], {
+    cwd: root, env: how === 'rust' ? process.env : { ...process.env, EXACT_APP_DIR: dir }, stdout: 'pipe', stderr: 'pipe',
   });
   const [status, stdout, stderr] = await Promise.all([build.exited, new Response(build.stdout).text(), new Response(build.stderr).text()]);
   expect({ status, error: status ? stdout + stderr : '' }).toEqual({ status: 0, error: '' });
   return dir;
 }
 
-// `hold`, when given, is a promise the font responses wait for.
-function serve(dir, hold) {
+// `hold`, when given, is a promise the responses of one kind wait for: the fonts', unless `held` names another.
+function serve(dir, hold, held = '.ttf') {
   return Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     let path = new URL(req.url).pathname;
     if (path.endsWith('/')) path += 'index.html';
     const file = Bun.file(resolve(dir, 'dist', '.' + path));
     if (!(await file.exists())) return new Response('', { status: 404 });
-    if (extname(path) === '.ttf' && hold) await hold;
+    if (extname(path) === held && hold) await hold;
     return new Response(file, { headers: { 'content-type': TYPES[extname(path)] ?? 'application/octet-stream', 'cache-control': 'no-store' } });
   } });
 }
@@ -157,3 +166,273 @@ test('a page with no declared fonts loads none', async () => {
     expect((await page.evaluate(() => __fonts)).loads).toEqual([]);
   } finally { await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
 }, 120000);
+
+// GitHub #3490. A rendered page's runtime replaces the page's sheet with the plan's before its first render, here
+// after the page has loaded (`activate=idle`). The faces are in neither sheet (build.mjs `faces`): a face the plan's
+// sheet declared would be a new one at the swap, and Chromium would ask for its file again. Text painted in the font
+// would then fall back where a host revalidates the file or sends it uncached, and text painted in the fallback, its
+// file late, would turn to the font where the file is cached.
+const SWAPPED = [
+  'font "Inter" = "assets/InterVariable.ttf"',
+  'routes nav',
+  '  home "/" render=build activate=idle',
+  'component App',
+  '  view',
+  '    column font-family="Inter"',
+  '      text "Find a name" role="heading" aria-level=1',
+  '      text "below" testId="below"',
+  '',
+].join('\n');
+
+for (const how of ['js', 'rust']) test(`the sheet swap of a page ${how === 'js' ? "Bun's renderer" : 'the render host'} served asks for no font again and leaves its text in the font it painted`, async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const dir = await built(SWAPPED, true, undefined, {}, how);
+  // The font is served under `cache`, with an entity tag a revalidation gets a 304 for, once `held` settles.
+  let cache, held, asked;
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
+    let path = new URL(req.url).pathname;
+    if (path.endsWith('/')) path += 'index.html';
+    // Caltrain's build copies Caltrain's assets, so there the font is the fixture's own file.
+    const font = extname(path) === '.ttf', file = Bun.file(resolve(dir, font && how === 'rust' ? '.' : 'dist', '.' + path));
+    if (!(await file.exists())) return new Response('', { status: 404 });
+    const headers = { 'content-type': TYPES[extname(path)] ?? 'application/octet-stream', etag: '"1"', 'cache-control': font ? cache : 'no-store' };
+    const status = font && req.headers.get('if-none-match') === headers.etag ? 304 : 200;
+    if (font) { asked.push(status); await held; }
+    return new Response(status === 304 ? null : file, { status, headers });
+  } });
+  try {
+    for (const engine of await drivable(['chromium', 'webkit'])) {
+      const browser = await suiteBrowser(engine);
+      try {
+        // `late`: the font's file comes only once the page has painted, so its text is the fallback's for this view.
+        // Chromium alone: WebKit paints no frame while the file is on its way, and uses a late face once any sheet
+        // is linked or removed, whichever sheet declares it.
+        for (const [policy, late] of [['public, max-age=0, must-revalidate', false], ['no-store', false], ['public, max-age=31536000, immutable', true]]) {
+          if (late && engine !== 'chromium') continue;
+          let release;
+          cache = policy; asked = []; held = late ? new Promise(r => { release = r; }) : null;
+          const page = await browser.newPage();
+          // Where the heading's text and the line after it are laid out, now and at the page's load.
+          await page.addInitScript(() => {
+            globalThis.__laid = () => {
+              const range = document.createRange();
+              range.selectNodeContents(document.querySelector('h1'));
+              const { width, left, top } = range.getBoundingClientRect();
+              return { width, left, top, below: document.querySelector('[data-testid="below"]').getBoundingClientRect().top };
+            };
+            addEventListener('load', () => { globalThis.__loaded = { ...__laid(), sheet: !!document.querySelector('style[data-exact-page]') }; });
+          });
+          const frames = () => page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+          const loading = page.goto(server.url.href);
+          if (late) { await page.waitForSelector('h1'); await frames(); release(); }
+          await loading;
+          await page.waitForFunction(() => globalThis.exact?.views); // the first render stands, after the swap
+          await frames();
+          const { loaded, after, sheet } = await page.evaluate(() => ({ loaded: __loaded, after: __laid(), sheet: !!document.querySelector('style[data-exact-page]') }));
+          // The page's sheet stood at the load and is gone: the swap fell between the two readings.
+          expect({ engine, policy, loaded: loaded.sheet, after: sheet, asked }).toEqual({ engine, policy, loaded: true, after: false, asked: [200] });
+          delete loaded.sheet;
+          expect({ engine, policy, ...after }).toEqual({ engine, policy, ...loaded });
+          // A late file left the fallback painted: the heading is not as wide as in a face the test loads itself.
+          if (late) expect(Math.abs(loaded.width - await page.evaluate(async () => {
+            const heading = document.querySelector('h1'), style = getComputedStyle(heading), ctx = document.createElement('canvas').getContext('2d');
+            document.fonts.add(await new FontFace('probe', `url(${document.querySelector('link[as="font"]').href})`, { weight: '100 900' }).load());
+            ctx.font = `${style.fontWeight} ${style.fontSize} probe`;
+            return ctx.measureText(heading.textContent).width;
+          }))).toBeGreaterThan(2);
+          await page.close();
+        }
+      } finally { await browser.close(); }
+    }
+  } finally { server.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 180000);
+
+// What a page does once whatever its state runs ahead of the first render (mount.js `ahead`): the first `Intl` read
+// (`exactTime`'s place) and the safe-area probe (`exactViewport`'s insets). A tinted picture asks for none: the build
+// names the classes that tint (symbols.rs `Sheet`), so no sheet's rules are scanned for them.
+const ONCE = [
+  'routes nav',
+  '  home "/" render=build activate=idle',
+  'shape Time',
+  '  timeZone: string',
+  'shape Viewport',
+  '  width: number',
+  '  safeAreaTop: number',
+  'component App',
+  '  resource time = exactTime() as shape Time',
+  '  resource viewport = exactViewport() as shape Viewport',
+  '  view',
+  '    column',
+  '      text time.timeZone testId="zone"',
+  '      text `${viewport.safeAreaTop}` testId="inset"',
+  '      image "assets/icon.png" -exact-tint-color="currentcolor" width=16 height=16 alt=""',
+  '',
+].join('\n');
+const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+// Each piece as it runs, a task as it is posted (`post`) and as it starts (`task`), and the first render's first
+// write (`mount`, which finds the root first). The first render reads the probe before that, for every reader of
+// `exactViewport` its boot answers (facts.js `viewport`).
+const order = () => {
+  const log = (globalThis.__order = []);
+  const options = Intl.DateTimeFormat.prototype.resolvedOptions;
+  Intl.DateTimeFormat.prototype.resolvedOptions = function () { log.push('intl'); return options.call(this); };
+  // A scan of a sheet for the rules that tint would read each rule's selector.
+  const selector = Object.getOwnPropertyDescriptor(CSSStyleRule.prototype, 'selectorText');
+  Object.defineProperty(CSSStyleRule.prototype, 'selectorText', { ...selector, get() { log.push('scan'); return selector.get.call(this); } });
+  const computed = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (e, ...rest) => { if (e.style?.cssText.includes('safe-area')) log.push('probe'); return computed(e, ...rest); };
+  const post = scheduler.postTask;
+  scheduler.postTask = function (f, o) { log.push('post'); return post.call(this, () => { log.push('task'); return f(); }, o); };
+  const byId = Document.prototype.getElementById;
+  Document.prototype.getElementById = function (id) { if (id === 'exact-root') log.push('mount'); return byId.call(this, id); };
+};
+
+// What ran before the first render's `mount`, a run of one step as one, and the distinct steps after it. `early` runs
+// in the page before its own scripts.
+async function steps(browser, url, early = () => {}) {
+  const page = await browser.newPage();
+  await page.addInitScript(order);
+  await page.addInitScript(early);
+  await page.goto(url);
+  await page.waitForFunction(() => globalThis.exact?.views); // the entry's, once the first render stands
+  const log = await page.evaluate(() => __order);
+  await page.close();
+  const at = log.indexOf('mount'), runs = list => list.filter((step, i) => step !== list[i - 1]);
+  return { before: runs(log.slice(0, at)), after: [...new Set(log.slice(at + 1))].sort() };
+}
+
+test("a page's one-time work runs in a task before the first render's, and in the first render under the agent", async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const dir = await built(ONCE, false, PIXEL);
+  let browser, server;
+  try {
+    browser = await suiteBrowser();
+    server = serve(dir, null);
+    // Each piece once and in order, then a task of its own for the first render. No sheet is scanned.
+    const reader = await steps(browser, server.url.href);
+    expect(reader.before).toEqual(['intl', 'probe', 'post', 'task', 'probe']);
+    expect(reader.after).not.toContain('scan');
+    // Under the agent the first render is the entry's own task, and does that work itself (the place is the drive's).
+    const agent = await steps(browser, server.url.href + '?agent');
+    expect(agent.before).toEqual(['probe']);
+    expect(agent.after).not.toContain('scan');
+  } finally { await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 120000);
+
+// A page whose language tables are files stops waiting for its sheet at the language deadline, which an entry that
+// runs late finds already past (language-assets.js `launchLanguage`). The one-time work keeps its own task then.
+test("a page past its language deadline does its one-time work in a task before the first render's", async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  // Tables large enough that the build keeps them out of the plan (content-names.mjs `splitLanguages`).
+  const padding = createHash('shake256', { outputLength: 12000 }).update('padding').digest('hex');
+  const tables = Object.fromEntries(['en', 'de'].map(lang => [`strings/${lang}.json`, JSON.stringify({ hello: lang, padding })]));
+  const dir = await built(ONCE + '      text t("hello")\n      text t("padding")\n', false, PIXEL, tables);
+  let browser, server, release;
+  try {
+    browser = await suiteBrowser();
+    server = serve(dir, new Promise(r => { release = r; }), '.css');
+    const late = await steps(browser, server.url.href, () => { globalThis.exact = { get languageDeadline() { return 0; }, set languageDeadline(at) {} }; });
+    // The first render's task reads the place again for its language, which costs little after the first read.
+    expect(late.before).toEqual(['intl', 'probe', 'post', 'task', 'intl']);
+    expect(late.after).not.toContain('scan');
+  } finally { release?.(); await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 120000);
+
+// GitHub #3007. A component the boot reaches after it has written asks its `exactViewport` and `exactPage` then: here
+// `Facts`, after the width the page was rendered at (390) is written as the window's.
+const READERS = [
+  'shape Viewport',
+  '  width: number',
+  '  keyboardHeight: number',
+  'shape Page',
+  '  visibilityState: string',
+  'routes nav',
+  '  home "/" render=build activate=idle',
+  'component App',
+  '  resource vp = exactViewport() as shape Viewport',
+  '  view',
+  '    column',
+  '      text `${vp.width}` testId="width"',
+  '      for i in range(300) key=i',
+  '        row',
+  '          text `${i}`',
+  '      Facts()',
+  'component Facts',
+  '  resource vp = exactViewport() as shape Viewport',
+  '  resource page = exactPage() as shape Page',
+  '  view',
+  '    text `${vp.keyboardHeight} ${page.visibilityState}` testId="facts"',
+  '',
+].join('\n');
+
+// `__forced`: each read of the page's layout that follows a write to the document in its own run of script. Such a
+// read brings style and layout up to date with the write, and the browser makes no pass of its own before the run
+// ends, at the microtask checkpoint that empties `written`.
+const forcedReads = () => {
+  const forced = (globalThis.__forced = []), writes = new MutationObserver(() => {});
+  writes.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  let written = 0;
+  const read = name => {
+    if (!written && writes.takeRecords().length) queueMicrotask(() => { written = 0; writes.takeRecords(); });
+    else if (!written) return;
+    written++;
+    forced.push(name);
+  };
+  const computed = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = function (...rest) { read('getComputedStyle'); return computed.apply(this, rest); };
+  for (const [owner, name] of [[globalThis, 'innerWidth'], [globalThis, 'innerHeight'], [Element.prototype, 'clientHeight'], [VisualViewport.prototype, 'height'], [VisualViewport.prototype, 'offsetTop']]) {
+    const property = Object.getOwnPropertyDescriptor(owner, name);
+    Object.defineProperty(owner, name, { ...property, get() { read(name); return property.get.call(this); } });
+  }
+};
+
+// `fitted`: the root says `resizes-content`, so the entry fits it to the visual viewport, a write, before anything else.
+for (const fitted of [false, true]) test(`the boot answers its viewport and page readers from the layout read before its first write${fitted ? ', a fitted root\'s included' : ''}`, async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const dir = await built(fitted ? READERS.replace('    column\n', '    column interactive-widget="resizes-content"\n') : READERS, false);
+  let server;
+  try {
+    server = serve(dir, null);
+    for (const engine of await drivable(['chromium', 'webkit'])) {
+      const browser = await suiteBrowser(engine);
+      try {
+        // `refused`: the document's last element is not the plan's, so the boot refuses to adopt it and builds afresh.
+        // `keys`: what the keyboard covers of the visual viewport as the page boots, which the fit marks on the root.
+        // `folded`: two viewport segments that only CSS tells of, which the page reads from a probe it writes for each
+        // (environment.js `foldRects`): once, before the fit, whose own four reads then follow the probe's write and
+        // none a write of the boot's. Chromium emulates the fold.
+        for (const { refused = false, keys = 0, folded = false } of fitted ? [{}, { keys: 300 }, { folded: true }] : [{}, { refused: true }]) {
+          if (folded && engine !== 'chromium') continue;
+          const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+          if (folded) {
+            await (await page.context().newCDPSession(page)).send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false, displayFeature: { orientation: 'vertical', offset: 630, maskLength: 20 } });
+            await page.addInitScript(() => Object.defineProperty(window, 'viewport', { get: () => undefined }));
+          }
+          await page.addInitScript(keys => {
+            const height = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height');
+            if (keys) Object.defineProperty(VisualViewport.prototype, 'height', { ...height, get() { return height.get.call(this) - keys; } });
+          }, keys);
+          await page.addInitScript(forcedReads);
+          if (refused) await page.route(server.url.href, async route => {
+            const response = await route.fetch();
+            route.fulfill({ response, body: (await response.text()).replace(/<div([^>]*data-testid="facts"[^>]*>[^<]*)<\/div>/, '<span$1</span>') });
+          });
+          await page.goto(server.url.href);
+          await page.waitForFunction(() => globalThis.exact?.views);
+          expect(await page.evaluate(() => ({
+            forced: [...__forced],
+            shown: ['width', 'facts'].map(id => document.querySelector(`[data-testid="${id}"]`).textContent),
+            boot: exact.journal.map(line => / (adopted the document|adoption abandoned)/.exec(line)?.[1]).find(Boolean),
+            above: document.getElementById('exact-root').hasAttribute('data-exact-above-keys'),
+            segments: exact.fold.env()['horizontal-viewport-segments'],
+          }))).toEqual({ forced: folded ? ['getComputedStyle', 'getComputedStyle', 'clientHeight', 'height', 'innerHeight', 'height'] : [], shown: ['1280', `${keys} visible`], boot: refused ? 'adoption abandoned' : 'adopted the document', above: keys > 0, segments: folded ? 2 : 1 });
+          // Past the boot an answer reads the page: the window's new width.
+          await page.setViewportSize({ width: 900, height: 720 });
+          await page.waitForFunction(() => document.querySelector('[data-testid="width"]').textContent === '900');
+          await page.close();
+        }
+      } finally { await browser.close(); }
+    }
+  } finally { server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 180000);

@@ -15,11 +15,11 @@ import { canPromptInteractive, resolveHumanSimulator } from './sim-pick.mjs';
 import { launchAndOptionallyStream } from './sim-logs.mjs';
 import { canFastSimulatorRun, tryFastSimulatorRun } from './fast-run.mjs';
 import { platformWidgetEntries, widgetEntityKeys, activityEntries, hasEntries, widgetGroup, prepareWidgetCore, sharedWidgetCore, placeCoreFramework, dropLeftoverCore, entryProfiles, alarmActivity } from './widgets.mjs';
-import { assembleMac, assembleIOS, buildIntents, shortcutKeys, placeMacDylibs } from './bundle.mjs';
+import { assembleMac, assembleIOS, buildIntents, shortcutKeys, searchKeys, placeMacDylibs } from './bundle.mjs';
 import { embedArmReach, writeEmbedBundle } from './embed.mjs';
-import { EXTENSION_KINDS, assertNotificationServiceGrants, extensionKinds, notificationService, notificationServiceDirectory, notificationServicePlatformRefusal, staleModuleCache, withoutExtensions } from './extensions.mjs';
+import { EXTENSION_KINDS, assertNotificationServiceGrants, extensionKinds, notificationService, notificationServiceDirectory, notificationServicePlatformRefusal, shareTargetOn, staleModuleCache, withoutExtensions } from './extensions.mjs';
 import { buildWatch, watchCompanion, watchProfiles, watchSyncSelected } from './watch.mjs';
-import { spawn, spawnSync, swiftOptimization } from './toolchain.mjs';
+import { spawn, spawnSync, swiftDebugInfo, swiftOptimization } from './toolchain.mjs';
 import { metalRequired, metalToolchainInstructions } from './metal.mjs';
 import { metalVersion, svgFilterLibrary, svgFilterLibraryName } from './svg-filter.mjs';
 export { metalVersion, svgFilterLibrary, svgFilterLibraryName };
@@ -41,19 +41,20 @@ import { appleBuildRefusal, guardFlags, reportBuilt } from '../../scripts/help.m
 import { appleImplementations } from '../../js/bake/src/typescript.mjs';
 import { loadedDylibs, rebuildArgs } from './link.mjs';
 export { rebuildArgs };
-import { appleConfig, composedModule, moduleSeam, moduleLibraryLinkArgs, packageCompiler, rosterProbe, rosterProbeMain, swiftRoot } from './compose.mjs';
+import { appleConfig, buildCheckoutBins, composedModule, moduleSeam, moduleLibraryLinkArgs, packageCompiler, rosterProbe, rosterProbeMain, swiftRoot } from './compose.mjs';
 import { associatedDomains, clipEntitlements, entitlementValue, grantEntitlements, grantEntitlementValues, macSigning, merchantEntitlement, signInEntitlement, signsGrant } from './presence.mjs';
 import { writeDataKeys } from './data-keys.mjs';
-import { alternativeNames, backgroundKeys, firstFrameKeys, declaredOrigin, interfaceStyle, layoutDirection, localNetworking, memoryEntitlements, modulePlist, nfcKeys, startLocation, storeKeys, transportSecurity, updateActivation, withPackageKeys, withVendorKeys } from './plist.mjs';
-import { compileFixtures, packageViewFixture, iosTestRuns, macTests, onlyClasses } from './xctest.mjs';
+import { adAttributionKeys, alternativeNames, backgroundKeys, callsKeys, mediaPlistKeys, firstFrameKeys, declaredOrigin, interfaceStyle, layoutDirection, localNetworking, memoryEntitlements, modulePlist, nfcKeys, startLocation, storeKeys, transportSecurity, updateActivation, withPackageKeys, withVendorKeys } from './plist.mjs';
+import { buildTestArms, compileFixtures, packageViewFixture, iosTestRuns, macTests, onlyClasses } from './xctest.mjs';
 import { APPLE_STATIC_TREES, appIcon, appleRefusals, buildInfo, iosAssets, appleAssets, appleAssetCatalogInventory, copyNativeResources, signingOrder, helperEntitlements, plistFile, wrapFramework, signedGpuProduct, assertArchiveFrameworks } from './assets.mjs';
 import { auditLaunchParts, launchModules, launchPartsObjects, launchServices, serviceArgs, writeLaunchParts } from './launch-parts.mjs';
 import { dylibArgs, keptModules } from './modules.mjs';
 import { gathered, nativeIntentModule, launchIntentModule, pressesTools, swiftPMImports } from './intents.mjs';
 import { appleLinkArgs, embedLibrary, prepareLibrary } from '../../scripts/package-libraries.mjs';
 import { quiet, quietFor } from './quiet.mjs';
-import { keptCrates } from './crates.mjs';
-import { appleCargo } from '../../scripts/cargo-check.mjs';
+import { keptCrates } from '../../scripts/kept-crates.mjs';
+import { acquireSlotWith, applyScaledBuildJobs } from '../../scripts/build-slots.mjs';
+import { appleCargo, stableLlvmToolsFault } from '../../scripts/cargo-check.mjs';
 import { linkedPlanArgs, placeLinkedPlan } from '../../scripts/linked-plan.mjs';
 import { fitReservedPlan, repackBase, repackReceipt, reservedPlan } from './native-extras.mjs';
 import { fitEntitlements, reserveEntitlements } from './sections.mjs';
@@ -329,7 +330,7 @@ export const entitlements = (app, team = null, debuggable = true, reach = null, 
     // (`widgetAppId`) signs none. The value is the grant's too (`entitlementValue`), so one app with both has one.
     if (grantEntitlements(app, ['aps-environment']).length && activityEntries(app).some(entry => entry.push === true)) dict['aps-environment'] = entitlementValue('aps-environment', debuggable);
   }
-  const inbox = inboxGroup ?? (app.manifest.share_target && !app.widgetAppId && !app.widgetTV && !app.widgetHost && !app.clipParent ? widgetGroup(app) : null);
+  const inbox = inboxGroup ?? (shareTargetOn(app.manifest.share_target, 'ios') && !app.widgetAppId && !app.widgetTV && !app.widgetHost && !app.clipParent ? widgetGroup(app) : null);
   if (inbox) dict['com.apple.security.application-groups'] = [inbox];
   // @ref LLP 1038 D8 — `handle_links`' derived applinks, then the raw list; tvOS and widget extensions sign no link claim (LLP 1156.008.000 D6.2).
   const domains = app.widgetAppId ? [] : claimedDomains(app).filter((d) => !app.widgetTV || !d.startsWith('applinks:'));
@@ -402,6 +403,8 @@ export const infoPlist = (app, device = false, { executable = appleExecutableNam
     CFBundleDisplayName: name,
     CFBundlePackageType: 'APPL',
     ...bundleVersion(),
+    // An EAS build's id, which Observe reports as `expo.eas_build.id`, as expo-observe does.
+    ...(process.env.EAS_BUILD_ID ? { ExactEASBuildID: process.env.EAS_BUILD_ID } : {}),
     CFBundleSupportedPlatforms: [tv ? (device ? 'AppleTVOS' : 'AppleTVSimulator') : device ? 'iPhoneOS' : 'iPhoneSimulator'],
     DTPlatformName: tv ? (device ? 'appletvos' : 'appletvsimulator') : device ? 'iphoneos' : 'iphonesimulator',
     MinimumOSVersion: ios.minimumOS ?? '17.0',
@@ -419,9 +422,9 @@ export const infoPlist = (app, device = false, { executable = appleExecutableNam
   Object.assign(dict, backgroundKeys(ios, reach, id, tv || clip), nfcKeys(ios, tv), startLocation(app), declaredOrigin(app));
   // The schemes `canOpenURL` may ask about; iOS answers false for any other (`UIApplication.canOpenURL(_:)`)
   if (ios.queriesSchemes?.length) dict.LSApplicationQueriesSchemes = ios.queriesSchemes;
-  if (!tv && !clip) Object.assign(dict, alternativeNames(ios));
+  if (!tv && !clip) Object.assign(dict, alternativeNames(ios), adAttributionKeys(ios, tv, clip), callsKeys(ios, tv, clip));
   // @ref LLP 1096 D8 — the audio session's category, which ExactKit's one owner reads.
-  if (app.manifest.audio_session) dict.ExactAudioSession = app.manifest.audio_session;
+  Object.assign(dict, mediaPlistKeys(app.manifest, !tv));
   // The manifest's `file_handlers`, as on the Mac, opened in place from
   // Files ("Open in", LLP 1069.010 slice 4), and the non-system types they
   // name (Markdown) imported so Files can match them.
@@ -436,7 +439,7 @@ export const infoPlist = (app, device = false, { executable = appleExecutableNam
   // An App Clip is opened through its associated domains, never a URL scheme (Apple, "Choosing the right
   // functionality for your App Clip"), so the clip registers none: the full app owns the schemes and the dev link.
   if (clip) dict.NSAppClip = { NSAppClipRequestEphemeralUserNotification: false, NSAppClipRequestLocationConfirmation: false };
-  else Object.assign(dict, openingLinks({ ...app, widgetTV: tv, widgetHost: id !== app.id }, 'ios', development, distributed), shortcutKeys(app, tv ? 'tvos' : 'ios'));
+  else Object.assign(dict, openingLinks({ ...app, widgetTV: tv, widgetHost: id !== app.id }, 'ios', development, distributed), shortcutKeys(app, tv ? 'tvos' : 'ios'), searchKeys(app, tv ? 'tvos' : 'ios'));
   Object.assign(dict, updateActivation(app));
   Object.assign(dict, usageKeys(reach), localizationKeys(reach));
   Object.assign(dict, icon);
@@ -515,7 +518,7 @@ export const macInfoPlist = (app, { development = null, icon = {}, reach = null,
   ExactLaunchMode: launchMode(app),
   ...startLocation(app), ...declaredOrigin(app),
   ...updateActivation(app), ...interfaceStyle(app, true), ...layoutDirection(app), ...storeKeys(app, 'macos'),
-  ...openingLinks(app, 'macos', development, distributed), ...shortcutKeys(app, 'macos'),
+  ...openingLinks(app, 'macos', development, distributed), ...shortcutKeys(app, 'macos'), ...searchKeys(app, 'macos'),
   ...(app.manifest.host?.macos?.oneTimeCodeAutofill === 'marked' ? { NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac: true } : {}),
 }, reach), vendor ? app.manifest : null, 'macos', reach?.packages));
 /** The build receipt (LLP 1030 D2): what this binary was actually built from and with — the toolchain, the SDK, the identity and profile, the entitlements as signed — written beside it, never committed, so "what did this binary contain" is answered by a file. */
@@ -633,13 +636,15 @@ async function main(args, lockHeld = false) {
   // the Keychain group (LLP 1126.001 WP13); tvOS has none of them.
   let widgets = !tv && (ios ? hasEntries(app) : platformWidgetEntries(app, 'macos').length > 0);
   // Another build may take the claim first after that wait: this one waits again rather than refusing as busy.
-  const release = lockHeld ? () => {} : awaitBuildOutput(app, appleArtifacts(app, { optimize }).lock, () => console.error(`waiting for the Apple build of ${app.name} already running`));
+  let release = lockHeld ? () => {} : awaitBuildOutput(app, appleArtifacts(app, { optimize }).lock, () => console.error(`waiting for the Apple build of ${app.name} already running`));
   const cleanup = [], beside = [], background = []; let aborted = false, stopPackages = () => {}; // what to remove, and the steps started beside the build, when it ends
   try {
   if (!forceRebuild && chosenSim && canFastSimulatorRun(args, { ios, device, tv, ipa, unsigned, production: process.env.EXACT_UPDATE_TRUST === 'production', distribution, packaged, gallery })) {
     const fast = await tryFastSimulatorRun({ app, dev: chosenSim, args, launchEnv, install });
     if (fast.handled) return;
   }
+  // A machine-wide native-build slot, freed with the claim on this app's output once its products are placed.
+  release = await acquireSlotWith('native-build', release, { label: `${app.name} (${tv ? 'tvos' : ios ? 'ios' : 'macos'})`, worktree: app.dir });
   const crate = app.crate(ios ? 'ios' : 'macos');
   const modules = app.modulesFor(tv ? 'tvos' : ios ? 'ios' : 'macos', tv ? 'ios' : undefined); // tvOS builds the iOS shell’s Swift sources.
   const gpuCrate = app.crate('gpu');
@@ -649,7 +654,7 @@ async function main(args, lockHeld = false) {
     ph = ipa ? null : phone(args.includes('--phone') ? args[args.indexOf('--phone') + 1] : undefined, { tv });
     // Refuse missing widget groups or browser approval before building; final signing checks again.
     const required = [...browserEntitlements({ ...app, widgetTV: tv }, distribution), ...memoryEntitlements({ ...app, widgetTV: tv })];
-    const pair = widgets || (!tv && app.manifest.share_target) ? entryProfiles({ app, udid: ph?.udid, phoneName: ph?.name, required }) : null;
+    const pair = widgets || (!tv && shareTargetOn(app.manifest.share_target, 'ios')) ? entryProfiles({ app, udid: ph?.udid, phoneName: ph?.name, required }) : null;
     prof = pair?.app ?? profile(ph?.udid, app.id, required, { phoneName: ph?.name });
     return identity(prof.team, { profiles: [prof, pair?.extension, pair?.share, ...(!tv && packaged.has('watch') ? watchProfiles({ app, udid: ph?.udid, like: prof }) : [])].filter(Boolean) });
   })() : ios ? '-' : appstore ? (args.includes('--ad-hoc') ? '-' : process.env.EXACT_APPSTORE_ID ?? null) : (distribution ? process.env.EXACT_DEVELOPER_ID ?? null : macIdentity());
@@ -682,7 +687,8 @@ async function main(args, lockHeld = false) {
   // when Xcode's Metal toolchain is installed.
   const svgFilterBuilt = ios ? svgFilterLibrary(sdkName, compiled.ios, resolve(webBuildDir, svgFilterLibraryName)) : null;
   // No SDKROOT: each Cargo call asks xcrun for its target's own (scripts/cargo-check.mjs `appleCargo`).
-  const cargoEnv = {
+  // Several native builds at once divide the CPUs among them.
+  const { env: cargoEnv, jobs: scaledJobs } = applyScaledBuildJobs({
     ...developmentBuildEnv(),
     EXACT_WATCH_SYNC: ios && !tv && watchSyncSelected(app) ? '1' : '0',
     EXACT_WIDGET_GALLERY: gallery ? '1' : '0',
@@ -690,7 +696,7 @@ async function main(args, lockHeld = false) {
     // An iOS build's Mac side is its build scripts and proc macros: the host's target, as every cargo call's.
     MACOSX_DEPLOYMENT_TARGET: ios ? process.env.MACOSX_DEPLOYMENT_TARGET || HOST_MACOS : targets.macos,
     ...(ios ? tv ? { TVOS_DEPLOYMENT_TARGET: compiled.ios } : { IPHONEOS_DEPLOYMENT_TARGET: compiled.ios } : {}),
-  };
+  });
   const built = () => ({ target: destination, trust: cargoEnv.EXACT_UPDATE_TRUST, signing: sha1 && sha1 !== '-' ? sha1 : 'ad-hoc' }); // `--json`'s object (help.mjs `jsonBuilt`)
   // Outside apps receive these profiles through injectedProfiles (LLP 1036.001 D1).
   const production = cargoEnv.EXACT_UPDATE_TRUST === 'production';
@@ -714,6 +720,7 @@ async function main(args, lockHeld = false) {
   cargoEnv.EXACT_BAKE_OUTPUT = !ios && unsigned ? resolve(bakeOutput(app, cargoEnv), 'unsigned') : bakeOutput(app, cargoEnv);
   const hermes = ios && existsSync(resolve(app.dir, 'app.ts')) && cargoEnv.EXACT_JS_ENGINE !== 'stub' && hermesBundle(target, cargoEnv);
   if (hermes && !hermes.installed) throw new Error((await import('../../scripts/exact.mjs')).hermesRefusal(hermes, cargoEnv));
+  const llvm = production && stableLlvmToolsFault(PINNED_RUST, cargoEnv); if (llvm) throw new Error(llvm);
   // What the bake is expected to decide (the manifest's store level). The
   // shared Swift scratch is the same whatever it decides; the composition and
   // capture directory name the Swift host's environment before the bake ends.
@@ -731,9 +738,9 @@ async function main(args, lockHeld = false) {
   const swiftWhole = production || distribution;
   // One `swift build` per product: given two `--product` flags SwiftPM
   // builds only the last; the second build is incremental and quick.
-  // A development archive (--development) ships no dSYM, so SwiftPM writes no debug info for dsymutil to gather (~5 s).
-  const swiftArgs = ['build', '-c', swiftWhole ? 'release' : 'debug', '--scratch-path', swiftBuildRoot, ...(swiftWhole ? [] : ['-Xswiftc', '-O', ...appleDeadStrip]), ...(args.includes('--development') ? ['-debug-info-format', 'none'] : []),
-    ...(production && optimize === 'size' ? ['-Xswiftc', '-Osize', '-Xswiftc', '-Xfrontend', '-Xswiftc', '-internalize-at-link'] : [])], executableLink = [];
+  const swiftArgs = ['build', '-c', swiftWhole ? 'release' : 'debug', ...(scaledJobs ? ['-j', String(scaledJobs)] : []), '--scratch-path', swiftBuildRoot, ...(swiftWhole ? ['-Xlinker', '-dead_strip_dylibs'] : ['-Xswiftc', '-O', ...appleDeadStrip]), ...swiftDebugInfo(process.env, args),
+    ...(production && optimize === 'size' ? ['-Xswiftc', '-Osize'] : []),
+    ...(production ? ['-Xswiftc', '-Xfrontend', '-Xswiftc', '-internalize-at-link'] : [])], executableLink = [];
   // The app's own `minimumOS` when the compiles are the floor's: recorded in each product after its link (recordMinimumOS).
   let recordedMinimum = null;
   if (ios) {
@@ -778,7 +785,7 @@ async function main(args, lockHeld = false) {
     ...process.env, ...(launchPartsDir ? { EXACT_LAUNCH_PARTS: launchPartsDir.slice(pkg.length + 1) } : {}),
     EXACT_APPLE_INTENT_FILES: !tv && Object.values(app.manifest.intents?.tools ?? {}).some(f => (!f.doors || f.doors.includes('apple')) && Object.values(f.parameters ?? {}).some(p => p.type === 'file')) ? '1' : '0',
     EXACT_WATCH_SYNC: ios && !tv && watchSyncSelected(app) ? '1' : '0',
-    EXACT_WIDGET_GALLERY: gallery ? '1' : '0', EXACT_ATTACH: attach ? '1' : '0',
+    EXACT_WIDGET_GALLERY: gallery ? '1' : '0', EXACT_ATTACH: attach ? '1' : '0', EXACT_SWIFT_COLD_SIZE: production && optimize === 'balanced' ? '1' : '0',
     EXACT_APPLE_LINK: link, EXACT_UPDATE_TRUST: cargoEnv.EXACT_UPDATE_TRUST ?? 'development', // LLP 1047.001 D4 (link.mjs); a production build compiles no inspect mode (Package.swift)
     ...(tv ? { TVOS_DEPLOYMENT_TARGET: compiled.ios } : ios ? { IPHONEOS_DEPLOYMENT_TARGET: compiled.ios } : { MACOSX_DEPLOYMENT_TARGET: targets.macos }),
     // Package.swift's `platforms` entry, which is what SwiftPM compiles each target for (not --triple's OS version).
@@ -866,13 +873,13 @@ async function main(args, lockHeld = false) {
   const moduleLib = {};
   // A fresh build directory takes registry and checkout crates already compiled on this machine.
   // Cargo checks each fingerprint before reuse (crates.mjs).
-  const keptRegistry = cargoProfile === HOST_DEV ? keptCrates({ root, env: moduleEnv, profile: cargoProfile, app: { dir: app.dir, workspace: app.workspace } }) : null;
+  const keptRegistry = cargoEnv.EXACT_UPDATE_TRUST !== 'production' ? keptCrates({ root, env: moduleEnv, profile: cargoProfile, app: { dir: app.dir, workspace: app.workspace } }) : null;
   const crateDir = keptRegistry && app.manifest.variant ? appleVariantBuildDir(app, moduleEnv) : app.target;
-  keptRegistry?.take(crateDir, 'app');
+  keptRegistry?.take(crateDir, 'app', target);
   const buildModules = (crates, log) => {
     const started = Date.now(), compile = crates.filter(crate => !(moduleLib[crate] = kept?.find(crate)));
     for (const crate of compile) moduleLib[crate] = resolve(moduleLibDir, `lib${crate.replaceAll('-', '_')}.dylib`);
-    if (compile.length) keptRegistry?.take(moduleTarget, 'modules');
+    if (compile.length) keptRegistry?.take(moduleTarget, 'modules', target);
     const steps = compile.map(crate => { const step = startApple('cargo', dylibArgs(crate, cargoProfile, target, moduleTarget, resolve(root, 'Cargo.toml')), resolve(webBuildDir, log.replace(/\.log$/, `-${crate}.log`)), { env: moduleEnv }); beside.push(step); return step; });
     return { async done() { await Promise.all(steps.map(step => step.done())); for (const crate of compile) kept?.keep(crate, started); if (compile.length) keptRegistry?.keep(moduleTarget, 'modules', resolve(root, 'Cargo.lock')); } };
   };
@@ -1165,8 +1172,8 @@ async function main(args, lockHeld = false) {
       frameworks: frameworksFor(variant !== false, variant, variant === true ? simulatorArch : macArch).libraries });
     const probeLibrary = `${built}.dylib`;
     writeFileSync(probeMain, rosterProbeMain);
-    const on = variant === true ? 'iphonesimulator' : 'macosx', catalyst = variant !== false && variant !== true && resolve(read('xcrun', ['--sdk', 'macosx', '--show-sdk-path']).stdout.trim(), 'System/iOSSupport');
-    const target = variant === false ? macTarget : catalyst ? ['-target', `${macArch}-apple-ios${targets.ios}-macabi`, '-Fsystem', `${catalyst}/System/Library/Frameworks`, '-I', `${catalyst}/usr/lib/swift`, '-L', `${catalyst}/usr/lib/swift`] : ['-target', `${simulatorArch}-apple-ios${targets.ios}-simulator`, '-sdk', read('xcrun', ['--sdk', on, '--show-sdk-path']).stdout.trim()];
+    const on = variant === true ? appleSdkName(tv ? 'tvos' : 'ios', false) : 'macosx', catalyst = variant !== false && variant !== true && resolve(read('xcrun', ['--sdk', 'macosx', '--show-sdk-path']).stdout.trim(), 'System/iOSSupport');
+    const target = variant === false ? macTarget : catalyst ? ['-target', `${macArch}-apple-ios${targets.ios}-macabi`, '-Fsystem', `${catalyst}/System/Library/Frameworks`, '-I', `${catalyst}/usr/lib/swift`, '-L', `${catalyst}/usr/lib/swift`] : ['-target', `${simulatorArch}-apple-${tv ? 'tvos' : 'ios'}${targets.ios}-simulator`, '-sdk', read('xcrun', ['--sdk', on, '--show-sdk-path']).stdout.trim()];
     if (!packageTargets.has(packagesIn)) packageTargets.set(packagesIn, [on, target]);
     await placePackages(packagesIn); if (aborted) throw new Error('host/apple: build aborted');
     const library = arm(moduleArgs(on, target, probeLibrary, variant !== false, variant, variant === true ? simulatorArch : macArch, packagesIn, true), [...moduleSources, ...packageSources], probeLibrary, frameworkStamp(variant !== false, variant, variant === true ? simulatorArch : macArch) + packageStamp(packagesIn), true, true);
@@ -1244,10 +1251,10 @@ async function main(args, lockHeld = false) {
       const executable = p === 'ExactClip' ? clipBin : resolve(binDir, p === product ? paths.executable : p);
       copyFileSync(resolve(swiftBinDir, p), executable);
       if (recordedMinimum) recordMinimumOS(executable, recordedMinimum);
-      // A development device archive ships no dSYM, and its debug map (the stabs naming each object it was linked
-      // from) holds paths under the app's build directory, which name the app. They go after the link: a per-app
-      // -oso_prefix in the link made SwiftPM compile the scratch again for every app (expo/exact-build#177).
-      const debugMap = device && args.includes('--development') ? read('strip', ['-S', executable]) : null;
+      // A development device archive, or a simulator repack base installed elsewhere, ships no debug map (the stabs naming
+      // each object it was linked from, under the app's build directory, which names the app): a repack keeps its base's.
+      // Stripped after the link: a per-app -oso_prefix in the link made SwiftPM compile the scratch again for every app.
+      const debugMap = (device ? args.includes('--development') : repackable && args.includes('--no-install')) ? read('strip', ['-S', executable]) : null;
       if (debugMap && debugMap.status !== 0) throw new Error(`host/apple: strip -S ${executable} failed: ${debugMap.stderr || debugMap.error?.message || debugMap.status}`);
       if (linkedPlan && !shared && reservesPlan()) fitReservedPlan(executable, linkedPlan.dir);
       if (entitled && reservesPlan()) fitEntitlements(executable, entitled); // sized as an unreserved link sizes it
@@ -1284,9 +1291,9 @@ async function main(args, lockHeld = false) {
         const artifact = placed.artifact ?? route.built;
         let text = keptRoster(placed.cached);
         if (text === undefined && route.variant !== true) text = ran(read(artifact, [], { timeout: 60_000 }), log);
-        else if (text === undefined) { // the iOS simulator named (--sim, EXACT_SIM; a name that is none is not this route's), else any booted
-          const pick = args.includes('--sim') ? args[args.indexOf('--sim') + 1] : process.env.EXACT_SIM, ios = simulators().filter(d => /SimRuntime\.iOS/.test(d.runtime)), named = pick && ios.find(d => d.udid === pick || d.name === pick); let sim = named ? null : ios.find(d => d.state === 'Booted');
-          if (!sim) try { sim = simulator(named?.udid ?? null); } catch (e) { noSimulator = /^no iPhone simulator/.test(e.message); throw noSimulator ? new Error('no iPhone simulator on an installed iOS runtime') : e; }
+        else if (text === undefined) { // the simulator named (--sim, EXACT_SIM; a name that is none is not this route's), else any booted
+          const pick = args.includes('--sim') ? args[args.indexOf('--sim') + 1] : process.env.EXACT_SIM, sims = simulators().filter(d => d.runtime.includes(`SimRuntime.${tv ? 'tvOS' : 'iOS'}`)), named = pick && sims.find(d => d.udid === pick || d.name === pick); let sim = named ? null : sims.find(d => d.state === 'Booted');
+          if (!sim) try { sim = simulator(named?.udid ?? null, { tv }); } catch (e) { noSimulator = /^no (iPhone|Apple TV) simulator/.test(e.message); throw noSimulator ? new Error(`no ${tv ? 'Apple TV' : 'iPhone'} simulator on an installed ${tv ? 'tvOS' : 'iOS'} runtime`) : e; }
           try { text = ran(read('xcrun', ['simctl', 'spawn', sim.udid, artifact], { timeout: 60_000 }), log); } finally { if (sim.bootedHere) read('xcrun', ['simctl', 'shutdown', sim.udid]); }
         }
         try { roster = JSON.parse(text); } catch (e) { throw failed('load', `${e.message}\n${text}`, log); } keepRoster(placed.cached, text);
@@ -1299,7 +1306,7 @@ async function main(args, lockHeld = false) {
       // LLP 1024 D3's first-frame tags, which the host reads before it loads the module.
       rosterKeys = firstFrameKeys(roster, tv);
     } else if (routes.length) {
-      const why = `host/apple: cannot qualify ${app.id}'s ${tv ? 'tvOS' : ios ? 'iOS' : 'macOS'} native-module roster.\n${causes.map(c => `  ${c}`).join('\n')}\n${noSimulator ? 'Install an iOS Simulator runtime (xcodebuild -downloadPlatform iOS), or add an iPhone simulator in Xcode' : 'Give each xcframework a slice for one route, or fix the failure a route names'}, and rebuild.${logs.length ? `\nLogs: ${logs.join(', ')}` : ''}`;
+      const why = `host/apple: cannot qualify ${app.id}'s ${tv ? 'tvOS' : ios ? 'iOS' : 'macOS'} native-module roster.\n${causes.map(c => `  ${c}`).join('\n')}\n${noSimulator ? `Install ${tv ? 'a tvOS' : 'an iOS'} Simulator runtime (xcodebuild -downloadPlatform ${tv ? 'tvOS' : 'iOS'}), or add an ${tv ? 'Apple TV' : 'iPhone'} simulator in Xcode` : 'Give each xcframework a slice for one route, or fix the failure a route names'}, and rebuild.${logs.length ? `\nLogs: ${logs.join(', ')}` : ''}`;
       const qualification = process.platform === 'linux' && existsSync(resolve(linkRoot, 'native-probes.json')) ? `\nOn Linux, set EXACT_NATIVE_ROSTERS to a simulator qualification for the compiled probe listed in ${resolve(linkRoot, 'native-probes.json')} (README.md).` : '';
       if (production) throw new Error(`${why}${qualification}\nA production build does not take the manifest's roster: a missing factory would pass, and no tag would join the first frame.`);
       console.warn(`${why}\nThe manifest's roster stands, and no tag joins the first frame (docs/recipes/native-views.md)`);
@@ -1404,8 +1411,8 @@ async function main(args, lockHeld = false) {
  *  default, any app's by name. Not one of the six checks (`rules/RULES.md`
  *  caps those at six); run it when the host's own behaviour changes. With
  *  `--ios`, all tests compiled for UIKit through xcodebuild on a
- *  simulator: `--sim`/EXACT_SIM, else one that is not running (another
- *  session may be driving a booted one), shut down again only if booted here.
+ *  simulator: `--sim`/EXACT_SIM, else one that is not running (another session may be driving
+ *  a booted one), shut down again only if booted here and booted again if found booted.
  *  Swift availability guards decide which shared methods run on iOS. `--only`
  *  runs the test classes it names (`onlyClasses`). */
 async function test(args) {
@@ -1431,27 +1438,20 @@ async function test(args) {
     run('cargo', ['rustc', '--crate-type', 'staticlib', ...injectedProfiles(app), '--profile', HOST_DEV, '-p', crate, '--lib', ...(ios ? ['--target', iosTarget] : [])], { cwd: app.workspace, env: cargoEnv });
     const libDir = ios ? resolve(app.target, iosTarget, HOST_DEV) : resolve(app.target, HOST_DEV);
     // The tests install the development composition as their bundle loads (TestsInstall.swift).
-    const env = { ...process.env, EXACT_TESTS: '1', EXACT_LIB_DIR: libDir, EXACT_LIB: unit.name.replace(/-/g, '_'), EXACT_APP_COMPOSITION: 'embedded', EXACT_APPLE_LINK: appleComposition({ uses: [] }, false).link };
+    const env = { ...process.env, EXACT_TESTS: '1', EXACT_ATTACH: '1', EXACT_SWIFT_COLD_SIZE: '0', EXACT_LIB_DIR: libDir, EXACT_LIB: unit.name.replace(/-/g, '_'), EXACT_APP_COMPOSITION: 'embedded', EXACT_APPLE_LINK: appleComposition({ uses: [] }, false).link };
     mkdirSync(paths.namespace, { recursive: true });
     env.EXACT_SVG_METALLIB = svgFilterLibrary(ios ? 'iphonesimulator' : 'macosx', ios ? '17.0' : '14.0', resolve(paths.namespace, svgFilterLibraryName), true);
     if (ios) env.TEST_RUNNER_EXACT_SVG_METALLIB = env.EXACT_SVG_METALLIB;
     // The optional modules tests drive, built for the tests' platform as a build embeds them and named to the runner: the
     // video and WebKit arms and the Canvas 2D GPU module. A test without one is a missing prerequisite (Coverage.swift).
-    const armDir = resolve(paths.namespace, 'arms');
-    const arm = (name, sources, frameworks, out = resolve(armDir, `lib${name}.dylib`)) => (runApple('xcrun', ['--sdk', ios ? 'iphonesimulator' : 'macosx', 'swiftc', '-parse-as-library', '-emit-library', '-O', '-module-name', name,
-      '-module-cache-path', resolve(armDir, 'cache'), ...sources, ...frameworks.flatMap(f => ['-framework', f]), '-target', ios ? iosTriple : `${macTriple}14.0`, '-o', out]), out);
-    const named = ios ? 'TEST_RUNNER_' : '';
-    env[`${named}EXACT_WIDGET_RELOAD_TEST`] = arm('WidgetReloadTest', [resolve(pkg, 'tests/ExactKitTests/WidgetContainerTests.swift'), '-D', 'EXACT_TEST_WIDGET_RELOAD'], ['Foundation']);
-    env[`${named}EXACT_VIDEO_DYLIB`] = arm('ExactVideoArm', ['VideoArm.swift', 'NowPlaying.swift', 'PictureInPicture.swift', 'VideoBackgroundPlayback.swift'].map(f => resolve(root, 'host/apple/videoarm', f)), ['AVKit', 'MediaPlayer']);
-    if (!ios) env.EXACT_MIDI_DYLIB = arm('ExactMIDIArm', [resolve(root, 'host/apple/midiarm/MIDIArm.swift'), '-import-objc-header', resolve(root, 'host/apple/midiarm/midi_ring.h')], ['CoreMIDI']); // MIDITests' loopback
-    env[`${named}EXACT_TEST_WEB_MODULE`] = arm('ExactWebArm', ['WebArm.swift', ...appleFrameSources].map(f => resolve(root, 'host/apple/webarm', f)).concat(['-D', 'EXACT_DEVELOPMENT']), ['WebKit', 'PDFKit']);
+    await buildTestArms({ root, pkg, armDir: resolve(paths.namespace, 'arms'), ios, triple: ios ? iosTriple : `${macTriple}14.0`, only, env, appleFrameSources, runApple });
     // The GPU module goes to its own tests alone: loaded, every canvas draws on the GPU (xctest.mjs).
     const modules = resolve(process.env.CARGO_TARGET_DIR ?? resolve(root, 'target'), 'apple-modules');
     run('cargo', dylibArgs('exact-canvas-vello', HOST_DEV, ios ? iosTarget : null, modules, resolve(root, 'Cargo.toml')),
       { env: { ...cargoEnv, [`CARGO_PROFILE_${HOST_DEV.toUpperCase().replace(/-/g, '_')}_STRIP`]: 'false' } });
     const canvasGpu = resolve(modules, ...(ios ? [iosTarget] : []), HOST_DEV, 'libexact_canvas_vello.dylib');
-    run('cargo', ['build', '-q', '-p', 'contract', '--bin', 'contract', '--manifest-path', resolve(root, 'Cargo.toml')]);
-    Object.assign(env, { EXACT_CONTRACT: resolve(process.env.CARGO_TARGET_DIR || resolve(root, 'target'), 'debug', 'contract'), EXACT_ROOT: root }); // EXACT_ROOT: where it reads exact2's files (LLP 1174 D1)
+    const contractBin = buildCheckoutBins(['contract'], { exec: read, targetTriple: bakeTarget('macos'), label: 'Contract compiler build' }).bins.get('contract') ?? (() => { throw new Error('contract build reported no executable'); })();
+    Object.assign(env, { EXACT_CONTRACT: contractBin, EXACT_ROOT: root }); // EXACT_ROOT: where it reads exact2's files (LLP 1174 D1)
     if (!ios) {
       compileFixtures(root, run, env, paths.namespace, 'EXACT', app.id);
       const swiftEnv = { ...env, MACOSX_DEPLOYMENT_TARGET: '14.0' }, scratch = resolve(paths.namespace, 'tests');
@@ -1484,11 +1484,10 @@ async function test(args) {
     const idle = before.filter(d => /SimRuntime\.iOS/.test(d.runtime) && /^iPhone \d+ Pro$/.test(d.name) && d.state !== 'Booted');
     const newest = (d) => Number(/iOS-(\d+)-(\d+)/.exec(d.runtime)?.slice(1).join('.') ?? 0);
     const dev = simulator(pick ?? idle.sort((a, b) => newest(b) - newest(a))[0]?.udid, { hint: '--sim <udid|name> (or EXACT_SIM)' });
-    const bootedHere = before.find(d => d.udid === dev.udid)?.state !== 'Booted';
     try {
       const destination = `platform=iOS Simulator,id=${dev.udid}`, derived = resolve(paths.namespace, 'ios-tests'), xcodeEnv = { ...env, IPHONEOS_DEPLOYMENT_TARGET: '17.0' };
-      await iosTestRuns({ pkg, derived, destination, udid: dev.udid, env: xcodeEnv, canvasGpu, hostSource: resolve(root, 'host/apple/testhost/TestHost.swift'), triple: iosTriple, runApple, run, only });
-    } finally { if (bootedHere) read('xcrun', ['simctl', 'shutdown', dev.udid]); }
+      await iosTestRuns({ pkg, derived, destination, udid: dev.udid, deviceType: dev.type, env: xcodeEnv, canvasGpu, hostSource: resolve(root, 'host/apple/testhost/TestHost.swift'), triple: iosTriple, runApple, run, only, booted: !dev.bootedHere });
+    } finally { if (dev.bootedHere) read('xcrun', ['simctl', 'shutdown', dev.udid]); }
   } finally { cargoRelease?.(); release(); }
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(new URL(import.meta.url))) {

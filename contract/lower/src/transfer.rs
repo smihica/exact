@@ -1,6 +1,6 @@
 //! @ref LLP 1094.000 D1, D2, D8, D11, D14 — a drag out of the app:
 //! `draggable`, HTML's attribute, and `dataTransfer=DataTransfer(text=, url=,
-//! files=, names=)`, what the drag carries, bound to props the host holds
+//! files=, names=, html=, pictures=)`, what the drag carries, bound to props the host holds
 //! before the gesture.
 //! The type checker reads the arguments; this binds them and refuses what a
 //! node cannot be: a draggable with nothing to carry, data with no drag, a
@@ -79,6 +79,39 @@ impl Lowerer<'_> {
                         a.written,
                     ));
                 }
+                "html" => self.data_transfer_row(
+                    PropId::DataTransferMarkup,
+                    value,
+                    scope,
+                    locals,
+                    a.written,
+                    bindings,
+                )?,
+                // Encoded as D14 encodes the files, so no line break in a bound picture shifts another
+                "pictures" => {
+                    let code = self.drag_entries(value, None, scope, locals)?;
+                    bindings.push(crate::prop_row(
+                        PropId::DataTransferPictures,
+                        code,
+                        a.written,
+                    ));
+                }
+                "type" => self.data_transfer_row(
+                    PropId::DataTransferType,
+                    value,
+                    scope,
+                    locals,
+                    a.written,
+                    bindings,
+                )?,
+                "data" => self.data_transfer_row(
+                    PropId::DataTransferData,
+                    value,
+                    scope,
+                    locals,
+                    a.written,
+                    bindings,
+                )?,
                 _ => {}
             }
         }
@@ -128,8 +161,62 @@ impl Lowerer<'_> {
         Ok(self.b.code(asm))
     }
 
+    /// Lowers `dropReject` (newline-terminated percent-encoded `string[]`) and
+    /// `springload` (`bool` carried as `"true"` / `"false"`), checking their
+    /// authored types before updating `ty` to `Ty::String` (LLP 1094.002 D2, D5, D7).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lower_transfer_prop(
+        &mut self,
+        prop: PropId,
+        value: &Expr,
+        span: contract_syntax::Span,
+        scope: &Scope,
+        locals: u16,
+        asm: &mut Asm,
+        depth: &mut u16,
+        ty: &mut Ty,
+    ) -> Result<(), LowerError> {
+        if prop == PropId::DropReject {
+            if !matches!(&*ty, Ty::List(t) if matches!(**t, Ty::String | Ty::Unknown))
+                && !matches!(&*ty, Ty::Unknown)
+            {
+                return err(
+                    "lower-attr-type",
+                    format!("`dropReject` takes a list of strings; this expression is `{ty}`"),
+                    span,
+                );
+            }
+            *asm = Asm::new();
+            *depth = locals;
+            self.drag_encoded(asm, value, scope, depth)?;
+            *ty = Ty::String;
+        } else if prop == PropId::Springload {
+            if !matches!(&*ty, Ty::Bool | Ty::Unknown) {
+                return err(
+                    "lower-attr-type",
+                    format!("`springload` takes a bool; this expression is `{ty}`"),
+                    span,
+                );
+            }
+            let words = match value {
+                Expr::Bool(b, s) => Expr::Str(if *b { "true" } else { "false" }.into(), *s),
+                _ => Expr::Ternary(
+                    Box::new(value.clone()),
+                    Box::new(Expr::Str("true".into(), span)),
+                    Box::new(Expr::Str("false".into(), span)),
+                    span,
+                ),
+            };
+            *asm = Asm::new();
+            *depth = locals;
+            expr::compile(self, asm, &words, scope, depth)?;
+            *ty = Ty::String;
+        }
+        Ok(())
+    }
+
     /// `list`, each entry percent-encoded and followed by a line feed, joined.
-    fn drag_encoded(
+    pub(crate) fn drag_encoded(
         &mut self,
         asm: &mut Asm,
         list: &Expr,
@@ -151,20 +238,40 @@ impl Lowerer<'_> {
     }
 }
 
-/// A drag's attributes: DOM's `drop` of files (studio diary R19) and the
-/// `dragenter` and `dragleave` of a drag over the node, then a drag of the
-/// node itself (@ref LLP 1094.000 D1, D16): `draggable`, what it carries,
-/// and its start and end.
+/// All attribute spellings owned by this module (for `vocab::attrs`).
+pub(crate) const ATTRS: [&str; 11] = [
+    "drop",
+    "dropAccept",
+    "dropReject",
+    "dragenter",
+    "dragover",
+    "dragleave",
+    "draggable",
+    "dataTransfer",
+    "dragstart",
+    "dragend",
+    "springload",
+];
+
+/// A drag's attributes: DOM's `drop` of files (studio diary R19), the
+/// `dragenter`, `dragover` and `dragleave` of a drag over the node (@ref LLP
+/// 1094.000 D18), drop acceptance and spring loading (@ref LLP 1094.002 D2,
+/// D5), then a drag of the node itself (@ref LLP 1094.000 D1, D16):
+/// `draggable`, what it carries, and its start and end.
 pub(crate) fn attr(name: &str) -> Option<tags::AttrTarget> {
     use tags::AttrTarget::{DataTransfer, Handler, Prop};
     Some(match name {
         "drop" => Handler("drop"),
+        "dropAccept" => Prop(tags::p("dropAccept")),
+        "dropReject" => Prop(tags::p("dropReject")),
         "dragenter" => Handler("dragenter"),
+        "dragover" => Handler("dragover"),
         "dragleave" => Handler("dragleave"),
         "draggable" => Prop(tags::p("draggable")),
         "dataTransfer" => DataTransfer,
         "dragstart" => Handler("dragstart"),
         "dragend" => Handler("dragend"),
+        "springload" => Prop(tags::p("springload")),
         _ => return None,
     })
 }
@@ -205,33 +312,33 @@ pub(crate) fn check_node(
         }
         // `draggable=false` drags nothing, so it needs no data and claims no movement.
         if never(d) {
-            return match source_event {
-                Some(h) => err(
+            if let Some(h) = source_event {
+                return err(
                     "lower-drag-event-source",
                     format!("`{}` is heard where a drag begins, and this `{tag}` has `draggable=false`, so it never drags. Give `draggable` `true` or a boolean binding, or move the handler to the node that drags", h.name),
                     h.span,
-                ),
-                None => Ok(()),
-            };
-        }
-        if data.is_none() {
-            let what = if tag == "image" {
-                "say what it carries: `dataTransfer=DataTransfer(files=[…])` with the image's own file, or `url=` for a remote one"
-            } else {
-                "add `dataTransfer=DataTransfer(files=[…])`, or `text=` or `url=`"
-            };
-            return err(
-                "lower-draggable-data",
-                format!("`draggable=true` on this `{tag}` carries nothing. A drag's data is fixed before the gesture begins, so it is declared on the node: {what}"),
-                d.span,
-            );
-        }
-        if let Some(g) = attrs.iter().find(|a| GESTURES.contains(&a.name.as_str())) {
-            return err(
-                "lower-draggable-gesture",
-                format!("`draggable` and `{}` on one node claim the same movement, and the platforms disagree about which wins. Put `{}` on a child, or `draggable` on a wrapper", g.name, g.name),
-                g.span,
-            );
+                );
+            }
+        } else {
+            if data.is_none() {
+                let what = if tag == "image" {
+                    "say what it carries: `dataTransfer=DataTransfer(files=[…])` with the image's own file, or `url=` for a remote one"
+                } else {
+                    "add `dataTransfer=DataTransfer(files=[…])`, or `text=` or `url=`"
+                };
+                return err(
+                    "lower-draggable-data",
+                    format!("`draggable=true` on this `{tag}` carries nothing. A drag's data is fixed before the gesture begins, so it is declared on the node: {what}"),
+                    d.span,
+                );
+            }
+            if let Some(g) = attrs.iter().find(|a| GESTURES.contains(&a.name.as_str())) {
+                return err(
+                    "lower-draggable-gesture",
+                    format!("`draggable` and `{}` on one node claim the same movement, and the platforms disagree about which wins. Put `{}` on a child, or `draggable` on a wrapper", g.name, g.name),
+                    g.span,
+                );
+            }
         }
     }
     if let (Some(h), None) = (source_event, draggable) {
@@ -242,13 +349,97 @@ pub(crate) fn check_node(
         );
     }
     match (data, draggable) {
-        (Some(a), None) => err(
-            "lower-attr-pair",
-            format!("`dataTransfer` says what a drag carries, and this `{tag}` never drags. Add `draggable=true`, or a boolean binding that turns the drag on"),
-            a.span,
-        ),
-        _ => Ok(()),
+        (Some(a), None) => {
+            return err(
+                "lower-attr-pair",
+                format!("`dataTransfer` says what a drag carries, and this `{tag}` never drags. Add `draggable=true`, or a boolean binding that turns the drag on"),
+                a.span,
+            )
+        }
+        _ => {}
     }
+    let (drop, drop_accept, drop_reject, springload) = (
+        find("drop"),
+        find("dropAccept"),
+        find("dropReject"),
+        find("springload"),
+    );
+    if let Some(a) = drop_accept {
+        if drop.is_none() {
+            return err(
+                "lower-drop-accept",
+                "`dropAccept` says what a `drop` target takes; add `drop=` or remove `dropAccept`",
+                a.span,
+            );
+        }
+        if let Expr::Str(raw, span) = &a.value {
+            match exact_plan::drag_accept::parse_drop_accept_literal(raw) {
+                Ok(_) => {}
+                Err(exact_plan::drag_accept::DropAcceptError::EmptyLiteral) => {
+                    return err(
+                        "lower-drop-accept",
+                        "write `dropAccept=\"none\"` to refuse every drag, or omit `dropAccept` to take files, text and links",
+                        *span,
+                    );
+                }
+                Err(_) => {
+                    return err(
+                        "lower-drop-accept",
+                        "`dropAccept` takes `none` alone, or a comma-separated list of `files`, `text/plain`, `text/uri-list`, IANA file MIME types (`image/*`, `application/pdf`), and `x-exact/<name>`",
+                        *span,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(r) = drop_reject {
+        let missing = drop.is_none() || drop_accept.is_none();
+        let literal_without_custom = drop_accept.is_some_and(|a| match &a.value {
+            Expr::Str(raw, _) => exact_plan::drag_accept::parse_drop_accept_literal(raw)
+                .map_or(false, |rule| !rule.accepts_custom()),
+            _ => false,
+        });
+        if missing || literal_without_custom {
+            return err(
+                "lower-drop-reject",
+                "`dropReject` excludes custom `data=` values accepted by `dropAccept`; declare `drop=` and a `dropAccept=` containing an `x-exact/*` type",
+                r.span,
+            );
+        }
+    }
+    if let Some(s) = springload {
+        let is_tab_literal = |e: &Expr| {
+            matches!(
+                e,
+                Expr::Str(val, _) if crate::roles::applied(val) == Some("tab")
+            )
+        };
+        let always_tab = find("role").is_some_and(|r| {
+            let mut leaves = contract_checking::value_leaves(&r.value).peekable();
+            leaves.peek().is_some() && leaves.all(is_tab_literal)
+        });
+        let excludes_tab = |r: &Attr| {
+            let mut leaves = contract_checking::value_leaves(&r.value).peekable();
+            leaves.peek().is_some()
+                && leaves.all(|e| matches!(e, Expr::Str(..)) && !is_tab_literal(e))
+        };
+        let may_be_tab = find("role").is_some_and(|r| !excludes_tab(r));
+        if !matches!(tag, "link" | "button") && !always_tab {
+            return err(
+                "lower-attr-tag",
+                "`springload` belongs to a `link`, a `button`, or a `tab`, which a person can also activate without a drag",
+                s.span,
+            );
+        }
+        if may_be_tab && drop.is_some() {
+            return err(
+                "lower-springload-tab-drop",
+                "a native `tab` cannot combine `springload` with `drop` because UIKit exposes no per-drag drop view on `UITab` / `UITabBarItem`",
+                s.span,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A literal `draggable=false`.
@@ -283,11 +474,26 @@ pub(crate) fn grouped(a: &Attr) -> LowerError {
     }
 }
 
+/// Whether `name` shapes a node's lift (LLP 1077 D20).
+pub(crate) fn shapes_lift(name: &str) -> bool {
+    matches!(name, "-exact-lift-shape" | "-exact-lift-background")
+}
+
+/// The refusal of a lift's shape or ground inside a grouped list's section:
+/// the platform's cell lifts there, not the row (LLP 1094.000 D4).
+pub(crate) fn lift_grouped(a: &Attr) -> LowerError {
+    LowerError {
+        id: "lower-lift-grouped",
+        message: "A grouped list's rows lift as the platform's own cells, so `-exact-lift-shape` and `-exact-lift-background` shape nothing inside them yet. Put the node in a plain `list` or a `column`".into(),
+        span: a.span,
+    }
+}
+
 /// `drag`, which no host reports at a drag's source (LLP 1094.000 D16).
 pub(crate) fn handler_later(a: &Attr) -> LowerError {
     LowerError {
         id: "lower-handler-later",
-        message: format!("`{}` is not heard: Exact does not expose a drag's continuous motion at its source. Hear `dragstart` and `dragend` for its start and end", a.name),
+        message: format!("`{}` is not heard: Exact does not expose a drag's continuous motion at its source. Hear `dragstart` and `dragend` for its start and end, and `dragover` on the node it hovers for where it is", a.name),
         span: a.span,
     }
 }

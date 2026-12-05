@@ -24,7 +24,7 @@
 // while) grows or shrinks from its top-left corner; an element that clips its
 // children clips them to the shown box. A native button, whose chrome the
 // browser draws, keeps its laid-out size and moves by its centre.
-import { unwrapListItem, viewParent } from './navigation.js';
+import { containsFixed, topLayer, unwrapListItem, viewParent } from './navigation.js';
 import { translation } from './motion-glue.js';
 const LAYOUT = '--exact-layout-transition';
 const PAINT = ['backgroundColor', 'backgroundImage', 'backgroundSize', 'backgroundPosition', 'backgroundRepeat', 'backgroundOrigin', 'backgroundClip',
@@ -227,13 +227,22 @@ function size(cs) {
 // transform, and the linear map its ancestors draw it with, each read once.
 function measure() {
   const known = new Map();
+  // Whether the fixed boxes inside the box `m` records stay put as the page scrolls: their containing block is the
+  // viewport (unless the root element contains fixed boxes), the top layer, or a box that stays put
+  let rootPins;
+  const pins = m => !m ? rootPins ??= !containsFixed(getComputedStyle(document.documentElement)) : (m.pins ??= m.cs.display !== 'contents' && containsFixed(m.cs) ? m.pinned : m.top || pins(m.parent));
   const of = el => {
     let m = known.get(el);
     if (m) return m;
     const cs = getComputedStyle(el), [w, h] = size(cs) ?? [0, 0], parent = el.parentElement;
     const above = parent && parent !== document.documentElement ? of(parent) : null;
     // (A box `display: contents` makes none of paints no transform of its own)
-    m = { cs, w, h, own: cs.display === 'contents' ? new DOMMatrix() : own(el, cs), above: above ? above.above.multiply(linear(above.own)) : new DOMMatrix() };
+    m = { cs, w, h, parent: above, own: cs.display === 'contents' ? new DOMMatrix() : own(el, cs), above: above ? above.above.multiply(linear(above.own)) : new DOMMatrix() };
+    // Whether the page's scroll leaves it where it is: a fixed box the viewport contains, one in the top layer, which the
+    // viewport contains where it is fixed (CSS Position 4, "Top layer"), or a box inside one of those
+    const fixed = cs.position === 'fixed';
+    m.top = !!topLayer() && el.matches(topLayer());
+    m.pinned = m.top ? fixed : fixed ? pins(above) : !!above?.pinned;
     // Where its untransformed top-left lands on the page: its bounding rect
     // is the box of its corners through its own and its ancestors' maps.
     const r = el.getBoundingClientRect(), map = m.above.multiply(m.own);
@@ -247,18 +256,27 @@ function measure() {
   // points: sub-pixel and free of ancestral transforms. Row wrappers only
   // position virtual rows (`data-listitemkey`) or supply semantics without
   // a box (`data-exact-list-item`), so measure a row in the list content.
+  // `[x, y, w, h, viewportX, viewportY, crossed]`: the place in the parent, the top-left's viewport point, and whether
+  // the page's scroll moves one of the box and its parent but not the other, which places the box by that viewport
+  // point (`shift`)
   const measured = (el, parent = measuredIn(el)) => {
     if (!parent || !el.isConnected || !size(getComputedStyle(el))) return null;
     const e = of(el), p = of(parent);
+    if (e.pinned !== p.pinned) return [e.at.x, e.at.y, e.w, e.h, e.at.x, e.at.y, true];
     // The page point of its top-left is the parent's local point through
     // the parent's map: undo that map, then the parent's scroll.
     const d = p.map.inverse().transformPoint({ x: e.at.x - p.at.x, y: e.at.y - p.at.y });
-    return [d.x + parent.scrollLeft, d.y + parent.scrollTop, e.w, e.h];
+    return [d.x + parent.scrollLeft, d.y + parent.scrollTop, e.w, e.h, e.at.x, e.at.y, false];
   };
-  // A displacement `[dx, dy]` in `parent`'s points, in the points a translate on `el` moves it by: through the linear
-  // maps of the boxes between them, which a box moved under a scaled one within `parent` has
+  // The linear map from `parent`'s points to the points a translate on `el` moves it by: the maps of the boxes between
+  // them, which a box moved under a scaled one within `parent` has
+  measured.linear = (el, parent) => {
+    const e = of(el), p = of(parent);
+    return e.above.inverse().multiply(p.above.multiply(linear(p.own)));
+  };
+  // A displacement `[dx, dy]` in `parent`'s points, in the points a translate on `el` moves it by
   measured.carry = (el, parent, [dx, dy]) => {
-    const e = of(el), p = of(parent), v = e.above.inverse().multiply(p.above.multiply(linear(p.own))).transformPoint({ x: dx, y: dy });
+    const v = measured.linear(el, parent).transformPoint({ x: dx, y: dy });
     return Number.isFinite(v.x) && Number.isFinite(v.y) ? [v.x, v.y] : [dx, dy];
   };
   return measured;
@@ -274,7 +292,14 @@ function measuredIn(el) {
 
 // What a layout transition moves: an element's box, or a native button's centre with no size, as the kernel's
 // `layout_box` gives it. The browser draws its chrome at its laid-out size, so only its place moves (LLP 1069.011 D6).
-const moving = (el, at) => at && el.matches('button[data-button-style]') ? [at[0] + at[2] / 2, at[1] + at[3] / 2, 0, 0] : at;
+const moving = (el, at) => at && el.matches('button[data-button-style]') ? [at[0] + at[2] / 2, at[1] + at[3] / 2, 0, 0, at[4] + at[2] / 2, at[5] + at[3] / 2, at[6]] : at;
+// How far a box measured at `at` moved from `was` (`measure`), `[dx, dy, dw, dh]`: in the points of its measure when
+// the page's scroll treats the box and the one it is measured in the same way in both, else by its viewport point, as
+// for a box made fixed or no longer fixed between them. No measure reads the window's scroll offset (#2647).
+const shift = (was, at) => {
+  const [x, y] = was[6] === at[6] ? [0, 1] : [4, 5];
+  return [was[x] - at[x], was[y] - at[y], was[2] - at[2], was[3] - at[3]];
+};
 
 // Whether a batch changes no tree: the JS target says so (`still`, rt.js `commit`); the wasm host's holds only its clock
 // stamp (`at`).
@@ -286,6 +311,8 @@ function createPresence(root) {
   // element -> { base, moves, surface }: each moving element's zero `translate`, its moves under way (each its
   // animation and the parts that show it on the surface), and the surface's stand-in.
   const flips = new Map();
+  // The stand-ins a surface puts beside its element (`surface`), which no observation reports
+  const stands = new WeakSet();
   const surfaces = new Set();
   // element -> its row's text and what `row` read of it
   const rows = new WeakMap();
@@ -349,9 +376,10 @@ function createPresence(root) {
       const f = flips.get(el), sf = f.surface;
       reveal(f);
       for (const m of f.moves) m.animation.effect.target = null;
-      const cs = getComputedStyle(el);
+      const cs = getComputedStyle(el), wasFixed = sf.stand.style.position === 'fixed';
+      placeStand(sf.stand, el, cs);
       paint(sf.box, el, cs);
-      if (placed) cover(sf, el);
+      if (placed || wasFixed !== (sf.stand.style.position === 'fixed')) cover(sf, el);
       if (sf.shape) {
         const [w, h] = size(getComputedStyle(sf.box));
         const clipPath = shownClip(cs.clipPath, w, h);
@@ -410,22 +438,38 @@ function createPresence(root) {
     f.surface = null;
   }
 
+  // Keep a stand-in in the same containing block and paint level as `el`: `position: fixed` stays pinned on a
+  // scrolled page, and matching `el`'s effective `z-index` (while preceding `el` in tree order, with `el` made a
+  // stacking context by its base `translate`) keeps the surface behind `el` without dropping behind earlier siblings.
+  function placeStand(stand, el, cs) {
+    const fixed = cs.position === 'fixed', pos = fixed ? 'fixed' : 'absolute', at = fixed ? '0px' : '';
+    const parent = measuredIn(el);
+    const z = cs.position !== 'static' || (parent && /flex|grid/.test(getComputedStyle(parent).display)) ? cs.zIndex : 'auto';
+    if (stand.style.position !== pos) stand.style.position = pos;
+    if (stand.style.left !== at) stand.style.left = at;
+    if (stand.style.top !== at) stand.style.top = at;
+    if (stand.style.zIndex !== z) stand.style.zIndex = z;
+  }
+
   // The element's surface, standing in for it behind it from a move that
   // changes its size until the last such move ends: a zero-size anchor before it
   // (so the size never moves the anchor, whatever its parent's alignment),
   // moved by each move, and in it a box with the element's background,
   // border, radius, shadow, backdrop filter and own transforms, over the
-  // element's laid-out box, to whose size each move adds. Behind its
-  // content in the parent's stacking context, isolated structurally by the
-  // kernel. Its parts (the element's paint hidden, the shown clip, the clip
-  // held off) are held, as the element's base is.
+  // element's laid-out box, to whose size each move adds. Placed at the
+  // element's positioning and effective `z-index` before it in tree order so it
+  // paints behind its content without falling behind earlier siblings. Its
+  // parts (the element's paint hidden, the shown clip, the clip held off) are
+  // held, as the element's base is.
   function surface(el, measured) {
     const cs = getComputedStyle(el), stand = document.createElement('div'), box = document.createElement('div');
     stand.setAttribute('data-exiting', ''); stand.setAttribute('aria-hidden', 'true'); stand.inert = true;
+    stands.add(stand);
     // (Its moves add to a zero `translate`, which WebKit paints where it places them)
     // (and horizontal, left to right, so that a box its borders hold wider than its moves would keeps its left edge)
-    stand.style.cssText = 'position:absolute;width:0;height:0;margin:0;padding:0;border:0;z-index:-1;pointer-events:none;translate:0px 0px;direction:ltr;writing-mode:horizontal-tb';
+    stand.style.cssText = 'position:absolute;width:0;height:0;margin:0;padding:0;border:0;pointer-events:none;translate:0px 0px;direction:ltr;writing-mode:horizontal-tb';
     el.before(stand);
+    placeStand(stand, el, cs);
     box.style.cssText = 'position:absolute;box-sizing:border-box;margin:0';
     paint(box, el, cs);
     stand.append(box);
@@ -518,6 +562,25 @@ function createPresence(root) {
     m.animation.finished.then(ended, ended);
   }
 
+  // Rewrite the moves under way of `el` through the change of the map from the box it is measured in to its translate
+  // points, `was` before a batch and `now` after it, so that each goes on showing the box where it did in that box: a
+  // batch that moves the box under a scaled or turned one, or scales or turns one between, changes it
+  function remap(el, was, now) {
+    const f = flips.get(el), back = was.inverse();
+    // (A map with no inverse, under a box scaled to nothing, says nothing of where the moves showed the box)
+    if (!f || ![back.a, back.b, back.c, back.d, now.a, now.b, now.c, now.d].every(Number.isFinite)) return;
+    const change = now.multiply(back);
+    if ([change.a - 1, change.b, change.c, change.d - 1].every(x => Math.abs(x) < 1e-9)) return;
+    for (const o of f.moves) {
+      const v = change.transformPoint({ x: o.d[0], y: o.d[1] });
+      o.d = [v.x, v.y, o.d[2], o.d[3]];
+      o.frames = [{ translate: `${v.x}px ${v.y}px` }, { translate: '0px 0px' }];
+      o.animation.effect.setKeyframes(o.frames);
+      // (A stand-in part plays nothing until a surface takes it, `move`)
+      if (f.surface) o.stand.effect.setKeyframes(o.frames);
+    }
+  }
+
   // The element's surface made anew, from its style now, the moves under way moving their stand-in parts onto it and
   // keeping their clocks: at a move that changes its size, and when what it clips changes
   function resurface(el, f, measured) {
@@ -548,18 +611,24 @@ function createPresence(root) {
 
   return {
     sync,
+    // End every move under way, for a resize a host brings no batch for: a resize takes new boxes without animating
+    // (LLP 1063 D6), as a batch marked `presenceSnap` does
+    snap() { for (const el of [...flips.keys()]) stop(el); },
     // Whether a view declares a layout transition: an agent's jump then
     // applies each due time's commits as their own batch (glue.js `clock`).
     tracking() { return tracked.size > 0; },
-    // Agent state reads the painted surface, including unnamed exit ghosts.
-    // The ordinary layout box still describes the content's final geometry.
-    observation() {
-      return [...root.querySelectorAll('[data-view]')].filter(el =>
-        el.style.getPropertyValue(LAYOUT) || el.style.getPropertyValue('--exact-exit-animation') || el.hasAttribute('data-exiting')
-      ).map(el => {
+    // Agent state reads the painted surface, including unnamed exit ghosts: each view a presence row names, by the
+    // host's id for it (`idOf`: the wasm host's `data-view`, the JS target's own), a resizing one at its stand-in's
+    // box. A stand-in, which is marked leaving to be inert, is no view. The ordinary layout box still describes the
+    // content's final geometry.
+    observation(idOf = el => el.hasAttribute('data-view') ? Number(el.dataset.view) : null) {
+      return [...root.querySelectorAll(`[style*="${LAYOUT}"], [style*="--exact-exit-animation"], [data-exiting]`)].filter(el =>
+        !stands.has(el) && (el.style.getPropertyValue(LAYOUT) || el.style.getPropertyValue('--exact-exit-animation') || el.hasAttribute('data-exiting'))
+      ).flatMap(el => {
+        const id = idOf(el);
+        if (id == null) return [];
         const shown = flips.get(el)?.surface?.box ?? el, r = shown.getBoundingClientRect();
-        return { id: Number(el.dataset.view), x: r.x, y: r.y, w: r.width, h: r.height,
-          opacity: Number(getComputedStyle(el).opacity), exiting: el.hasAttribute('data-exiting') };
+        return [{ id, x: r.x, y: r.y, w: r.width, h: r.height, opacity: Number(getComputedStyle(el).opacity), exiting: el.hasAttribute('data-exiting') }];
       });
     },
     // Before a batch's ops: the place of every view that declares the row or
@@ -576,7 +645,7 @@ function createPresence(root) {
       for (const el of surfaces) reveal(flips.get(el));
       for (const el of tracked) if (!el.isConnected) tracked.delete(el);
       const still = stillBatch = changesNoTree(batch);
-      if (batch.presenceSnap) { for (const el of tracked) stop(el); }
+      if (batch.presenceSnap) this.snap();
       else if (!still) {
         // Before any box is read, so that none is read in a box a move that shows nothing more still contains it in
         retire();
@@ -584,7 +653,8 @@ function createPresence(root) {
         for (const el of new Set([...tracked, ...gains])) {
           // (A hidden element has no box to move from, though its computed size stays what was written)
           const parent = el && measuredIn(el), at = el && el.getClientRects().length ? moving(el, place(el, parent)) : null;
-          if (at) first.set(el, [at, parent]);
+          // (and, while it moves, the map its moves are in)
+          if (at) first.set(el, [at, parent, flips.has(el) ? place.linear(el, parent) : null]);
         }
       }
       // The batch's leaving views, each read before any exit takes one out of flow
@@ -727,7 +797,7 @@ function createPresence(root) {
         if (!local || !el.hasAttribute('data-exiting') || block === el.offsetParent) continue;
         const at = locate(el, root);
         // Carry the difference from the root's points into the points `left` and `top` move the ghost by
-        const [dx, dy] = at ? locate.carry(el, root, [local[0] - at[0], local[1] - at[1]]) : [];
+        const [dx, dy] = at ? locate.carry(el, root, shift(local, at)) : [];
         if (at) corrections.push([el.style, parseFloat(el.style.left) + dx, parseFloat(el.style.top) + dy]);
       }
       for (const [style, x, y] of corrections) { style.left = `${x}px`; style.top = `${y}px`; }
@@ -768,18 +838,22 @@ function createPresence(root) {
         if (sf && (clips !== sf.clips || (clips || cs.clipPath !== 'none') !== !!sf.shape)) reclip.set(el, sf);
         else if (sf?.unclip) unclip(sf.unclip, el);
       }
-      const place = measure(), moves = [];
-      for (const [el, [was, parent]] of first) {
+      const place = measure(), moves = [], remaps = [];
+      for (const [el, [was, parent, map]] of first) {
         if (!tracked.has(el)) continue;
         // Measured again in the box it was measured in; one the batch takes out of that box, or that box out of being one,
         // is in other coordinates, and its moves end there
         if (!parent?.contains(el) || getComputedStyle(parent).display === 'contents') { stop(el); continue; }
         const at = el.isConnected && el.getClientRects().length ? moving(el, place(el, parent)) : null;
-        if (at && at.some((x, i) => Math.abs(x - was[i]) >= 0.01)) {
-          const [dx, dy, dw, dh] = at.map((x, i) => was[i] - x);
+        if (at && map) remaps.push([el, map, place.linear(el, parent)]);
+        const [dx, dy, dw, dh] = at ? shift(was, at) : [];
+        if (at && [dx, dy, dw, dh].some(d => Math.abs(d) >= 0.01)) {
           moves.push([el, [...place.carry(el, parent, [dx, dy]), dw, dh]]);
         }
       }
+      // The moves under way rewritten once every box is measured, so that none is read through a rewritten one, and
+      // before the new moves, an easing's restart reading what they had left
+      for (const [el, was, now] of remaps) remap(el, was, now);
       for (const [el, d] of moves) move(el, d, measure());
       for (const [el, sf] of reclip) { const f = flips.get(el); if (f?.surface === sf) resurface(el, f, measure()); }
       first = new Map();

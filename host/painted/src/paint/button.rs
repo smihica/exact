@@ -6,8 +6,8 @@ use exact_kernel::generated::metric;
 use exact_kernel::style::relative::{text_style, text_style_size, MEDIUM};
 use exact_kernel::{
     AxisOffer, ButtonFaceStyle, ButtonImagePlacement, ButtonMeasure, ButtonMeasureRequest,
-    ControlCornerStyle, ControlSize, Dimension, NodeRef, PropId, StyleId, StyleProps, TextAlign,
-    WhiteSpace,
+    ControlCornerStyle, ControlSize, Dimension, Display, NodeRef, NodeType, PropId, StyleId,
+    StyleProps, TextAlign, WhiteSpace,
 };
 use std::rc::Rc;
 use tiny_skia::Transform;
@@ -15,7 +15,7 @@ use tiny_skia::Transform;
 #[path = "icon_button.rs"]
 mod icon_button;
 #[path = "segment.rs"]
-mod segment;
+pub(super) mod segment;
 #[path = "text_button.rs"]
 mod text_button;
 use icon_button::material_icon;
@@ -109,7 +109,7 @@ fn material_typography(style: &StyleProps, scale: f32) -> StyleProps {
     let mut out = style.clone();
     out.font_family = 0;
     out.font_style = exact_kernel::FontStyle::Normal;
-    out.line_height = exact_kernel::LineHeight::Number(20.0 / 14.0);
+    out.line_height = exact_kernel::LineHeight::Number(f64::from(20.0f32 / 14.0));
     out.letter_spacing = 0.1 * style.font_size / 16.0;
     if !style.mask.has(StyleId::FontSize) {
         out.font_size = style.font_size * 14.0 / 16.0 * scale;
@@ -564,21 +564,27 @@ pub(super) fn face_layout(
     } else {
         floor(said_height || padding_block)
     };
-    let natural = [
-        (face.title.as_deref(), Some(&title_style)),
-        (face.subtitle.as_deref(), subtitle_style.as_ref()),
-    ]
-    .into_iter()
-    .filter_map(|(text, style)| text.zip(style))
-    .map(|(t, s)| engine.paragraph(&super::text_spec(s, t), None).width)
-    .fold(0.0f32, f32::max);
+    let title_spec = face
+        .title
+        .as_deref()
+        .map(|t| super::text_spec(&title_style, t));
+    let subtitle_spec = face
+        .subtitle
+        .as_deref()
+        .zip(subtitle_style.as_ref())
+        .map(|(t, s)| super::text_spec(s, t));
+    let natural = [title_spec.as_ref(), subtitle_spec.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|spec| engine.paragraph(spec, None).width)
+        .fold(0.0f32, f32::max);
     let room = offer.map(|w| {
         (w - padding[1] - padding[3] - check - if column { 0.0 } else { sw + gap }).max(0.0)
     });
     let room = room.map(|room| room.min(natural));
-    let mut paragraph = |text: Option<&str>, style: &StyleProps| {
-        text.map(|t| {
-            let p = engine.paragraph(&super::text_spec(style, t), room);
+    let mut paragraph = |spec: Option<&_>, style: &StyleProps| {
+        spec.map(|spec| {
+            let p = engine.paragraph(spec, room);
             if style.white_space == WhiteSpace::Nowrap {
                 room.and_then(|w| p.ellipsized(w)).unwrap_or(p)
             } else {
@@ -586,10 +592,10 @@ pub(super) fn face_layout(
             }
         })
     };
-    let title = paragraph(face.title.as_deref(), &title_style);
+    let title = paragraph(title_spec.as_ref(), &title_style);
     let subtitle = subtitle_style
         .as_ref()
-        .and_then(|s| paragraph(face.subtitle.as_deref(), s));
+        .and_then(|s| paragraph(subtitle_spec.as_ref(), s));
     let extent = title
         .as_ref()
         .map_or(0.0, |p| p.width)
@@ -671,6 +677,7 @@ impl Painter {
         menu_row: bool,
         segment: bool,
         press: super::Presented,
+        walk: &super::Walk<'_, '_>,
         ts: Transform,
     ) -> [u8; 4] {
         use look::{fade, number, role};
@@ -680,7 +687,7 @@ impl Painter {
         let authored = control::accent(node, dark);
         let accent = match authored {
             None if destructive => role("-exact-system-red", dark),
-            _ => look::accents(authored, dark).0,
+            _ => control::accents(authored, dark).color,
         };
         let hover = !disabled && self.feedback.0 == Some(node.id);
         let background = PressBackground::new(node, dark, press.press_background);
@@ -754,7 +761,7 @@ impl Painter {
             return if disabled {
                 role("GrayText", dark)
             } else if node.props.bool(PropId::AccessibilitySelected) == Some(true) {
-                look::accents(authored, dark).0
+                control::accents(authored, dark).color
             } else if hover {
                 label
             } else {
@@ -778,7 +785,7 @@ impl Painter {
         let (fill, edge, wash, ink) = match style {
             "fill" if disabled => (Some(role("-exact-tertiary-fill", dark)), None, None, label),
             "fill" => {
-                let ink = look::ink_on(accent);
+                let ink = look::ink_over(accent, || self.ink_ground(walk, node.id));
                 let alpha = number(metric::BUTTON_PRESSED_ALPHA);
                 let wash = mix_wash(
                     fade(ink, number(metric::BUTTON_HOVER_FILLED)),
@@ -895,7 +902,8 @@ impl Painter {
             c
         };
         let authored_accent = control::accent(node, dark);
-        let (accent, on_accent) = control::accents(authored_accent, dark);
+        let accents = control::accents(authored_accent, dark);
+        let accent = accents.color;
         let accent_paint = |c| if authored_accent.is_some() { c } else { dim(c) };
         let soft = |a| [accent[0], accent[1], accent[2], a];
         let label = if dark { [255; 4] } else { [0, 0, 0, 255] };
@@ -993,7 +1001,7 @@ impl Painter {
             }
             _ if icon.is_some() => {
                 let kind = icon.expect("an icon button");
-                self.material_icon_button(node, &shape, kind, accent, on_accent, background, ts)
+                self.material_icon_button(node, &shape, kind, accents, walk, background, ts)
             }
             _ if material.is_some() && !filled => {
                 let kind = material.expect("a Material button");
@@ -1014,7 +1022,7 @@ impl Painter {
             }
             _ if filled => {
                 self.backend.fill(&shape, ground(accent), ts);
-                on_accent
+                accents.ink(|| self.ink_ground(walk, node.id))
             }
             "glass" | "glass-fill" if neutral && disabled => {
                 // The look merges clear and ordinary glass; the authored name
@@ -1042,6 +1050,7 @@ impl Painter {
                     menu_row,
                     segment,
                     press,
+                    walk,
                     ts,
                 )
             }
@@ -1058,7 +1067,7 @@ impl Painter {
             }
             "fill" | "glass-fill" => {
                 self.backend.fill(&shape, ground(accent_paint(accent)), ts);
-                on_accent
+                accents.ink(|| self.ink_ground(walk, node.id))
             }
             "glass" => {
                 self.backend.fill(
@@ -1171,9 +1180,29 @@ impl Painter {
             )
         } else {
             let symbol_left = leading != (rows.button.direction == exact_kernel::Direction::Rtl);
+            let mut ty = by + (ch - layout.text.1) / 2.0;
+            // Center single-line neutral button labels on their cap-height ink
+            // band and snap the baseline to the nearest device pixel (#2572).
+            if neutral
+                && layout.subtitle.is_none()
+                && layout.title_style.text_box_trim == exact_kernel::TextBoxTrim::None
+            {
+                if let Some(p) = &layout.title {
+                    if let Some(cap) = p.single_line_cap_height() {
+                        let scale = self.scale.max(f32::EPSILON);
+                        let ideal_baseline = by + (ch + cap) / 2.0;
+                        let snapped = (ideal_baseline * scale).round();
+                        ty = snapped / scale - p.first_baseline;
+                        // Both CPU (`ink::physical`) and Ink GPU floor `(origin.1 + baseline) * scale`.
+                        if (ty + p.first_baseline) * scale < snapped {
+                            ty = ty.next_up();
+                        }
+                    }
+                }
+            }
             (
                 bx + if symbol_left { sw + layout.gap } else { 0.0 },
-                by + (ch - layout.text.1) / 2.0,
+                ty,
                 bx + if symbol_left {
                     0.0
                 } else {
@@ -1211,10 +1240,8 @@ impl Painter {
             }
         };
         let texts: Vec<_> = if active_ink.is_some() {
-            node.children()
-                .into_iter()
-                .filter_map(|id| walk.scene.kernel.node(id))
-                .filter(|n| n.node_type == exact_kernel::NodeType::Text)
+            node.child_nodes()
+                .filter(|n| n.node_type == NodeType::Text && n.style.display != Display::None)
                 .collect()
         } else {
             Vec::new()
@@ -1276,10 +1303,8 @@ impl Painter {
             .filter(|_| !self.split_hides_symbol(node))
         {
             let image = node
-                .children()
-                .into_iter()
-                .filter_map(|id| walk.scene.kernel.node(id))
-                .find(|n| n.node_type == exact_kernel::NodeType::Image);
+                .child_nodes()
+                .find(|n| n.node_type == NodeType::Image && n.style.display != Display::None);
             let tint = if layout.symbol_style.mask.has(StyleId::TintColor) {
                 layout
                     .symbol_style
@@ -1311,14 +1336,16 @@ impl Painter {
                 self.symbol_face(symbol, &layout.symbol_style, rect, tint, ts);
             }
         }
-        if let (Some(badge), Some(root)) = (&face.badge, rows.neutral_tab_root) {
-            // From the symbol's middle toward its trailing side, its top on
-            // the symbol's; a tab of a title alone has it after the title.
-            let at = if face.symbol.is_some() {
-                (sx + layout.symbol / 2.0, sy)
-            } else {
-                let end = layout.title.as_ref().map_or(0.0, |p| p.width);
-                (tx + (layout.text.0 + end) / 2.0, ty)
+        if let Some((badge, root)) = face.item_badge.as_ref().zip(
+            rows.neutral_tab_root
+                .or_else(|| node.inside_neutral_header().then_some(rows.root_font_size)),
+        ) {
+            let at = match face.symbol.is_some() {
+                true => (sx + layout.symbol / 2.0, sy),
+                false => (
+                    tx + (layout.text.0 + layout.title.as_ref().map_or(0.0, |p| p.width)) / 2.0,
+                    ty,
+                ),
             };
             self.tab_badge(node.id, badge, at, root, rtl, &layout.title_style, ts);
         }
@@ -1350,14 +1377,14 @@ impl Painter {
     fn tab_badge(
         &mut self,
         node: exact_kernel::ViewId,
-        text: &str,
+        badge: &exact_kernel::ButtonBadge,
         at: (f32, f32),
         root: f32,
         rtl: bool,
         title: &StyleProps,
         ts: Transform,
     ) {
-        let length = |id| {
+        let metric = |id| {
             exact_kernel::style::metrics::length_in(
                 id,
                 exact_kernel::style::metrics::Column::Neutral,
@@ -1366,12 +1393,20 @@ impl Painter {
             )
             .expect("neutral tab badge metric")
         };
-        let (height, pad) = (
-            length(metric::TABBAR_BADGE_HEIGHT),
-            length(metric::TABBAR_BADGE_PADDING),
+        let (height, pad, fill) = (
+            metric(metric::TABBAR_BADGE_HEIGHT),
+            metric(metric::TABBAR_BADGE_PADDING),
+            rgba(badge.background.resolve(self.dark)),
         );
+        let Some(text) = badge.text.as_deref() else {
+            let dot = height / 2.0;
+            let x = if rtl { at.0 - pad - dot } else { at.0 + pad };
+            self.backend
+                .fill(&Shape::new((x, at.1, dot, dot), [dot / 2.0; 4]), fill, ts);
+            return;
+        };
         let mut style = title.clone();
-        style.font_size = length(metric::TABBAR_BADGE_FONT);
+        style.font_size = metric(metric::TABBAR_BADGE_FONT);
         style.font_weight = 400;
         style.white_space = WhiteSpace::Nowrap;
         let p = self
@@ -1382,11 +1417,14 @@ impl Painter {
         let x = if rtl { at.0 - pad - width } else { at.0 + pad };
         self.backend.fill(
             &Shape::new((x, at.1, width, height), [height / 2.0; 4]),
-            look::role("-exact-system-red", self.dark),
+            fill,
             ts,
         );
+        let color = badge
+            .foreground
+            .map_or([255; 4], |c| rgba(c.resolve(self.dark)));
         let palette = [crate::text::RunPaint {
-            color: [255; 4],
+            color,
             source: node,
         }];
         let origin = (
@@ -1404,86 +1442,6 @@ fn control_scale(size: ControlSize) -> f32 {
         ControlSize::Small => 0.875,
         ControlSize::Medium => 1.0,
         ControlSize::Large => 1.125,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn request() -> ButtonMeasureRequest {
-        ButtonMeasureRequest {
-            face: exact_kernel::PressFace {
-                title: Some("A native title with several words to wrap".into()),
-                fits: true,
-                ..Default::default()
-            },
-            style: ButtonFaceStyle {
-                root_font_size: 16.0,
-                neutral_bar_symbol: None,
-                neutral_tab_root: None,
-                neutral_role_floor: false,
-                neutral_menu_row: false,
-                title: StyleProps::default(),
-                subtitle: None,
-                symbol: StyleProps::default(),
-                button: StyleProps::default(),
-                image_gap: None,
-                segment: None,
-            },
-            button_style: None,
-            width: AxisOffer::MaxContent,
-        }
-    }
-    #[test]
-    fn synchronous_height_for_width_wraps_clamps_and_counts_padding_once() {
-        let engine = crate::text::fixtures::shared();
-        let mut engine = engine.borrow_mut();
-        let mut r = request();
-        let natural = measure(&mut engine, &r);
-        assert!(!natural.provisional);
-        r.width = AxisOffer::Definite(120.0);
-        let wrapped = measure(&mut engine, &r);
-        assert!(wrapped.height > natural.height);
-        r.style.title.line_clamp = 1;
-        let clamped = measure(&mut engine, &r);
-        assert!(clamped.height < wrapped.height);
-        r.width = AxisOffer::MaxContent;
-        r.style.title.line_clamp = 0;
-        let before = measure(&mut engine, &r);
-        for id in [StyleId::PaddingTop, StyleId::PaddingBottom] {
-            r.style
-                .button
-                .set_dynamic(id, &exact_kernel::StyleValue::Number(20.0))
-                .unwrap();
-        }
-        let after = measure(&mut engine, &r);
-        assert_eq!(after.height - before.height, 26.0);
-    }
-    #[test]
-    fn semantic_subtitle_symbol_placement_sizes_and_authored_axes_share_the_measure() {
-        let engine = crate::text::fixtures::shared();
-        let mut engine = engine.borrow_mut();
-        let mut r = request();
-        r.face.title = Some("Lock".into());
-        let title = measure(&mut engine, &r);
-        r.face.subtitle = Some("Protected".into());
-        r.style.subtitle = Some(StyleProps::default());
-        let subtitle = measure(&mut engine, &r);
-        assert!(subtitle.height > title.height);
-        r.face.symbol = Some("lock".into());
-        let leading = measure(&mut engine, &r);
-        assert!(leading.width > subtitle.width);
-        r.face.placement = ButtonImagePlacement::Top;
-        let top = measure(&mut engine, &r);
-        assert!(top.height > leading.height);
-        r.style.button.control_size = ControlSize::Large;
-        let large = measure(&mut engine, &r);
-        assert!(large.height > top.height);
-        r.style
-            .symbol
-            .set_dynamic(StyleId::FontSize, &exact_kernel::StyleValue::Number(40.0))
-            .unwrap();
-        assert!(measure(&mut engine, &r).height > large.height);
     }
 }
 

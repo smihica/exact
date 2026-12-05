@@ -16,8 +16,9 @@ width. `vw` and `vh` are 1% of its width and height; `vmin` and `vmax` are 1% of
 its smaller and larger side. `svw`/`svh`, `lvw`/`lvh` and `dvw`/`dvh` use the
 small, large and dynamic viewports. Browsers resolve `vw`/`vh` against the large
 viewport; native windows have no retractable browser chrome, so those three
-sizes coincide. Lengths update on resize. On iOS, every viewport unit is the
-window's in every sheet, never the sheet's.
+sizes coincide. Lengths update on resize. On iOS and the Mac every viewport unit
+is the window's wherever it is written: in a sheet, and on the Mac in a list's
+column beside its detail, in the detail's pane and beside a sidebar.
 
 Dimension rows (width/height, their min/max, padding/margins, offsets and border
 radii) and scalar rows (`font-size`, `line-height`, `letter-spacing`,
@@ -286,15 +287,16 @@ component App
 ```
 
 - A wide window shows the list beside its detail, as a split view does, where the first route asks
-  with `navigationSplit="split"`: 900 px and up or across a hinge on the web, and on iOS UIKit's
+  with `navigationSplit="split"`: 840 px and up or across a hinge on the web, and on iOS UIKit's
   split view where UIKit shows both columns: an iPad, in a tab too, and the iPhone Duo open, outside
   a tab (LLP 1127); the Mac, the painted hosts and an iPad outside a tab split such a list unasked,
-  and `"none"` pushes everywhere. The first route's rows push (a `link`, or a `press` that writes
-  the router) and draw the `forward-chevron`; a chevron on a row that only selects is decoration. On
-  iOS and the web a narrow window pushes, unless a hinge divides it on the web; the Mac splits at any
-  width. A row pressed while a detail shows pushes another; to swap the detail instead, `open`
-  replaces when one shows: `nav = top(nav).name == "recipe" ? replace(nav, path("recipe", name)) :
-  push(nav, path("recipe", name))`.
+  an iPad unless the list is written as a grid of columns (`contract vocab navigationSplit` says
+  what one is), and `"none"` pushes everywhere. The first route's rows push (a `link`, or a `press`
+  that writes the router) and draw the `forward-chevron`; a chevron on a row that only selects is
+  decoration. On iOS and the web a narrow window pushes, unless a hinge divides it on the web; the
+  Mac splits at any width. A row pressed while a detail shows pushes another; to swap the detail
+  instead, `open` replaces when one shows: `nav = top(nav).name == "recipe" ? replace(nav,
+  path("recipe", name)) : push(nav, path("recipe", name))`.
 - The chevron is the row's last child with no colour or size of yours: UIKit's grey
   disclosure. A row that wraps (`flex-wrap`) at large text sizes wraps its parts in a `row
   flex=1 min-width=0 flex-wrap="wrap"` and leaves the chevron after it, at the trailing edge.
@@ -428,8 +430,8 @@ More: docs/recipes/navigation-stack.md (a list, its detail, a create sheet, a de
 names: confirmation, alert, alertdialog, delete-confirmation, Alert, showModal, prompt, rename, action sheet, action-sheet, actionSheet, ActionSheetIOS, showActionSheetWithOptions, UIAlertController
 
 A `dialog role="alertdialog"`: its `aria-label` the question, a `text` the message, each action
-a `button` with `press` that also closes it, and one Cancel (a closing button with no
-`press`). It is iOS's alert, the web's modal `dialog`, macOS's alert. Open it from an action
+a `button` with `press` that also closes it, and either one Cancel (a closing button with no
+`press`) or two actions with no Cancel. It is iOS's alert, the web's modal `dialog`, macOS's alert. Open it from an action
 with `showModal(id)` (an action that asks first), or from a button with
 `commandfor=id command="show-modal"`. It takes no `open`: in HTML `open` alone shows a dialog
 non-modally, and a dialog that state holds open is not available yet.
@@ -687,7 +689,7 @@ component App
 More: docs/recipes/after-a-write.md
 
 ## resource: a read from the data module
-names: sources, fetch, load, useEffect, useQuery, query, transient, no-store, volatile, ephemeral
+names: sources, fetch, load, useEffect, useQuery, query
 
 `resource name = source(args) as shape T else empty()` asks the source in `app.ts`
 (or a declared `source`) and shows its answer as `name`; the arguments are state, so a change asks again. Until the first answer it is
@@ -709,9 +711,20 @@ component App
 
 - `app.ts` answers exactly the shape; a failed fetch is data, not an exception.
   `refresh name` in an action asks again.
-- `transient` after the shape: the answer is never kept for the next launch.
+- `transient` after the shape: never kept for the next launch (`vocab transient`, `keep`).
 
 More: docs/recipes/fetch-loading-error.md
+
+## transient: whether a resource's answer is kept for the next launch
+names: keep, no-store, volatile, ephemeral
+
+A resource's answer is kept for the next launch unless the resource says otherwise, with one
+word after its shape:
+
+- `transient`: the answer is never kept.
+- `keep`: in an app whose Health, contacts, calendar or photo-library grant keeps no answers,
+  this one is kept. It is the author's word that the answer holds no data from those stores.
+  Elsewhere it changes nothing.
 
 ## source: one HTTP request declared in Contract (a GET, a GraphQL query), with no data module
 names: declared, http, get, rest, endpoint, url, api, graphql, json, pointer
@@ -766,6 +779,35 @@ component App
 ```
 
 - `if x` needs a bool, never an option: take it apart with `match`, or compare it.
+- `match` also chooses by a value, `case "a"` per arm: `vocab switch`.
+
+## switch: choose by a value with match (case, else)
+names: case-value, enum-match, exhaustive, default
+
+`match` chooses by a `string`, `number`, `bool` or `enum<…>`: one literal per `case`, the first
+equal one chosen, `else` last. Over an enum or a bool, leave out `else` and every member needs a
+case, so a new member is refused where it is not handled. Over a string or number an expression
+needs `else`; a view or action does not. A view and an action take each `case "x"` over its block.
+
+```contract
+fn label(status: string): string = match status {
+  case "triage" => "Triage",
+  case "in_progress" => "In Progress",
+  else => "Done"
+}
+
+component App
+  state status = "triage"
+  view
+    column
+      text label(status) testId="label"
+      match status
+        case "triage"
+          text "New" testId="badge"
+```
+
+- `case _` and `default` are `else`; one `match` takes an option or a value, never both.
+- In an action, a `case` arm may be empty (doing nothing while counting toward exhaustiveness); `else` needs a body.
 
 ## for: one node per item
 names: each, forEach, v-for, list-render, index
@@ -791,7 +833,8 @@ names: when, else, conditional, v-if, ternary
 
 `if cond` over indented nodes shows them while `cond` is true; `else if cond` and `else` follow
 at its indent. The condition is a bool, with no truthiness (`xs.length > 0`, not `xs`).
-A view and an action choose with `if`, an expression with `cond ? a : b`; `when` is a task's gate.
+A view and an action choose with `if`, an expression with `cond ? a : b`, and any of them by one
+value's cases with `match` (`vocab match`); `when` is a task's gate.
 
 ```contract
 component App
@@ -1073,6 +1116,11 @@ component App
   `e: MouseEvent`, keeps `e.clientX`, `e.clientY` (both 0 from a key; then leave the insets
   `auto`), and calls `showPopover("menu", source="button")`; the popover writes them as `left`
   and `top` with `margin=0` and no `position-area`. iOS keeps the menu on its invoker (LLP 1021 D2).
+- A viewport-fixed popover's literal `top` or `bottom` can use `anchor(top)`, `anchor(bottom)`, or
+  `anchor(center)` with `position-area` unset. Open it with `showPopover(id, source=…)`, use
+  `position-try-fallbacks="flip-block"` to flip to the opposite edge, and use `margin-top` or
+  `margin-bottom` for a gap. Both web targets place it; native builds emit `style-undrawn`
+  (LLP 1159.000) and terminal entries refuse it (LLP 1021 D2).
 
 A test opens one with `tap "sort"`, a long-press one with `tap "row-1" contextmenu`, then
 taps the item. A row whose `popovertarget` names another menu is its submenu.
@@ -1110,9 +1158,10 @@ component App
                   text n
 ```
 
-- On iOS the field scrolls away with the content while it is empty, as UIKit's does;
-  `position="sticky" top=0` on the `input` keeps it shown (`hidesSearchBarWhenScrolling =
-  false`, React Navigation's `hideWhenScrolling={false}`).
+- Where iOS sets the field under the title, it scrolls away with the content while it is
+  empty, as UIKit's does; `position="sticky" top=0` on the `input` keeps it shown
+  (`hidesSearchBarWhenScrolling = false`, React Navigation's `hideWhenScrolling={false}`).
+  In a bar (a single stack's bottom bar on an iPhone from iOS 26) it stays.
 - `flex-wrap` and `width="100%"` give the field its own line on the web; iOS places it
   itself. A field in the content with a Search button beside it is a web form's, a tell.
 - While the person searches, iOS hides the bar and its buttons
@@ -1499,8 +1548,8 @@ changes). `symbolEffectValue` picks the form, as SwiftUI's `value:` and `isActiv
 it, the effect plays once each time the value changes; without it, the effect runs while it
 is set. `scale` has no once form, so it holds while set either way; `bounce`, `wiggle`,
 `breathe` and `rotate` need iOS 18 or macOS 15 to run while set, and `wiggle`, `breathe` and
-`rotate` to play at all. The web stands in for `bounce`, `pulse` and `scale`; Android, Linux
-and Windows draw none.
+`rotate` to play at all. The web, Android, Linux and Windows stand in for `bounce`, `pulse`
+and `scale`, timed as UIKit's, and leave the others still.
 
 ```contract
 component App
@@ -1559,15 +1608,16 @@ component App
 ```
 
 - iOS, tvOS and macOS post the platform's announcement, the web leaves it to the browser,
-  Android and Windows mark a live region; the Linux host and watchOS say nothing yet
-  (docs/contract-for-agents.md#announcing-a-change; `vocab announce` for the recipe).
+  Android and Windows mark a live region, and on a Wayland desktop Orca reads the announced
+  text; watchOS says nothing yet (docs/contract-for-agents.md#announcing-a-change; `vocab
+  announce` for the recipe).
 
 ## toast: a message that shows for a moment
 names: Toast, snackbar, Snackbar, react-native-toast-message, burnt
 
 No host has a toast control, iOS included. A brief message is an overlay: a root child after
-the page (after the `tablist` in a tab app) shown while state holds the message, and a
-`task … when` that clears it with `after(ms, action)`.
+the page (after the `tablist` in a tab app) that stays mounted and shows while state holds
+the message, and a `task … when` that clears it with `after(ms, action)`.
 
 ```contract
 component App
@@ -1582,14 +1632,19 @@ component App
     column height="100%"
       button press=save testId="save"
         text "Save"
-      if toast != ""
-        text toast position="absolute" bottom=32 left=16 right=16 padding=12 border-radius=12 text-align="center"
-          backgroundMaterial="thin" box-shadow="0 4px 16px rgba(0, 0, 0, 0.2)" pointer-events="none"
-          aria-live="polite" testId="toast"
+      text toast position="absolute" bottom=32 left=16 right=16 border-radius=12 text-align="center"
+        backgroundMaterial="thin" box-shadow="0 4px 16px rgba(0, 0, 0, 0.2)" pointer-events="none"
+        padding=(toast == "" ? 0 : 12) opacity=(toast == "" ? 0 : 1) aria-live="polite" testId="toast"
 ```
 
+- The text is a live region, which a screen reader reads when its words change, so it is
+  mounted before it has any: under an `if` it would arrive holding its words, which not
+  every host reads (`vocab live`). Empty, it draws nothing (`opacity`) and takes no room
+  over the page (`padding`).
 - A material takes the colour of what is behind it, so over a page of its own colour (a thin
   material on a white page) only its shadow sets it apart; the shadow reads in both schemes.
+  On the Mac a `text`'s material covers its words: a `background-color` in its place shows
+  them.
 
 - In a tab app it stands above the tab bar: `bottom="calc(6rem + env(safe-area-inset-bottom))"`
   clears the bar on every host at every text size (the web's bar is 3.5rem tall and grows
@@ -1600,7 +1655,7 @@ component App
 - The action the task runs clears the message whatever it reads: a gated task is armed at
   commits, not by the clock (docs/agent-pitfalls.md, "A gate reads state at commits").
 
-## titlebar: a row beside the Mac's traffic lights
+## titlebar: a row beside the window's caption controls
 names: titlebar-area, titlebar-area-x, titlebar-area-y, titlebar-area-width, titlebar-area-height, title-bar, traffic-lights, trafficLightPosition, window-controls-overlay, hiddenInset
 
 Window Controls Overlay's `env(titlebar-area-x|y|width|height)` is the part of the title
@@ -1614,24 +1669,35 @@ one; it goes away when that header hides or its route says `navigationBar="none"
 With no stack, or before any route has shown a bar while all mounted routes say
 `navigationBar="none"`, navigation brings no toolbar. An authored toolbar or sidebar
 can still supply one.
-Elsewhere the area is undefined: in a browser tab, on iOS, Linux and Windows, and on a
-Mac window that does not cover its title bar. Give each a fallback.
+Give each variable a fallback for hosts without an overlay, including ordinary
+browser tabs, iOS, Linux and windows that do not cover their title bar.
 `"display_override": ["window-controls-overlay"]` in `app.json` gives a Mac window the
 platform's tall title row (an empty unified toolbar, about 52 points) while it shows no
 toolbar of its own, whatever `viewport-fit` says, and the area is that row beside the
-traffic lights; `exactViewport().displayMode` is then `window-controls-overlay`.
+traffic lights. On Windows, if the first plan declares an app region and the
+manifest selects the overlay, the app gets the area beside the native caption
+buttons. Both hosts report `exactViewport().displayMode` as
+`window-controls-overlay` when enabled. On Windows, use `app-region="drag"` for the window's drag area
+and `app-region="no-drag"` on controls inside it. Every screen that shows the overlay
+needs a drag area.
 
 ```contract
 component App
   view
     main viewport-fit="cover" display="flex" flex-direction="column" width="100%" height="100%"
-      row margin-left="env(titlebar-area-x, 0px)" width="env(titlebar-area-width, 100%)" height="env(titlebar-area-height, 0px)" align-items="center"
+      row app-region="drag" margin-left="env(titlebar-area-x, 0px)" width="env(titlebar-area-width, 100%)" height="env(titlebar-area-height, 0px)" align-items="center"
         text "Drafts" role="heading" aria-level=1
       scroll flex=1 min-height=0 padding=16
         text "Body"
 ```
 
-- Nothing moves the traffic lights or sets the row's height: the title bar is AppKit's.
+- The operating system sets the caption controls' position and the title bar's height.
+- Under the Mac title bar, AppKit excludes a standard native button from the region that
+  moves the window. A painted pressable lies in that region. On macOS 27 a click presses
+  it (in an `app-region="drag"` row, once it says `no-drag`), and a drag from it moves the
+  window and presses nothing, `no-drag` or not. A report on macOS 26.6 has the click lost
+  without the tall row, so use the row for custom pressables, and put what takes its own
+  drag below the title bar. The row's empty ground drags the window.
 - More: docs/contract-grammar.md (lengths).
 
 ## share: the share sheet, with a link, words, a file or a picture of an element
@@ -1672,6 +1738,32 @@ component App
   `exactPage().canSharePictures` holds. An `app:/` file needs the `fs.read` grant
   (`contract vocab files-and-grants`).
 - More: docs/contract-grammar.md (host commands), LLP 1125 D12.
+
+## showFile: open a file in the platform viewer
+names: show-file, quicklook, Quick Look, QLPreviewController, QLPreviewView, preview-file, open-pdf
+
+`showFile(path, title=)` opens an `app:/` file behind the app's `fs.read` grant in the
+platform's file viewer. `title=` is optional and defaults to `path`'s basename.
+
+```contract
+component App
+  action open
+    showFile("app:/cache/plan.pdf", title="Plan.pdf")
+  view
+    button press=open testId="open"
+      text "Open Plan"
+```
+
+- On iOS it presents `QLPreviewController` over a read-only scratch copy; on macOS it opens
+  `QLPreviewView` in an owned window; on Android it launches `Intent.ACTION_VIEW` through the
+  app's `Files` content provider; on Windows it launches passive document/media extensions via
+  `Launcher.LaunchFileAsync`; on the web it opens passive inline types (`application/pdf`,
+  `text/plain;charset=utf-8`, raster images excluding SVG, audio, video) in a new tab and
+  downloads active or unknown types (`.html`, `.svg`, `.xml`, etc.); on tvOS, Linux and
+  Terminal it is refused `unavailable`.
+- Outcome is a journal line only (`showFile: closed`, `showFile: opened`, `showFile: dismissed`,
+  or `showFile: refused: <reason>`). Under the agent it is held for `tap @t closed` or `cancel`.
+- More: LLP 1069.012.
 
 ## use: an app in several `.contract` files
 names: import, imports, export, exports, require, include, multiple files, several files, split
@@ -1885,6 +1977,36 @@ On Android a bar of your own needs neither `cover` nor that margin: a box at the
 of the page, with square corners there and nothing above it that clips or scrolls, paints its
 background on under the status or navigation bar (LLP 1115.001 D3.7).
 
+Backgrounds and pictures reach the display's edges; text and controls stay inside the safe
+area. The paragraphs above cover the top and the bottom. The sides are zero on an upright
+phone, so a screen written there shows nothing wrong until an iPhone Duo's side bar or a
+phone on its side insets them: a hero picture then stops short and leaves a strip of the
+page's colour. Turn
+the sides' clearance off on the route and pad the boxes that hold text and controls; the
+picture, a gradient, and a strip that scrolls sideways keep the full width:
+
+```contract
+routes nav
+  home "/"
+component App
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main navigationKey=`${top(nav).id}` navigate=follow width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` navigationScroll="page" navigationBar="transparent" -exact-safe-area="left right" position="absolute" inset=0 display="flex" flex-direction="column"
+          header
+            h2 "Two Sisters"
+          scroll id="page" flex=1 min-height=0
+            view height=320 background-image="linear-gradient(to bottom, #31506b, #9db7c9)"
+            column padding="20px calc(20px + var(--exact-safe-area-inset-right)) 0px calc(20px + var(--exact-safe-area-inset-left))"
+              text "Pierre-Auguste Renoir, 1881" font="-exact-headline"
+              text "Oil on canvas, in Gallery 201" color="-exact-secondary-label"
+```
+
+The build warns for a route that turns a side off where nothing in it reads that side's
+inset (`lower-safe-area-unpadded`).
+
 - A scroller's last row sits its `padding-bottom` above UIKit's inset: subtract the inset
   from the original's gap rather than adding `env(safe-area-inset-bottom)`.
 
@@ -1915,7 +2037,12 @@ component App
 - `bun exact.mjs forma import css tokens.css` writes a stylesheet's `:root` custom properties
   into `app.forma`, a `prefers-color-scheme: dark` redeclaration as `light-dark()`, between
   `// forma:import tokens.css` and `// forma:end`; after an edit, import again. A `.dark` or
-  `[data-theme]` scope, or a value built around a `var()`, is refused by name.
+  `[data-theme]` scope, or a value built around a `var()`, is refused by name. For `:root`
+  with `.dark` (the dark side of a colour pair) or a named theme (`.theme-blue`,
+  `[data-theme=blue]`), use `forma import shadcn`; for Tailwind v4 `@theme` themes, use
+  `forma import tailwind`. Both propose renamed tokens (`shadcn.*` and `tw.*` by default:
+  `var(--shadcn.ink)` for shadcn's `--ink`, `var(--tw.ink)` for Tailwind's `--color-ink`);
+  write each accepted token's name as it appears in `app.forma`.
 - A token of another kind (`color="var(--space)"` for a length) is refused as its name is.
 - JavaScript's `var`, a name inside an action, is `let` (`contract vocab let`).
 
@@ -1924,28 +2051,31 @@ More: docs/recipes/forma.md, docs/recipes/theme.md
 ## media: a layout by width, where CSS has `@media`
 names: @media, responsive, media-query, media-queries, breakpoint, breakpoints, matchMedia, container-query
 
-There is no `@media` rule. Most layouts by width need none, as in CSS: a grid of
-`repeat(auto-fill, minmax(min(100%, 12rem), 1fr))` columns, or flex items that wrap at a basis
-(`flex-wrap="wrap"` and `flex="1 1 280px"`), fit as many columns as the width holds. To choose by
-width, read the viewport and branch: `viewport.width >= 640` is `@media (width >= 640px)`. A
-rendered page that compares it carries the comparison as a media query, so a page waiting for the
-reader wakes where the width differs.
+Use `@media` blocks inside a `style` declaration or directly under an element to switch CSS style
+properties by viewport width (`min-width`, `max-width`, `width`, or Level 4 ranges such as
+`width >= 640px` and `600px <= width < 1200px`, in `px` — LLP 1048.003 D3). Rows inside `@media`
+must be literal CSS style values, so static `render=build` pages emit pure CSS `@media` rules
+with zero JavaScript and no mobile-to-desktop flash, while native hosts evaluate them on viewport
+resize. For fluid columns without breakpoints, use a grid of
+`repeat(auto-fill, minmax(min(100%, 12rem), 1fr))` or wrapping flex items; for structural
+branching (mounting different subtrees or reading preferences), read `exactViewport()`.
 
 ```contract
-shape Viewport
-  width: number
+style Layout
+  display="grid"
+  grid-template-columns="1fr"
+  gap=16
+  @media (min-width: 900px)
+    grid-template-columns="280px 1fr"
+    gap=32
 
 component App
-  resource viewport = exactViewport() as shape Viewport
   view
-    column gap=16 padding=16
-      column display="grid" grid-template-columns="repeat(auto-fill, minmax(min(100%, 12rem), 1fr))" gap=12
-        for n in ["Bulbasaur", "Ivysaur", "Venusaur"] key=n
-          text n testId=`card-${n}`
-      if viewport.width >= 640
-        text "Side by side" testId="wide"
-      else
-        text "Stacked" testId="narrow"
+    column class=Layout padding=16
+      @media (width >= 640px)
+        padding=24
+      text "Sidebar"
+      text "Content"
 ```
 
 More: docs/recipes/responsive-columns.md
@@ -1958,7 +2088,13 @@ styles, by CSS's name and value (`padding=16`, `font-family="Georgia, serif"`). 
 inherits are inherited, so `font-family` and `color` on the root reach every text below it. A
 `style Name` block at file scope is a class that an element takes with `class=Name`; its own
 attributes win over the class's. A stylesheet's custom properties become the app's design:
-`bun exact.mjs forma import css tokens.css`, then `var(--name)` names one (`contract vocab var`).
+`bun exact.mjs forma import css tokens.css` writes `:root` and `prefers-color-scheme: dark`
+variables by name, `forma import shadcn` proposes `shadcn.*` tokens (by default) for `:root`,
+`.dark` (dark pairs), and named themes (`.theme-blue`, `[data-theme=blue]`), and
+`forma import tailwind` proposes `tw.*` tokens (by default) for Tailwind v4 `@theme`. Once in
+`app.forma`, write a token by its name in `app.forma` or as `var(--<name>)` — for example
+`var(--ink)`, `var(--shadcn.ink)` (from shadcn's `--ink`), or `var(--tw.ink)` (from Tailwind's
+`--color-ink`) (`contract vocab var`).
 
 ```contract
 style Card
@@ -1973,7 +2109,7 @@ component App
         text "Ivysaur"
 ```
 
-More: docs/recipes/web-look.md
+More: docs/recipes/web-look.md, docs/recipes/forma.md
 
 ## cache: keeping an API's answers (HTTP caching, memoizing)
 names: caching, http-cache, cache-control, max-age, memoize, memoization
@@ -1991,11 +2127,13 @@ More: docs/recipes/rest-backend.md
 ## rtl: an app in Arabic, Hebrew, Persian or Urdu (right to left)
 names: right-to-left, RTL, dir, bidi, I18nManager, isRTL, forceRTL, writing-direction, layout-direction
 
-An app's direction comes from the strings table it shows (LLP 1060): with `strings/ur.json`
-shown, the web's document is `lang="ur" dir="rtl"`, and a native host lays out and reads aloud
-right to left, so rows and alignment mirror with no `direction` written. The table shown is the
-one for the person's language, else the base. The base is `en` unless app.json names another,
-so an app only in Urdu says:
+An app's direction comes from the strings table it shows (LLP 1060), except on hosts that fix
+their process layout direction at launch (such as macOS, where a left-to-right Mac process keeps
+rows and alignment left to right): with `strings/ur.json` shown, the web's document is
+`lang="ur" dir="rtl"`, and native hosts without a fixed launch direction lay out right to left so
+rows and alignment mirror with no `direction` written, while reading aloud uses the table's
+language. The table shown is the one for the person's language, else the base. The base is `en`
+unless app.json names another, so an app only in Urdu says:
 
 ```json
 { "strings": { "base": "ur" } }
@@ -2003,7 +2141,11 @@ so an app only in Urdu says:
 
 `strings/ur.json` then holds every key a `t("key")` reads, as `{"title": "سلام"}`. Without
 that line, a build with no `strings/en.json` is refused (`strings-base-missing`). On the web the
-agent's `state` shows the page's as `language {"lang":"ur","dir":"rtl"}`.
+agent's `state` shows the page's as `language {"lang":"ur","dir":"rtl"}`. To read the page's
+writing direction or language in a component, declare `dir` (`"ltr"` | `"rtl"`) and `lang` on an
+`exactPage()` resource (`exactPage().dir`, `exactPage().lang`); on hosts that fix their process
+direction at launch (such as macOS), `exactPage().dir` reflects the process direction over the
+table's.
 
 `direction="rtl"` is CSS's, for one box: it mirrors that box's content and leaves the page's
 `lang` and `dir` alone. Use it for a run that reads against the page, as `direction="ltr"` on a

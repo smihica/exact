@@ -58,6 +58,8 @@ package protocol ListHosting: AnyObject {
     func landed(_ view: UInt32, at now: Double)
     func advanceScrollSequence(_ view: UInt32)
     func ancestorMoving(_ view: UInt32) -> Bool
+    /// List `id`'s scroll ended: a travelled window returns to the ordinary one.
+    func rested(_ id: UInt32)
     func gestureBegan(_ view: UInt32, at time: TimeInterval?)
     func gestureBegan(around view: @autoclosure () -> PlatformView?, at time: TimeInterval?)
     func pointer(_ view: UInt32?)
@@ -76,8 +78,6 @@ package protocol ListHosting: AnyObject {
     var filling: (() -> Bool)? { get set }
 
     #if os(iOS) || os(tvOS)
-    /// List `id`'s scroll ended: a travelled window returns to the ordinary one.
-    func rested(_ id: UInt32)
     func readerMoves(_ id: UInt32)
     func watchContacts(in port: UIView) -> UIGestureRecognizer
     /// Where list `id`'s port stands before a change of its scroll view's frame, insets or offset (`portMoved`).
@@ -88,6 +88,7 @@ package protocol ListHosting: AnyObject {
     func drawnThrough(_ id: UInt32) -> UIEdgeInsets?
     func lastRequests() -> [UInt32: UInt64]
     func lastRequest(_ id: UInt32) -> UInt64
+    func invalidatePresent(_ batch: Batch)
     #else
     /// Whether `scroll`'s clip view may move: a list's scroller knob drag keeps the offset the reader saw.
     func admitsScroll(_ scroll: NSScrollView) -> Bool
@@ -107,6 +108,9 @@ extension ListHosting {
     func gestureBegan(_ view: UInt32) { gestureBegan(view, at: nil) }
     func gestureBegan(around view: @autoclosure () -> PlatformView?) { gestureBegan(around: view(), at: nil) }
     package func releaseInteractionLater() { releaseInteractionLater(ifCurrent: nil) }
+    #if os(iOS) || os(tvOS)
+    package func invalidatePresent(_ batch: Batch) {}
+    #endif
 }
 
 /// No windowed lists: nothing is owned, nothing is asked.
@@ -143,6 +147,7 @@ final class NoLists: ListHosting {
     func landed(_ view: UInt32, at now: Double) {}
     func advanceScrollSequence(_ view: UInt32) {}
     func ancestorMoving(_ view: UInt32) -> Bool { false }
+    func rested(_ id: UInt32) {}
     func gestureBegan(_ view: UInt32, at time: TimeInterval?) {}
     func gestureBegan(around view: @autoclosure () -> PlatformView?, at time: TimeInterval?) {}
     func pointer(_ view: UInt32?) {}
@@ -158,7 +163,6 @@ final class NoLists: ListHosting {
     var drain: (() -> Void)?
     var filling: (() -> Bool)?
     #if os(iOS) || os(tvOS)
-    func rested(_ id: UInt32) {}
     func readerMoves(_ id: UInt32) {}
     func watchContacts(in port: UIView) -> UIGestureRecognizer { UIGestureRecognizer() }
     func portMark(_ id: UInt32) -> ListPortMark? { nil }
@@ -199,6 +203,14 @@ extension Presenter {
         elementScrolls.retarget(scroll)
         return true
     }
+}
+#else
+/// What the family asks of the macOS presenter's travel tracker and refresh cadence.
+extension Presenter {
+    /// List `id`'s travel is over: stop leading it.
+    package func forgetTravel(_ id: UInt32) { listTravel[id] = nil }
+    /// How far ahead, in seconds, list `id`'s window builds while it moves.
+    package func leadTime(_ id: UInt32) -> Double { refreshInterval * 2 + (collections.fillLatency[id] ?? 0) }
 }
 #endif
 

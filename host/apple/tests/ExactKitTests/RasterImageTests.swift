@@ -93,7 +93,50 @@ final class RasterImageTests: XCTestCase {
         }
         p.landFlight(flight)
         XCTAssertEqual(to.imageLayer?.frame, CGRect(x: 50, y: 10, width: 60, height: 20))
+        // Landed without its place, its picture is drawn as landed too.
+        p.apply(wireBatch([["op": "flight", "id": 3, "from": 2], ["op": "present", "id": 3, "property": "flight", "x": 0.5, "y": 0.0]]))
+        let again = try XCTUnwrap(p.flights[3])
+        XCTAssertEqual(to.imageLayer?.frame, CGRect(x: 45, y: 5, width: 70, height: 20))
+        again.slot?.removeFromSuperview()
+        p.landFlight(again)
+        XCTAssertEqual(to.imageLayer?.frame, CGRect(x: 50, y: 10, width: 60, height: 20))
     }
+
+    #if os(iOS)
+    /// A flight landed halfway, from a `cover` picture to a `fill` one in a box of the same size, leaves the landed
+    /// picture sampling the whole bitmap, not the crop the flight was showing
+    func testALandedFlightSamplesTheWholeBitmap() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 160, height: 280))
+        defer { window.isHidden = true }
+        let p = Presenter()
+        p.viewport.frame = window.bounds
+        let controller = UIViewController()
+        controller.view = p.viewport
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "image", "style": ["object_fit": "cover"]],
+            ["op": "create", "id": 3, "kind": "image", "style": ["object_fit": "fill"]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 160, "h": 280],
+            ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 120, "h": 120],
+            ["op": "frame", "id": 3, "x": 0, "y": 140, "w": 120, "h": 120],
+        ]))
+        let from = try XCTUnwrap(p.views[2]), to = try XCTUnwrap(p.views[3])
+        let loader = RasterLoader(), resolver = AssetResolver(root: URL(fileURLWithPath: "/"))
+        defer { loader.shutdown(); withExtendedLifetime(resolver) {} }
+        let source = "data:image/png;base64," + (try fixture(80, 40)).base64EncodedString()
+        for node in [from, to] { XCTAssertTrue(loader.load(node, source: source, resolver: resolver)) }
+        waitFor("both flight rasters") { loader.reconcile(); return from.raster != nil && to.raster != nil }
+        p.apply(wireBatch([["op": "flight", "id": 3, "from": 2]]))
+        let flight = try XCTUnwrap(p.flights[3], "the destination lifted into its window")
+        p.apply(wireBatch([["op": "present", "id": 3, "property": "flight", "x": 0.5, "y": 0.0]]))
+        XCTAssertNotEqual(try XCTUnwrap(to.imageLayer).contentsRect, CGRect(x: 0, y: 0, width: 1, height: 1), "mid-flight it shows a crop")
+        p.landFlight(flight)
+        XCTAssertEqual(to.imageLayer?.contentsRect, CGRect(x: 0, y: 0, width: 1, height: 1), "landed, it shows the whole bitmap")
+    }
+    #endif
 
     func testHalfAlphaPNGViewOverWhiteMatchesChrome() throws {
         // Unassociated RGBA(80, 120, 160, 128), encoded independently of ImageIO.
@@ -195,7 +238,8 @@ final class RasterImageTests: XCTestCase {
         let image = try RasterImage.decode(bytes, metadata: metadata, plan: plan, charge: TestRasterCharge())
         XCTAssertEqual(image.image.width, 100); XCTAssertEqual(image.image.height, 50)
         XCTAssertEqual(image.naturalSize, CGSize(width: 4000, height: 2000))
-        XCTAssertEqual(image.residentBytes, image.image.bytesPerRow * image.image.height)
+        XCTAssertEqual(image.residentBytes, plan.outputBytes)
+        XCTAssertLessThanOrEqual(image.image.bytesPerRow * image.image.height, image.residentBytes)
         let box = CGRect(x: 0, y: 0, width: 200, height: 200)
         XCTAssertEqual(RasterGeometry.rect(natural: image.naturalSize, content: box, fit: "none").size, image.naturalSize)
         XCTAssertEqual(RasterGeometry.rect(natural: image.naturalSize, content: box, fit: "scale-down").size, CGSize(width: 200, height: 100))
@@ -396,6 +440,83 @@ final class RasterImageTests: XCTestCase {
         }) { error in XCTAssertEqual(error as? RasterFailure, .reservation) }
         XCTAssertEqual(RasterMetadata.testHeaderReads - reads, 2)
         XCTAssertEqual(try input.metadata().naturalSize, CGSize(width: 40, height: 40))
+    }
+
+    /// Premultiplied 8-bit thumbnails adopt directly without a second bitmap
+    /// draw, while straight alpha is redrawn to premultiplied storage and
+    /// blends over white identically to Chrome.
+    func testPremultipliedAlphaThumbnailsAdoptAndStraightAlphaRedraws() throws {
+        let dir = Bundle.module.resourceURL!.appendingPathComponent("ColorFixtures")
+        let halfAlpha = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMIqFjQAAAEbQHpbOjxOAAAAABJRU5ErkJggg=="))
+        let p3Alpha = try Data(contentsOf: dir.appendingPathComponent("p3-alpha.png"))
+        for (label, bytes) in [("half-alpha", halfAlpha), ("p3-alpha", p3Alpha)] {
+            let metadata = try RasterMetadata.read(prefix: bytes, encodedBytes: bytes.count)
+            let plan = try RasterDecodePlan(metadata: metadata, maxPixel: max(metadata.sourceWidth, metadata.sourceHeight))
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary))
+            let thumbnail = try XCTUnwrap(CGImageSourceCreateThumbnailAtIndex(source, 0, RasterImage.thumbnailOptions(plan)))
+            if [.premultipliedFirst, .premultipliedLast].contains(thumbnail.alphaInfo), thumbnail.bytesPerRow <= plan.stride {
+                XCTAssertTrue(RasterImage.normalized(thumbnail, plan: plan) === thumbnail, "\(label): premultiplied thumbnail is adopted directly")
+            }
+        }
+        // Straight (unassociated) RGBA(80, 120, 160, 128) must NOT be adopted,
+        // so Core Animation never premultiplies it on the main thread.
+        let srgb = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        for (alpha, pixel) in [(CGImageAlphaInfo.last, [UInt8(80), 120, 160, 128]),
+                               (CGImageAlphaInfo.first, [UInt8(128), 80, 120, 160])] {
+            let provider = try XCTUnwrap(CGDataProvider(data: Data(pixel) as CFData))
+            let straight = try XCTUnwrap(CGImage(width: 1, height: 1, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 4,
+                space: srgb, bitmapInfo: CGBitmapInfo(rawValue: alpha.rawValue), provider: provider,
+                decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+            let metadata = try RasterMetadata.validated(width: 1, height: 1, orientation: 1, encodedBytes: 64, headerBytes: 64)
+            let plan = try RasterDecodePlan(metadata: metadata, maxPixel: 1)
+            let normalized = try XCTUnwrap(RasterImage.normalized(straight, plan: plan))
+            XCTAssertFalse(normalized === straight, "straight alpha \(alpha.rawValue) is redrawn")
+            XCTAssertTrue([.premultipliedFirst, .premultipliedLast].contains(normalized.alphaInfo))
+            // Composite over white and check parity with Chrome [167, 187, 207, 255].
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+            ctx.draw(normalized, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let out = Array(UnsafeBufferPointer(start: try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self), count: 4))
+            for (got, want) in zip(out, [167, 187, 207, 255]) {
+                XCTAssertEqual(Int(got), want, accuracy: 1)
+            }
+        }
+    }
+
+    /// Plain 8-bit PNGs fast-path past ImageIO while rejecting iCCP/cICP/eXIf/16-bit;
+    /// JPEG gain-map detection scans only APP segments before SOS.
+    func testPlainPNGAndJPEGGainMapAPPScanner() throws {
+        let dir = Bundle.module.resourceURL!.appendingPathComponent("ColorFixtures")
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 32, height: 16, bitsPerComponent: 8,
+            bytesPerRow: 32 * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let plainData = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(plainData, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, try XCTUnwrap(ctx.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        let plain = plainData as Data
+        let parsed = try XCTUnwrap(RasterMetadata.plainPNG(prefix: plain, encodedBytes: plain.count))
+        XCTAssertEqual(parsed.naturalSize, CGSize(width: 32, height: 16))
+        XCTAssertFalse(parsed.deep)
+        XCTAssertFalse(parsed.hdr)
+        let svgOverprint = try Data(contentsOf: dir.appendingPathComponent("svg-overprint.png"))
+        XCTAssertNotNil(RasterMetadata.plainPNG(prefix: svgOverprint, encodedBytes: svgOverprint.count))
+        let oriented = try fixture(32, 16, orientation: 6)
+        XCTAssertNil(RasterMetadata.plainPNG(prefix: oriented, encodedBytes: oriented.count), "EXIF orientation defers to ImageIO")
+        for nonPlain in ["p3-primaries.png", "pq-cicp.png", "srgb-16bit.png"] {
+            let bytes = try Data(contentsOf: dir.appendingPathComponent(nonPlain))
+            XCTAssertNil(RasterMetadata.plainPNG(prefix: bytes, encodedBytes: bytes.count), nonPlain)
+        }
+
+        // Gain-map markers in APP segments before SOS are found; identical
+        // bytes inside entropy scan data after SOS are ignored.
+        XCTAssertTrue(jpegHasGainMapMarker(try Data(contentsOf: dir.appendingPathComponent("gainmap-iso.jpg"))))
+        XCTAssertTrue(jpegHasGainMapMarker(try Data(contentsOf: dir.appendingPathComponent("gainmap-huge.jpg")).prefix(RasterMetadata.headerLimit)))
+        XCTAssertFalse(jpegHasGainMapMarker(try Data(contentsOf: dir.appendingPathComponent("p3-camera.jpg"))))
+        var afterSOS = Data([0xff, 0xd8, 0xff, 0xda, 0x00, 0x04, 0x00, 0x00])
+        afterSOS.append(Data("urn:iso:std:iso:ts:21496".utf8))
+        XCTAssertFalse(jpegHasGainMapMarker(afterSOS), "bytes after SOS are compressed scan data, not APP headers")
     }
 }
 

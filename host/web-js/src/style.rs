@@ -17,7 +17,8 @@ use exact_runner::vm::instructions;
 use exact_web::host::template::{self, Parts};
 
 mod bound;
-mod owner_rows;
+pub(crate) mod owner_rows;
+pub(crate) use bound::binding_literal;
 pub use bound::bound_tokens;
 
 /// A canvas's literal bitmap size (LLP 1056 D6 r3) and getContext settings
@@ -139,7 +140,8 @@ pub fn element_children(plan: &Plan, sites: &crate::emit::Sites) -> Vec<Vec<u32>
 /// with its literal rows and props, under its element parent with every
 /// region's arms flattened in; with each node's element children. Its
 /// rows are what the parts are made from, and what the inspect table
-/// (inspect.rs) reads.
+/// (inspect.rs) reads. An SVG element's DOM id is named for its view here,
+/// which a served document follows (`exact_web` `NodeTables::view`).
 pub fn static_tree(
     plan: &Plan,
     sites: &crate::emit::Sites,
@@ -157,8 +159,7 @@ pub fn static_tree(
         let mut styled = false;
         for b in node.bindings.iter() {
             let row = plan.binding(b);
-            let code = plan.code(row.expr);
-            match (row.kind, literal(plan, code)) {
+            match (row.kind, binding_literal(plan, &row)) {
                 (BindingKind::Prop, Some(v)) => match bridge::prop_value(row.id, &v) {
                     Ok((prop, value)) => ops.push(Op::SetProp {
                         id: view(i),
@@ -204,7 +205,7 @@ pub fn static_tree(
         for row in node.bindings.iter().map(|b| plan.binding(b)) {
             let bound = row.kind == BindingKind::Style
                 && row.written
-                && literal(plan, plan.code(row.expr)).is_none();
+                && binding_literal(plan, &row).is_none();
             if let Some(other) = StyleId::from_bit(row.id as u32)
                 .filter(|_| bound)
                 .and_then(other_side)
@@ -298,19 +299,7 @@ pub fn project(
     for i in each_rows(plan, sites) {
         repeated[i] = true;
     }
-    let bound = |i: usize, only_text: bool| {
-        plan.nodes
-            .get(i)
-            .unwrap()
-            .bindings
-            .iter()
-            .map(|b| plan.binding(b))
-            .any(|b| {
-                literal(plan, plan.code(b.expr)).is_none()
-                    && !(only_text && b.kind == BindingKind::Prop && b.id == PropId::Text as u16)
-                    && (only_text || b.kind == BindingKind::Style)
-            })
-    };
+    let bound = |i: usize, only_text: bool| crate::media::has_dynamic_or_media(plan, i, only_text);
     let parents = {
         let mut p = vec![None; plan.nodes.len()];
         for (i, c) in tree.iter().enumerate() {
@@ -360,10 +349,15 @@ pub fn project(
             bound_press,
         )
         .ok_or("a view the kernel lost")?;
-        if kernel
-            .node(view(i))
-            .is_some_and(|n| n.style.rare.animation_trigger == exact_kernel::AnimationTrigger::None)
-        {
+        let node_ref = kernel.node(view(i)).ok_or("a view the kernel lost")?;
+        bound::popover_position(
+            plan,
+            &node,
+            node_ref.style.written.has(StyleId::PositionType),
+            &mut parts.css,
+        );
+        crate::media::populate(plan, i, node_ref, &mut parts)?;
+        if node_ref.style.rare.animation_trigger == exact_kernel::AnimationTrigger::None {
             parts
                 .props
                 .insert("data-exact-animation-trigger".into(), "none".into());
@@ -392,11 +386,14 @@ pub fn project(
                 }
             }
         }
+        crate::emit::commands::authored_link(plan, &node, kernel.node(view(i)), &mut parts);
         // @ref LLP 1084 D7 — a grouped row (a native button's too) its
         // author hid is no row the page's sheet counts (index.html); a bound
-        // `display` says so as it runs (rows.rs).
+        // `display` says so as it runs (rows.rs). A hidden tablist is no tab
+        // bar for the sheet to find before the runtime places one (neutral.css).
         if (parts.props.contains_key("data-groupedrowseparator")
-            || parts.props.contains_key("data-native"))
+            || parts.props.contains_key("data-native")
+            || parts.props.get("role").is_some_and(|r| r == "tablist"))
             && parts.css.split(';').any(|d| d.trim() == "display:none")
         {
             parts
@@ -404,9 +401,10 @@ pub fn project(
                 .insert("data-exact-hidden".into(), String::new());
         }
         for (row, reason) in &parts.skipped {
-            warnings.push(format!(
-                "node {i}: style row {row} skipped by the web host: {reason}"
-            ));
+            let form = StyleId::from_name(row).and_then(|id| owner_rows::warning(i, id));
+            warnings.push(form.unwrap_or_else(|| {
+                format!("node {i}: style row {row} skipped by the web host: {reason}")
+            }));
         }
         out.push(Some(parts));
     }
@@ -632,7 +630,7 @@ fn theme_map(plan: &Plan) -> Option<String> {
         names.join(","),
         roles.join(","),
         // Whether a row read a token, which a mode boundary asks (modes.js).
-        match crate::modes::active(plan) {
+        match crate::modes::runtime(plan) {
             true => "v=>((globalThis.exact??={}).$th=1,v)",
             false => "v=>v",
         }
@@ -1018,7 +1016,7 @@ pub fn style_writes(id: u16, timeline: bool, written: bool) -> Result<Vec<Write>
         StyleId::TintColor => vec![with("--exact-tint", &TINT_MAP)],
         StyleId::ObjectPosition => vec![
             with("--exact-object-position", &OBJECT_POSITION_MAP),
-            with("object-position", "v=>v==null?v:'var(--exact-tint-offset,var(--exact-object-position,50% 50%))'"),
+            with("object-position", "v=>v==null?v:'var(--exact-object-position,50% 50%)'"),
         ],
         // The rendered page has this fallback before the browser reads the computed fit.
         StyleId::ObjectFit => vec![
@@ -1087,11 +1085,13 @@ pub fn style_writes(id: u16, timeline: bool, written: bool) -> Result<Vec<Write>
         | StyleId::ContentTransition
         | StyleId::ScrollEdgeEffect
         | StyleId::HoverEffect
-        | StyleId::SmartInvert => vec![],
+        | StyleId::SmartInvert
+        | StyleId::LiftShape
+        | StyleId::LiftBackground => vec![],
         // @ref LLP 1123 §"What it replaces" — main's route clearance opt-out, not CSS, as
         // css.rs has it: the web host executes no route clearance for it to turn off.
         StyleId::SafeArea => vec![],
-        // @ref LLP 1123 — not CSS, and not written yet, as on the web host (`owner_rows`)
+        // @ref LLP 1123 D17 — no browser counterpart, as on the web host (`owner_rows`); rows.rs warns
         id if owner_rows::unwritten(id) => vec![],
         // @ref LLP 1055 D13 — tree.js `css` gives the list's hold rule this value as an attribute.
         StyleId::AnimationTrigger => vec![with(
@@ -1190,15 +1190,12 @@ pub fn style_writes(id: u16, timeline: bool, written: bool) -> Result<Vec<Write>
         StyleId::TextWrapStyle => one("text-wrap-style", ""),
         // @ref LLP 1019 D12 — css.rs writes Firefox's Mac spelling too.
         StyleId::FontSmoothing => vec![
-            Write {
-                name: "-webkit-font-smoothing".into(),
-                unit: String::new(),
-                map: None,
-            },
-            with(
-                "-moz-osx-font-smoothing",
-                "v=>v==null?v:v==\"antialiased\"?\"grayscale\":\"auto\"",
-            ),
+            Write { name: "-webkit-font-smoothing".into(), unit: String::new(), map: None },
+            with("-moz-osx-font-smoothing", "v=>v==null?v:v==\"antialiased\"?\"grayscale\":\"auto\""),
+        ],
+        StyleId::BoxDecorationBreak => vec![
+            Write { name: "-webkit-box-decoration-break".into(), unit: String::new(), map: None },
+            Write { name: "box-decoration-break".into(), unit: String::new(), map: None },
         ],
         // A row's word to CSS's two (host/web/src/css.rs `text_box_edge`).
         StyleId::TextBoxEdge => vec![with(
@@ -1286,6 +1283,7 @@ pub fn style_row(id: u16, written: bool) -> Result<(String, String), String> {
             | StyleCodec::Enum
             | StyleCodec::ColorValue
             | StyleCodec::KeywordColor
+            | StyleCodec::TextDecorationThickness
             | StyleCodec::F32
             | StyleCodec::U8
             | StyleCodec::U16
@@ -1354,6 +1352,8 @@ pub(crate) fn css_property(id: StyleId) -> String {
         StyleId::TextStrokeWidth => return "-webkit-text-stroke-width".into(),
         StyleId::TextStrokeColor => return "-webkit-text-stroke-color".into(),
         StyleId::FontSmoothing => return "-webkit-font-smoothing".into(),
+        StyleId::AnchorTop => return "top".into(),
+        StyleId::AnchorBottom => return "bottom".into(),
         id => id.name(),
     };
     for (prefix, suffix) in [

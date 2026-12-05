@@ -241,7 +241,7 @@ component Hero
         "{page}"
     );
     assert!(
-        page.contains("<img fetchpriority=\"high\" alt=\"Hero\""),
+        page.contains("<img fetchpriority=\"high\" decoding=\"async\" alt=\"Hero\""),
         "{page}"
     );
     assert_eq!(page.matches("<img fetchpriority=\"high\"").count(), 1);
@@ -250,12 +250,11 @@ component Hero
 
 #[test]
 fn streamed_and_buffered_pages_keep_the_route_title_and_hero_image() {
-    use super::serve::{dist, get, header, serving, JS_SHELL};
+    use super::serve::{dist, get, header, serving};
     use exact_render::{Serve, Server};
 
     warm_transport();
     let dir = dist("hero");
-    std::fs::write(dir.join("shell.html"), JS_SHELL).unwrap();
     let plan = contract::compile(
         r#"
 routes nav
@@ -266,6 +265,7 @@ component Hero
   view
     main navigationKey="home" navigationBack="back"
       column navigationKey="home"
+        head description="A hero"
         header
           text "**Hero** route" markup="markdown" role="heading" aria-level=1
         image "data:image/png;base64,AA==" alt="Inline"
@@ -279,6 +279,7 @@ component Hero
 "#,
     )
     .unwrap();
+    super::js_site(&dir, &plan);
     let served = serving(
         Server::bind(
             Serve {
@@ -301,11 +302,13 @@ component Hero
     );
     let check = |page: &str| {
         assert!(page.contains("<title>Hero route</title>"), "{page}");
+        // The head's place, which the JavaScript runtime adopts (mount.js `hd`).
+        assert_eq!(page.matches("<!---->").count(), 1, "{page}");
         let link = "<link rel=\"preload\" as=\"image\" href=\"assets/hero.png?one=1&amp;two=2\" crossorigin=\"anonymous\" fetchpriority=\"high\">";
         let at = page.find(link).expect("the hero preload");
         assert!(at < page.find("<div id=\"exact-root\">").unwrap());
         assert!(
-            page.contains("<img fetchpriority=\"high\" alt=\"Hero\""),
+            page.contains("<img fetchpriority=\"high\" decoding=\"async\" alt=\"Hero\""),
             "{page}"
         );
         assert_eq!(page.matches("<img fetchpriority=\"high\"").count(), 1);

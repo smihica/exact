@@ -16,14 +16,35 @@
 #if os(iOS) || os(tvOS)
 import UIKit
 
+#if os(iOS)
+/// A bar's search, as its field's node reaches it (`HeaderSearch`).
+package protocol BarSearch: AnyObject {
+    /// The field UIKit's bar shows now, which it can replace as a split's columns move.
+    var shownField: UITextField { get }
+    /// Whether UIKit is moving the bar into search.
+    var presenting: Bool { get }
+    /// Keep the field the person's through a focus asked for while an end of editing waits.
+    func keepEditing()
+    /// Exact's own end of the field's editing.
+    func resign()
+    /// A batch wrote the field's `value`, including the text it already had, which its own `input` action can assign.
+    func valueWritten()
+    /// A script's replacement drops the value the bar owed, with or without a native undo step.
+    func dropHeldValue()
+}
+#endif
+
 /// A route's controller as the core sees it: its node and the views it draws in.
 package protocol RouteSurface: UIViewController {
     var node: NodeView { get }
+    /// UIKit changed the route's safe area and its covers are not yet reported for it (`RouteController.takeSafeArea`)
+    var safeAreaPending: Bool { get }
     /// Where the route draws: its boot surface while it has one, else its view.
     var surface: UIView { get }
     var bootSurface: UIView? { get }
     var contentViewport: Viewport? { get }
-    /// The scrollers the bar's collapse and the bottom edge follow.
+    /// The scrollers the bar's collapse and the bottom edge follow: under the owner layout the ones the route registers
+    /// on its top and bottom edges (`registerEdges`).
     var collapseScroll: NodeView? { get }
     var edgeScroll: NodeView? { get }
     /// A node lifted out of the content to float over the route.
@@ -32,18 +53,25 @@ package protocol RouteSurface: UIViewController {
     var ridingBars: [NodeView] { get }
     /// The text field of the search the route's bar shows, while it shows one.
     var headerSearchEditor: UIView? { get }
-    /// Whether UIKit's search field in the route's bar is editing.
-    var searchBarEditing: Bool { get }
     /// The stack that holds the route (a navigation controller, a plain tab or the boot owner); nil once popped.
     var stack: UIViewController? { get }
     /// The navigation this route belongs to.
     var hosting: (any NavigationHosting)? { get }
-    /// Fit the content viewport to the route's block (the part its bars leave).
-    func fitContentViewport(in block: CGRect?)
+    /// Fit the content viewport to the route's block (the part its bars leave). `editor` is the keyboard's editor
+    /// where the caller found it already, `nil` to find it.
+    func fitContentViewport(in block: CGRect?, editor: UIView??)
     #if os(iOS)
     /// Point the bar's and the bottom bar's edge effects at the scrollers banded under them.
     func bandEdges(top: UIScrollView?, bottom: UIScrollView?)
+    /// Under the owner layout, select for the route's top and bottom edges the scrollers it registers there (LLP 1123,
+    /// the insets model's rule 4): its title collapses with the top one, and each edge's bar follows its own.
+    func registerEdges(top: NodeView?, bottom: NodeView?)
     #endif
+}
+
+extension RouteSurface {
+    /// Fit the content viewport to the route's block, finding the keyboard's editor.
+    package func fitContentViewport(in block: CGRect?) { fitContentViewport(in: block, editor: nil) }
 }
 
 /// A plain tab: a controller holding one route, shown before or instead of a
@@ -99,25 +127,29 @@ package enum RouteGeometry {
     /// transparent bar, or where the route opts out of its top clearance.
     package static func insetsNoTop(_ route: NodeView) -> Bool { transparentBar(route) || clearanceOff(route) & 1 != 0 }
 
-    /// Whether `v` takes space in its route's flow: not hidden, not laid out
-    /// absolute or fixed (the kernel lays an open popover out of flow, as
-    /// HTML's top layer is, and a closed one not at all), and not a closed
-    /// `dialog`, which the host leaves out of layout (`MenuHost.layOut`), as a
-    /// browser's `dialog:not([open])` is `display: none`. So a route's menus and
-    /// confirmations, written between its header and its scroller or after
-    /// the scroller, leave the scroller its route's top and bottom edges. A
-    /// dialog given back to layout to show in Exact's views counts as laid out.
     /// Whether a computed CSS `position` participates in normal flow.
     package static func isInFlowPosition(_ position: String) -> Bool {
         position != "absolute" && position != "fixed"
     }
 
-    package static func inFlow(_ v: NodeView) -> Bool {
-        // A popover lays out absolute (`layoutPosition`), unless sticky; a
-        // sticky one is in flow while laid out, as a dialog is (`MenuHost.layOut`).
+    /// Whether `v` is laid out: not `display: none`, and not a closed `dialog`
+    /// or popover, which the host leaves out of layout (`MenuHost.layOut`), as
+    /// a browser's `dialog:not([open])` is `display: none`. One given back to
+    /// layout to show in Exact's views is laid out.
+    package static func laidOut(_ v: NodeView) -> Bool {
         let dialog = v.props["semanticTag"] == "dialog" || v.props["popover"] != nil
-        return v.style["display"]?.string != "none" && isInFlowPosition(v.layoutPosition)
-            && (!dialog || v.presenter?.menus.isLaidOut(v) == true)
+        return v.style["display"]?.string != "none" && (!dialog || v.presenter?.menus.isLaidOut(v) == true)
+    }
+
+    /// Whether `v` takes space in its route's flow: laid out (`laidOut`) and
+    /// not absolute or fixed (the kernel lays an open popover out of flow, as
+    /// HTML's top layer is, unless sticky: a sticky one is in flow while laid
+    /// out, as a dialog is). So a route's menus and confirmations, written
+    /// between its header and its scroller or after the scroller, leave the
+    /// scroller its route's top and bottom edges.
+    package static func inFlow(_ v: NodeView) -> Bool {
+        // A head is the document's metadata: no box (LLP 1048.003 D1)
+        v.kind != "head" && laidOut(v) && isInFlowPosition(v.layoutPosition)
     }
 
     /// A bar visible in its window, including every ancestor's visibility.
@@ -149,17 +181,26 @@ package enum RouteGeometry {
     /// with the user and with layout, so no last write predicts them.
     package static func ownedChanges(_ s: UIScrollView, of node: NodeView, insetByUIKit: Bool) -> [String] {
         var out: [String] = []
-        // A native backend owns layout/footer insets, composed with the
-        // refresh control and keyboard; zero is only the plain-scroll baseline.
-        if s === node.scroll {
-            let expected = node.bandInset.adding(node.sideInset).adding(node.presenter?.navigation.clearanceInset(of: s) ?? .zero)
-            #if os(tvOS)
-            if s.contentInset != expected { out.append("contentInset") }
-            #else
-            if s.contentInset != expected, s.refreshControl?.isRefreshing != true { out.append("contentInset") }
-            #endif
+        #if os(tvOS)
+        let refreshing = false
+        #else
+        let refreshing = s.refreshControl?.isRefreshing == true
+        #endif
+        if s.writerHolds {
+            // Against D14's writer's last write, once it has written the scroll view
+            if let written = (s as? any SafeIndicators)?.written {
+                if s.contentInset != written.content, !refreshing { out.append("contentInset") }
+                if s.contentInsetAdjustmentBehavior != written.adjustment { out.append("contentInsetAdjustmentBehavior") }
+            }
+        } else {
+            // A native backend owns layout/footer insets, composed with the
+            // refresh control and keyboard; zero is only the plain-scroll baseline.
+            if s === node.scroll {
+                let expected = node.bandInset.adding(node.sideInset).adding(node.presenter?.navigation.clearanceInset(of: s) ?? .zero)
+                if s.contentInset != expected, !refreshing { out.append("contentInset") }
+            }
+            if s.contentInsetAdjustmentBehavior != (insetByUIKit ? .automatic : .never) { out.append("contentInsetAdjustmentBehavior") }
         }
-        if s.contentInsetAdjustmentBehavior != (insetByUIKit ? .automatic : .never) { out.append("contentInsetAdjustmentBehavior") }
         if s !== node.scrollView || !node.ownsScrollDelegate { out.append("delegate") }
         if s.keyboardDismissMode != node.keyboardDismissal { out.append("keyboardDismissMode") }
         return out
@@ -276,30 +317,54 @@ extension UITabBarController {
         let models = tabs.isEmpty ? [selectedTab].compactMap { $0 } : tabs
         let frames = models.compactMap { $0.frame(in: root) }.filter { !$0.isEmpty }
         let items = tabBar.items ?? []
-        var found: UICollectionView?, best = (-1, 0), pending = root.subviews
-        while let view = pending.popLast() {
-            guard view !== selected, !view.isHidden, view.alpha > 0.01, !(view is NodeView) else { continue }
-            if let list = view as? UICollectionView {
-                let cells = list.visibleCells
-                guard !cells.isEmpty else { continue }
-                let matches = cells.filter { cell in frames.contains { matchesTabSource($0, of: cell, in: root) } }.count
-                if tabs.isEmpty {
-                    // A legacy controller exposes only its selected UITab. When its cell is
-                    // scrolled away, the other items still identify the fixed section.
-                    guard let section = itemSection(in: list, count: items.count) else { continue }
-                    if matches == 0, !cells.allSatisfy({ cell in
-                        guard let path = list.indexPath(for: cell), path.section == section, items.indices.contains(path.item) else { return false }
-                        return draws(cell, items[path.item])
-                    }) { continue }
-                } else if matches == 0, !cells.allSatisfy({ cell in items.contains { draws(cell, $0) } }) { continue }
-                let score = (matches, matches == 0 ? cells.count : 0)
-                if score > best { best = score; found = list }
-                else if score == best { found = nil }
-                continue
-            }
-            pending += view.subviews
+        var found: UICollectionView?, best = (-1, 0)
+        for list in collections(under: root, outside: selected, hidden: false) {
+            let cells = list.visibleCells
+            guard !cells.isEmpty else { continue }
+            let matches = cells.filter { cell in frames.contains { matchesTabSource($0, of: cell, in: root) } }.count
+            if tabs.isEmpty {
+                // A legacy controller exposes only its selected UITab. When its cell is
+                // scrolled away, the other items still identify the fixed section.
+                guard let section = itemSection(in: list, count: items.count) else { continue }
+                if matches == 0, !cells.allSatisfy({ cell in
+                    guard let path = list.indexPath(for: cell), path.section == section, items.indices.contains(path.item) else { return false }
+                    return draws(cell, items[path.item])
+                }) { continue }
+            } else if matches == 0, !cells.allSatisfy({ cell in items.contains { draws(cell, $0) } }) { continue }
+            let score = (matches, matches == 0 ? cells.count : 0)
+            if score > best { best = score; found = list }
+            else if score == best { found = nil }
         }
         return found
+    }
+
+    /// The collections under the controller's view that are not the selected page's: its bars' lists, and
+    /// any the app adds beside them. One that is hidden or clear, or under a view that is, is found only
+    /// when `hidden` is true. A tab controller nested beside the page holds its own.
+    private func collections(under root: UIView, outside selected: UIView, hidden: Bool) -> [UICollectionView] {
+        var found: [UICollectionView] = [], pending = root.subviews
+        while let view = pending.popLast() {
+            guard view !== selected, !(view is NodeView), !(view.next is UITabBarController),
+                  hidden || (!view.isHidden && view.alpha > 0.01) else { continue }
+            if let list = view as? UICollectionView { found.append(list) } else { pending += view.subviews }
+        }
+        return found
+    }
+
+    /// Whether UIKit is replacing the top bar with the sidebar or the sidebar with the top bar. Until the
+    /// change ends the controller holds both bars' lists, and on iPadOS 26.5 hides both; at rest it holds
+    /// one (measured on iPadOS 26.5 and 27.2, unmeasured before 26). The animator UIKit hands the sidebar's
+    /// delegate completes a second before the change does, so the lists are the evidence. Each is of a
+    /// class UIKit derives from `UICollectionView`, which a collection an app adds beside the bar is not.
+    /// What their cells draw is not read: tabs with no title and no image are replaced the same way.
+    /// While the sidebar is edited UIKit shows both bars at rest (`isEditing`), so the editor reads as
+    /// rest: the change into it is not told, and the change out of it is.
+    package var replacingTabList: Bool {
+        guard #available(iOS 26.0, *), !isEditing, !isTabBarHidden, tabBar.window == nil,
+              let root = viewIfLoaded, root.window != nil, let selected = selectedViewController?.viewIfLoaded else { return false }
+        let uiKit = Bundle(for: UICollectionView.self)
+        return collections(under: root, outside: selected, hidden: true)
+            .filter { type(of: $0) != UICollectionView.self && Bundle(for: type(of: $0)) == uiKit }.count > 1
     }
 
     func floatingTabView(for item: UITabBarItem, in list: UICollectionView) -> UIView? {
@@ -366,6 +431,7 @@ package protocol NavigationHosting: AnyObject {
     func unmounted()
     func replayHatches()
     func presentationCleared()
+    func presentOpacity(_ id: UInt32, _ value: CGFloat)
 
     // Routes and containment.
     var container: NodeView? { get }
@@ -383,14 +449,52 @@ package protocol NavigationHosting: AnyObject {
     func placeOwner()
     func retainsRemovedView(_ node: NodeView) -> Bool
     func logicalParent(of route: NodeView) -> NodeView?
+    /// The authored parent of a paired search's results root, which UIKit's results controller holds out of it, where
+    /// `view` is that root: a press there bubbles to the parent. Nil for any other view.
+    func searchResultsParent(of view: UIView) -> NodeView?
+    /// A paired search's results fitted to their controller now (LLP 1127.000 D1): the root, the view that holds it,
+    /// its block in that view, and whether UIKit shows it. Nil with no paired search.
+    func measureSearchResults() -> (root: NodeView, view: UIView, block: CGRect, shown: Bool)?
+    /// A paired search's results as last fitted, not fitted again: the root and the view that holds it. Nil with none.
+    var searchResultsMount: (root: NodeView, mount: UIView)? { get }
+    /// A paired search's results as a D2 owner under the owner layout, while UIKit shows them (LLP 1123, "Paired
+    /// search"): their root, their controller, the view their block lies in, its ordinary bottom band and the eligible
+    /// search field there. Nil otherwise.
+    func sampleSearchResults() -> (root: NodeView, controller: UIViewController, view: UIView, bottom: CGFloat, field: CGRect?)?
+    /// Where `view` is the surface of a route whose list shows while a paired search's results hide, the visible
+    /// fallback list's (LLP 1123, "Paired search"): its ordinary bottom band, its stack's own projected into the view,
+    /// and the eligible search field there. Nil otherwise.
+    func pairedFallback(in view: UIView) -> (bottom: CGFloat, field: CGRect?)?
+    /// The view of a paired search's results while UIKit shows them, else nil.
+    var searchResultsSurface: UIView? { get }
+    /// The nodes a paired search's results cover: the runner is told they show under a pane (`BlockShown.under`).
+    var searchCoveredNodes: [UInt32] { get }
+    /// Whether a paired search's results cover `view`, which is then inert and hidden from accessibility.
+    func searchCovers(_ view: UIView) -> Bool
+    /// Begins a press of `node` as a paired search's activation (a result, or the list it searches), and returns what
+    /// ends it after the press's handlers have run; nil for a press that is no such activation (LLP 1127.000).
+    func beginSearchActivation(from node: NodeView) -> (() -> Void)?
+    /// Begins a navigation the app did not press for (a launch URL) as a paired search's activation, and returns what
+    /// ends it after the navigation; nil without a paired search.
+    func beginSearchNavigation() -> (() -> Void)?
+    /// Whether every agent input that aims at a view waits: a paired search's projection, a pop it tracks or a
+    /// transition still moves UIKit's views, so `tree`, an aimed tap and Back refuse until `clock settle`.
+    var holdsAgentTargets: Bool { get }
+    /// The part of an undocked keyboard over `view` while a paired search is active, in `view`'s coordinates; nil for
+    /// a docked keyboard or under the `overlays-content` keyboard policy.
+    func floatingSearchKeyboard(in view: UIView) -> CGRect?
     func routeKey(containing view: UIView, layout: Bool) -> String?
     func isInactiveRoute(containing view: UIView, layout: Bool) -> Bool
     func resolve(route key: String, id: String) -> NodeView?
     /// Each route shown beside its stack's top or under a pane over it, by
-    /// its node (LLP 1127 D8): a split's columns. The others show in their stack.
+    /// its node (LLP 1127 D5): a split's columns. The others show in their stack.
     var routesShown: [UInt32: BlockShown] { get }
     /// The blocks of the nodes UIKit holds in views of their own (the sidebar's footer, the tab bar's accessory).
     var paneBlocks: [(id: UInt32, block: HostBlock, placement: BlockPlacement?)] { get }
+    /// The root routes, by their nodes, of the stacks that show the route above the root in place: a split's, while it
+    /// is expanded and not moving its columns, where a detail replaced arrives with no transition (LLP 1123, "A route
+    /// in place of another").
+    var stacksInPlace: Set<UInt32> { get }
     /// The boxes UIKit draws above the routes without presenting them (the tab bar's accessory), which the runner
     /// tests before the page, as it does a presentation's.
     var topLayerBoxes: [TopLayerBox] { get }
@@ -403,6 +507,9 @@ package protocol NavigationHosting: AnyObject {
     var barItemBlocks: [UInt32: HostBlock] { get }
     /// Whether a grouped list shows as UIKit's sidebar: in a split's list column while the split is expanded (LLP 1127 D7).
     func showsAsSidebar(_ list: UIView) -> Bool
+    /// Whether `view` is in a split's inspector column while the split is expanded, beside the detail on the column
+    /// UIKit paints.
+    func showsInInspector(_ view: UIView) -> Bool
     /// Whether UIKit's sidebar material is `view`'s ground: it shows as the sidebar and the split's style is
     /// `.sidebar`, which an embedder may set otherwise (LLP 1127 D3).
     func sidebarMaterial(_ view: UIView) -> Bool
@@ -425,6 +532,7 @@ package protocol NavigationHosting: AnyObject {
     /// Whether `controller` presents a route that is closed and yet to be dismissed.
     func retires(_ controller: UIViewController) -> Bool
     func isArriving(_ node: NodeView) -> Bool
+    func defersAutofocus(_ node: NodeView) -> Bool
 
     // The boot owner: `bootOwnerDrawn` answers true only when it holds `ready`.
     func finishBootOwner()
@@ -438,8 +546,31 @@ package protocol NavigationHosting: AnyObject {
     func coversChanged()
     func reportCovers()
     func fitOwner()
+    /// Whether UIKit is moving a split's columns, handing navigation items from one column's bar to the other's: it
+    /// lays those bars out itself, in its animation, and a layout forced meanwhile can find a bar showing an item
+    /// another bar holds, which UIKit asserts against (`SplitController.laysOutItself`).
+    var columnsLayoutHeld: Bool { get }
     func insetByUIKit(_ node: NodeView) -> Bool
     func clearanceInset(of scroll: UIScrollView) -> UIEdgeInsets
+    /// Whether the kernel pads `route`'s top by its cover: a route whose title's scroller goes under the bar does not.
+    func padsTop(_ route: any RouteSurface) -> Bool
+    /// Whether `OwnersIOS` holds `route`'s last sampled update across an active transition or pending safe-area layout
+    /// (LLP 1123, `NavigationCoversIOS` replacement): departing routes, dismissing modals, and routes whose safe area
+    /// or transitioning bar has not settled yet keep their settled update, while pop destinations sample fresh.
+    func holdsOwnerSample(for route: any RouteSurface) -> Bool
+    /// Updates the route's resting-title origin (`scrollOrigin`) and filters pull-to-refresh stretching out of
+    /// `update` (LLP 1123 D9, "Moving edges"). Only mutates live route state when `commit` is true.
+    func filterOwnerUpdate(_ update: inout OwnerUpdateIOS, for route: any RouteSurface, view: UIView, commit: Bool)
+    /// Keeps `node.scrollOrigin` current when D14's writer writes the top inset of a route's top-edge scroller.
+    func syncScrollOrigin(for node: NodeView)
+    /// The block a paired search leaves for this route under the keyboard policy.
+    func searchContentBlock(in view: UIView) -> CGRect?
+    /// Ends the editing of the search in use, through its search, which holds the end back while UIKit moves the bar
+    /// into search (`HeaderSearch.resign`); whether there was one.
+    func resignSearch() -> Bool
+    /// Whether the header search of the route that holds `view` is open or opening; false for a paired search, whose
+    /// list's top padding UIKit keeps.
+    func barSearchOpen(around view: UIView) -> Bool
 
     // Scrolling.
     var scrollsToTopSelection: UIScrollView? { get set }
@@ -469,6 +600,8 @@ package protocol NavigationHosting: AnyObject {
     func projectDialogBar(_ dialog: NodeView, on controller: UIViewController) -> Bool
     /// `dialog`'s sheet has gone: its header shows in the page again.
     func endDialogBar(_ dialog: NodeView)
+    /// Lifted header cover (`HostCover::Bar`, kind 26) for `dialog` before `deliverCovers` lands.
+    func dialogBarCovers(for dialog: NodeView) -> [(UInt32, UInt32)]
     #endif
     #if EXACT_INSPECT
     func barSegment(_ tab: NodeView) -> (control: UIControl, segment: CGRect)?
@@ -479,6 +612,12 @@ package protocol NavigationHosting: AnyObject {
     func setAppDelegate(_ controller: AnyObject, _ delegate: AnyObject?)
     /// The nodes it lifts out of their parents to paint over its tab container.
     var lifted: (any LiftedNodes)? { get }
+    /// Compact search results' enclosing container view for D6 scoped layout.
+    var compactSearchResultsContainer: UIView? { get }
+    /// Whether a native navigation or modal transition is open (D6 skips wait).
+    var revealTransitionOpen: Bool { get }
+    /// Whether a split search projection is scheduled for a later turn (D6).
+    var hasPendingSplitProjection: Bool { get }
     #if os(tvOS)
     /// The Siri remote's Menu goes back in a pushed stack.
     var menuGoesBack: Bool { get }
@@ -495,6 +634,8 @@ package protocol NavigationHosting: AnyObject {
     #endif
     #if EXACT_AGENT
     var syncScheduled: Bool { get }
+    /// Whether UIKit is still showing a tab it selected (`NavigationHost.tabSelectionInFlight`).
+    var tabSelectionInFlight: Bool { get }
     /// Every stack Exact built: the tabs' in tab order (or the one), then the sheets'.
     var allNavigations: [UINavigationController] { get }
     /// Whether UIKit's tab bar draws the tablist (not authored chrome, not `appearance: none`).
@@ -517,9 +658,17 @@ package protocol NavigationHosting: AnyObject {
     func headerLayout(itemBox: (NodeView) -> BarLayoutBox?) -> [UInt32: BarLayoutBox]
     func backButtonBar(_ node: NodeView) -> UINavigationBar?
     func drawnSearch(_ node: NodeView) -> UITextField?
+    /// The agent tree's facts about a route's search field `node`: its bar placement, whether it is minimized, and the
+    /// bar that holds its field or the button it is collapsed into. Nil for a node that is no route's search field.
+    func searchChrome(_ node: NodeView) -> [String: Any]?
+    /// The control a shown route's search field is collapsed into, and its box; nil while the field itself shows.
+    func collapsedSearch(_ node: NodeView) -> (view: UIView, box: CGRect, activate: () -> Bool)?
     func barButtonItem(_ node: NodeView) -> (bar: UINavigationBar, item: UIBarButtonItem, of: UINavigationItem)?
     #if os(iOS)
     func bottomItem(_ id: UInt32) -> (UIBarButtonItem, UINavigationController)?
+    /// Every bar button item made for an authored node, with the node's id: each route's navigation bar and bottom
+    /// toolbar items, and each dialog bar's.
+    func madeBarItems() -> [(id: UInt32, item: UIBarButtonItem)]
     #endif
     /// The tabs a route's search scope control shows, by segment; nil when
     /// `segments` is no route's scope control.
@@ -556,7 +705,10 @@ package protocol LiftedNodes: AnyObject {
 package protocol HoldsLiftedNodes: UIView {}
 
 /// The view that holds a readout the navigation bar hosts (LLP 1141.004 D3).
-package protocol HoldsBarReadout: HoldsLiftedNodes {}
+package protocol HoldsBarReadout: HoldsLiftedNodes {
+    /// The tint the readout's item has in its bar, as it is before UIKit dims it behind an alert.
+    var barTint: UIColor { get }
+}
 
 extension NodeView {
     /// The readout a navigation bar hosts that holds this node, itself
@@ -592,6 +744,18 @@ package protocol ModalHosting: AnyObject {
     func unmounted()
     #if os(iOS)
     func statusBarChanged()
+    /// Fitted-sheet publication decision for route `routeID` under the owner layout (LLP 1123 D7).
+    func fittedPublication(for routeID: UInt32, view: UIView, block: CGRect) -> FittedPublication?
+    /// Restore any consumed fitted publication flags when `exact_host_covers` is refused.
+    func rollbackFittedPublications()
+    /// Confirm consumed fitted publication flags after `exact_host_covers` succeeds.
+    func commitFittedPublications()
+    /// Re-check fitted sheets after a non-`OwnersIOS.tell()` batch lands (LLP 1123 D7).
+    func refreshFittedSheets()
+    /// Live routes whose fitted modal retired and need a one-shot `fitUnsettled = false` clear.
+    func takeClearedFitUnsettled() -> [UInt32]
+    func rollbackClearedFitUnsettled()
+    func commitClearedFitUnsettled()
     #endif
     var defersFocus: Bool { get }
     var inTransition: Bool { get }
@@ -692,6 +856,7 @@ package final class NoNavigation: NavigationHosting {
     package func appearanceChanged() {}
     package func replayHatches() {}
     package func presentationCleared() {}
+    package func presentOpacity(_ id: UInt32, _ value: CGFloat) {}
 
     package var container: NodeView? { nil }
     package var routeSurfaces: [UInt32: any RouteSurface] { [:] }
@@ -708,17 +873,31 @@ package final class NoNavigation: NavigationHosting {
     package func placeOwner() {}
     package func retainsRemovedView(_ node: NodeView) -> Bool { false }
     package func logicalParent(of route: NodeView) -> NodeView? { nil }
+    package func searchResultsParent(of view: UIView) -> NodeView? { nil }
+    package func measureSearchResults() -> (root: NodeView, view: UIView, block: CGRect, shown: Bool)? { nil }
+    package var searchResultsMount: (root: NodeView, mount: UIView)? { nil }
+    package func sampleSearchResults() -> (root: NodeView, controller: UIViewController, view: UIView, bottom: CGFloat, field: CGRect?)? { nil }
+    package func pairedFallback(in view: UIView) -> (bottom: CGFloat, field: CGRect?)? { nil }
+    package var searchResultsSurface: UIView? { nil }
+    package var searchCoveredNodes: [UInt32] { [] }
+    package func searchCovers(_ view: UIView) -> Bool { false }
+    package func beginSearchActivation(from node: NodeView) -> (() -> Void)? { nil }
+    package func beginSearchNavigation() -> (() -> Void)? { nil }
+    package var holdsAgentTargets: Bool { false }
+    package func floatingSearchKeyboard(in view: UIView) -> CGRect? { nil }
     package func routeKey(containing view: UIView, layout: Bool) -> String? { nil }
     package func isInactiveRoute(containing view: UIView, layout: Bool) -> Bool { false }
     package func resolve(route key: String, id: String) -> NodeView? { nil }
     package var routesShown: [UInt32: BlockShown] { [:] }
     package var paneBlocks: [(id: UInt32, block: HostBlock, placement: BlockPlacement?)] { [] }
+    package var stacksInPlace: Set<UInt32> { [] }
     package var topLayerBoxes: [TopLayerBox] { [] }
     #if os(iOS)
     package var relayMounts: [(mount: any RelayMount, node: NodeView)] { [] }
     #endif
     package var barItemBlocks: [UInt32: HostBlock] { [:] }
     package func showsAsSidebar(_ list: UIView) -> Bool { false }
+    package func showsInInspector(_ view: UIView) -> Bool { false }
     package func sidebarMaterial(_ view: UIView) -> Bool { false }
     package func sidebarSelection(_ list: UIView) -> UInt32?? { .some(nil) }
     package func listPress(_ row: UInt32, in list: UIView, _ press: () -> Void) { press() }
@@ -729,6 +908,7 @@ package final class NoNavigation: NavigationHosting {
     package var transitioning: Bool { false }
     package var hasInteractiveTransition: Bool { false }
     package func isArriving(_ node: NodeView) -> Bool { false }
+    package func defersAutofocus(_ node: NodeView) -> Bool { false }
 
     package func finishBootOwner() {}
     package func bootOwnerDrawn(_ ready: @escaping () -> Void) -> Bool { false }
@@ -752,6 +932,7 @@ package final class NoNavigation: NavigationHosting {
     }
     /// The document stays in the scrolling viewport: no native container takes the whole view.
     package func fitOwner() { presenter.hostDocument(fixed: false) }
+    package var columnsLayoutHeld: Bool { false }
     package func clearanceInset(of scroll: UIScrollView) -> UIEdgeInsets { .zero }
     /// An arrangement's scroller is inset by UIKit, as with navigation.
     package func insetByUIKit(_ node: NodeView) -> Bool {
@@ -760,6 +941,13 @@ package final class NoNavigation: NavigationHosting {
         #endif
         return false
     }
+    package func padsTop(_ route: any RouteSurface) -> Bool { false }
+    package func holdsOwnerSample(for route: any RouteSurface) -> Bool { false }
+    package func filterOwnerUpdate(_ update: inout OwnerUpdateIOS, for route: any RouteSurface, view: UIView, commit: Bool) {}
+    package func syncScrollOrigin(for node: NodeView) {}
+    package func searchContentBlock(in view: UIView) -> CGRect? { nil }
+    package func resignSearch() -> Bool { false }
+    package func barSearchOpen(around view: UIView) -> Bool { false }
 
     package func shownScroll(_ node: NodeView?) -> UIScrollView? { node?.scrollView }
     package func scrollBackendChanged(_ node: NodeView) {
@@ -784,6 +972,7 @@ package final class NoNavigation: NavigationHosting {
         return false
     }
     package func endDialogBar(_ dialog: NodeView) {}
+    package func dialogBarCovers(for dialog: NodeView) -> [(UInt32, UInt32)] { [] }
     #endif
     #if EXACT_INSPECT
     package func barSegment(_ tab: NodeView) -> (control: UIControl, segment: CGRect)? { nil }
@@ -793,6 +982,9 @@ package final class NoNavigation: NavigationHosting {
     package func tabIntent(_ kind: UInt32, _ text: String) -> Bool { false }
     package func setAppDelegate(_ controller: AnyObject, _ delegate: AnyObject?) {}
     package var lifted: (any LiftedNodes)? { nil }
+    package var compactSearchResultsContainer: UIView? { nil }
+    package var revealTransitionOpen: Bool { presenter.modals.inTransition }
+    package var hasPendingSplitProjection: Bool { false }
     #if os(tvOS)
     package var menuGoesBack: Bool { false }
     package func menuBack() {}
@@ -805,6 +997,7 @@ package final class NoNavigation: NavigationHosting {
     #endif
     #if EXACT_AGENT
     package var syncScheduled: Bool { false }
+    package var tabSelectionInFlight: Bool { false }
     package var allNavigations: [UINavigationController] { [] }
     package var tabBarShows: Bool { false }
     package var retiringRoots: [NodeView] { [] }
@@ -820,9 +1013,12 @@ package final class NoNavigation: NavigationHosting {
     package func headerLayout(itemBox: (NodeView) -> BarLayoutBox?) -> [UInt32: BarLayoutBox] { [:] }
     package func backButtonBar(_ node: NodeView) -> UINavigationBar? { nil }
     package func drawnSearch(_ node: NodeView) -> UITextField? { nil }
+    package func searchChrome(_ node: NodeView) -> [String: Any]? { nil }
+    package func collapsedSearch(_ node: NodeView) -> (view: UIView, box: CGRect, activate: () -> Bool)? { nil }
     package func barButtonItem(_ node: NodeView) -> (bar: UINavigationBar, item: UIBarButtonItem, of: UINavigationItem)? { nil }
     #if os(iOS)
     package func bottomItem(_ id: UInt32) -> (UIBarButtonItem, UINavigationController)? { nil }
+    package func madeBarItems() -> [(id: UInt32, item: UIBarButtonItem)] { [] }
     #endif
     package func searchScopeTabs(of segments: UISegmentedControl) -> [UInt32]? { nil }
     #endif
@@ -842,6 +1038,13 @@ package final class NoModals: ModalHosting {
     package func unmounted() {}
     #if os(iOS)
     package func statusBarChanged() {}
+    package func fittedPublication(for routeID: UInt32, view: UIView, block: CGRect) -> FittedPublication? { nil }
+    package func rollbackFittedPublications() {}
+    package func commitFittedPublications() {}
+    package func refreshFittedSheets() {}
+    package func takeClearedFitUnsettled() -> [UInt32] { [] }
+    package func rollbackClearedFitUnsettled() {}
+    package func commitClearedFitUnsettled() {}
     #endif
     package var defersFocus: Bool { false }
     package var inTransition: Bool { false }

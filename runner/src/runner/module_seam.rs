@@ -122,6 +122,31 @@ pub trait Modules<D: DataSource> {
         r.native_slot().sync(BTreeMap::new());
     }
 
+    /// The host binds its implementations after first pixel: what is
+    /// addressed to one waits ([`Runner::hold_modules`]).
+    fn hold_modules(&self, r: &mut Runner<D>) {}
+
+    /// End the hold and make the statements that waited, in order.
+    fn release_modules(&self, r: &mut Runner<D>) {}
+
+    /// Drop the statements waiting for their module: the runner is poisoned.
+    fn drop_waiting_statements(&self, r: &mut Runner<D>) {}
+
+    /// Whether the host holds its modules.
+    fn modules_held(&self, r: &Runner<D>) -> bool {
+        false
+    }
+
+    /// Whether a send to `source` waits for the host to bind its module.
+    fn waits_for_module(&self, r: &Runner<D>, source: &str) -> bool {
+        false
+    }
+
+    /// The statements waiting for their module, by declared name, in order.
+    fn waiting_statements(&self, r: &Runner<D>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Whether the host bound its own implementation of `extension`.
     fn bound_here(&self, r: &Runner<D>, extension: &str) -> bool {
         false
@@ -183,7 +208,7 @@ pub trait Modules<D: DataSource> {
     /// forgotten.
     fn dispose_dropped(&self, r: &mut Runner<D>) {}
 
-    /// Invocation `id`'s native statements are dropped: it expired.
+    /// Drop invocation `id`'s statements when it expires.
     fn drop_statements_of(&self, r: &mut Runner<D>, id: u64) {}
 
     /// The agent's `prefer extension` and `prefer permission` (LLP 1124 D7,
@@ -410,6 +435,14 @@ pub trait Modules<D: DataSource> {
         r.log(format!("{extension}.{state}: a choice from an implementation whose list the runner does not keep here, refused"));
     }
 
+    /// Hydrate an entry reported by the host before the session booted (LLP 1133.033 D12).
+    fn listed_hydrate(&self, r: &mut Runner<D>, body: &str) {
+        r.log(format!(
+            "{} refused without linked modules: {body}",
+            super::modules::HYDRATED
+        ));
+    }
+
     /// The next local presentation on the session clock.
     fn next_list_show(&self, r: &Runner<D>) -> Option<f64> {
         None
@@ -491,7 +524,7 @@ pub trait Modules<D: DataSource> {
             .map(|s| format!("#{s}"))
             .unwrap_or_default();
         let key = format!("{extension}.{declared}{owner}");
-        r.log(format!("{key}: not a module this app's plan names"));
+        r.log(format!("{key}: not a module this app's plan names (add its package to app.json rust.data.packages, or use it in Contract / app.ts)"));
         Some(unsupported_call())
     }
 
@@ -556,8 +589,7 @@ pub trait Modules<D: DataSource> {
         None
     }
 
-    /// Whether invocation `id` owns module work: a native statement or a
-    /// held call stamped with it ([`Self::invocation_owns`]).
+    /// Whether invocation `id` owns a module statement or a held call.
     fn modules_own(&self, r: &Runner<D>, id: u64) -> bool {
         false
     }
@@ -924,7 +956,10 @@ mod tests {
         };
         assert_eq!(response.status, 500);
         assert!(String::from_utf8_lossy(&response.body).contains("NotSupportedError"));
-        assert!(said(&r, "geo.where: not a module this app's plan names"));
+        assert!(said(
+            &r,
+            "geo.where: not a module this app's plan names (add its package to app.json rust.data.packages, or use it in Contract / app.ts)"
+        ));
         // Announced topics pass through untouched.
         assert_eq!(r.declaration_topics(vec!["a.b".into()]), ["a.b"]);
         // The agent's operations.

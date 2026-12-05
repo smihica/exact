@@ -90,13 +90,15 @@ impl<D: DataSource> Host<D> {
         insets: Option<[f32; 4]>,
         keyboard: Option<f32>,
     ) -> Result<bool, String> {
-        self.set_window_view(size, insets, keyboard, None)
+        self.set_window_view(size, insets, None, None, keyboard, None)
     }
 
     pub(crate) fn set_window_view(
         &mut self,
         size: Option<(f32, f32)>,
         insets: Option<[f32; 4]>,
+        root_local: Option<[f32; 4]>,
+        bar_safe: Option<([f32; 4], bool)>,
         keyboard: Option<f32>,
         segments: Option<(exact_runner::Fold, Vec<exact_kernel::Rect>)>,
     ) -> Result<bool, String> {
@@ -106,7 +108,28 @@ impl<D: DataSource> Host<D> {
             let env = before.with_insets(top, right, bottom, left);
             restyled =
                 (self.runner.kernel_mut().set_env(env)).map_err(|e| format!("safe area: {e:?}"))?;
+            restyled |= self
+                .runner
+                .kernel_mut()
+                .set_root_local_insets(root_local)
+                .map_err(|e| {
+                    let _ = self.runner.kernel_mut().set_env(before.clone());
+                    format!("safe area: {e:?}")
+                })?;
         }
+        let before_bars = (
+            self.navigation.bars.window_safe,
+            self.navigation.bars.whole_auto,
+        );
+        let safe_changed = if let Some((window_safe, whole_auto)) = bar_safe {
+            let changed = self.navigation.bars.window_safe != Some(window_safe)
+                || self.navigation.bars.whole_auto != whole_auto;
+            self.navigation.bars.window_safe = Some(window_safe);
+            self.navigation.bars.whole_auto = whole_auto;
+            changed
+        } else {
+            false
+        };
         let fold = segments.as_ref().map(|(fold, _)| *fold);
         if let Some((fold, rects)) = segments {
             let counts = u8::try_from(fold.cols)
@@ -126,21 +149,40 @@ impl<D: DataSource> Host<D> {
             match updated {
                 Ok(changed) => restyled |= changed,
                 Err(error) => {
-                    self.runner.kernel_mut().set_env(before).ok();
+                    self.runner.kernel_mut().set_env(before.clone()).ok();
+                    self.runner
+                        .kernel_mut()
+                        .set_root_local_insets(before.root_local)
+                        .ok();
+                    (
+                        self.navigation.bars.window_safe,
+                        self.navigation.bars.whole_auto,
+                    ) = before_bars;
                     return Err(error);
                 }
             }
         }
         let told = size.map(|(w, h)| (f64::from(w), f64::from(h)));
-        let receipt = match self.runner.set_view(told, keyboard.map(f64::from), fold) {
+        let receipt = match self
+            .runner
+            .set_view(told, keyboard.map(f64::from), fold, None)
+        {
             Ok(receipt) => receipt,
             Err(e) => {
                 let _ = self.runner.kernel_mut().set_env(before.clone());
+                let _ = self
+                    .runner
+                    .kernel_mut()
+                    .set_root_local_insets(before.root_local);
                 let _ = self.runner.kernel_mut().set_segments(
                     before.cols,
                     before.rows,
                     before.segments,
                 );
+                (
+                    self.navigation.bars.window_safe,
+                    self.navigation.bars.whole_auto,
+                ) = before_bars;
                 if restyled {
                     let _ = self.layout_unauthored();
                 }
@@ -151,6 +193,15 @@ impl<D: DataSource> Host<D> {
             self.viewport = size;
             self.presence.snap = true;
         }
+        if size.is_some()
+            || insets.is_some()
+            || root_local.is_some()
+            || bar_safe.is_some()
+            || keyboard.is_some()
+            || fold.is_some()
+        {
+            self.safe_area.owner_snapshot = None;
+        }
         if let Some(receipt) = receipt {
             self.presence.unauthored |= restyled;
             let at_ms = self.now_ms;
@@ -160,6 +211,7 @@ impl<D: DataSource> Host<D> {
         // or producing a commit. A centered sheet's overlap also follows its width.
         if self.navigation.bars.room.is_some()
             && (size.is_some()
+                || safe_changed
                 || insets.is_some_and(|edges| {
                     edges != [before.top, before.right, before.bottom, before.left]
                 }))
@@ -167,14 +219,102 @@ impl<D: DataSource> Host<D> {
             restyled |= self.project_bars();
         }
         if size.is_some() {
-            let laid_out = self.layout().err();
+            let mut laid_out = self.layout().err();
+            if laid_out.is_none()
+                && self
+                    .navigation
+                    .bars
+                    .authored_tablist
+                    .is_some_and(|(id, was)| {
+                        self.runner
+                            .kernel()
+                            .node(id)
+                            .is_some_and(|n| n.frame != was)
+                    })
+                && self.project_bars()
+            {
+                laid_out = self.layout().err();
+                if let Some((id, frame)) = &mut self.navigation.bars.authored_tablist {
+                    if let Some(n) = self.runner.kernel().node(*id) {
+                        *frame = n.frame;
+                    }
+                }
+            }
             self.observe_layout();
             return laid_out.map_or(Ok(true), Err);
         }
         match restyled {
-            true => self.layout_unauthored().map(|_| true),
+            true => {
+                let res = self.layout_unauthored().map(|_| true);
+                if let Some((id, frame)) = &mut self.navigation.bars.authored_tablist {
+                    if let Some(n) = self.runner.kernel().node(*id) {
+                        *frame = n.frame;
+                    }
+                }
+                res
+            }
             false => Ok(false),
         }
+    }
+
+    /// Publish the size, scale, display mode and title-bar area of one window frame.
+    pub(crate) fn set_window_display(
+        &mut self,
+        width: f32,
+        height: f32,
+        scale: f32,
+        mode: exact_runner::viewport::DisplayMode,
+        area: Option<exact_kernel::Rect>,
+    ) -> Option<String> {
+        let before = self.runner.kernel().env().titlebar_area;
+        if before != area {
+            let kernel = self.runner.kernel_mut();
+            if let Err(error) = kernel.set_env(kernel.env().with_titlebar_area(area)) {
+                return Some(format!("title bar: {error:?}"));
+            }
+        }
+        let receipt = self.runner.set_view(
+            Some((f64::from(width), f64::from(height))),
+            None,
+            None,
+            Some((mode, scale)),
+        );
+        if receipt.is_err() && before != area {
+            let kernel = self.runner.kernel_mut();
+            kernel
+                .set_env(kernel.env().with_titlebar_area(before))
+                .expect("the previous title-bar area was valid");
+            let _ = self.layout_unauthored();
+        }
+        self.fit_viewport(width, height, receipt)
+    }
+
+    pub(super) fn fit_viewport(
+        &mut self,
+        width: f32,
+        height: f32,
+        receipt: Result<Option<exact_kernel::CommitReceipt>, exact_runner::RunnerError>,
+    ) -> Option<String> {
+        // @ref LLP 1039 D2 — merge re-answer and relayout, once.
+        let receipt = match receipt {
+            Ok(receipt) => receipt,
+            Err(e) => return Some(format!("viewport: {e:?}")),
+        };
+        self.viewport = (width, height);
+        self.safe_area.owner_snapshot = None;
+        self.presence.snap = true;
+        if let Some(receipt) = receipt {
+            return self.commit(
+                &[Timed {
+                    at_ms: self.now_ms,
+                    receipt,
+                }],
+                None,
+            );
+        }
+        let error = self.layout().err();
+        self.observe_layout();
+        error
     }
 
     /// Tell the runner the display's scale: a relayout in one commit where a

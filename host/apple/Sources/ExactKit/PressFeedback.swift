@@ -28,6 +28,9 @@ package struct PressFeedback {
     /// When the platform's dim (LLP 1115, `dimPress`) went down; nil while
     /// none is held.
     var dimmedAt: CFTimeInterval?
+    /// True once a `pressDim` Core Animation has been added to the layer, so
+    /// unpressed recycled views skip `layer.animationKeys()` inspection.
+    var hasDim = false
     #endif
     /// In and back alike: a fast settle that reads as a physical give.
     package static let duration: CFTimeInterval = 0.12
@@ -301,10 +304,15 @@ extension NodeView {
         defer { overflowClipGeometryChanged() }
         let before = layer.transform
         defer { if !CATransform3DEqualToTransform(before, layer.transform) { ImageLink.pixelated?.refresh(under: self) } }
-        // Flying scaled whole in its clip (LLP 1013.000 D4.4): the
-        // flight's scale only.
+        // Flying scaled whole in its clip (LLP 1013.000 D4.4): the flight's
+        // scale only, so its layer's transform animations come off until it
+        // lands. UIKit's anchor is CSS's centre already, so the answer moves
+        // nothing here. A view flying on after its exit released it holds no
+        // animations, and marks nothing for its id.
+        let flight = flightLook?.scale
+        _ = presenter?.boxAnimations.playsTransform(id, flying: flight != nil && presenter?.views[id] === self, clock: presenter?.session?.clock)
         if flightLook != nil { stopPressEase() }
-        if let s = flightLook?.scale {
+        if let s = flight {
             transform = CGAffineTransform(scaleX: s, y: s)
             return
         }
@@ -313,10 +321,19 @@ extension NodeView {
         // a press folds into the scale.
         // Outermost, a layout transition's offset; its size is the surface's
         // alone (`Surface.swift`, LLP 1063).
-        let o = transformOriginPoint, d = CGPoint(x: o.x - bounds.midX, y: o.y - bounds.midY), s = CGPoint(x: scale.x * pressModelFactor, y: scale.y * pressModelFactor)
+        let s = CGPoint(x: scale.x * pressModelFactor, y: scale.y * pressModelFactor)
+        let hasOwnAffine = translate != .zero || rotate != 0 || s.x != 1 || s.y != 1
+        let inSpace = standsInSpace
+        let d: CGPoint
+        if hasOwnAffine || inSpace || press.easedAbout != nil {
+            let o = transformOriginPoint
+            d = CGPoint(x: o.x - bounds.midX, y: o.y - bounds.midY)
+        } else {
+            d = .zero
+        }
         followPressEase(about: d)
         let outer = hostPlacement
-        if let space = spaceTransform(origin: d, scale: s) {
+        if inSpace, let space = spaceTransform(origin: d, scale: s) {
             // A 3D rotation or a z translation (LLP 1077 D8): the layer's own
             // transform, the view's affine one left at identity.
             if transform != .identity { transform = .identity }
@@ -324,14 +341,25 @@ extension NodeView {
             layer.transform = CATransform3DConcat(space, CATransform3DMakeAffineTransform(outer))
             return
         }
-        let own = CGAffineTransform(translationX: translate.x + d.x, y: translate.y + d.y).rotated(by: rotate * .pi / 180).scaledBy(x: s.x, y: s.y).translatedBy(x: -d.x, y: -d.y)
-        transform = own.concatenating(outer)
+        let next: CGAffineTransform
+        if hasOwnAffine {
+            let own = CGAffineTransform(translationX: translate.x + d.x, y: translate.y + d.y).rotated(by: rotate * .pi / 180).scaledBy(x: s.x, y: s.y).translatedBy(x: -d.x, y: -d.y)
+            next = outer.isIdentity ? own : own.concatenating(outer)
+        } else {
+            next = outer
+        }
+        if !CATransform3DIsIdentity(layer.transform) || transform != next {
+            transform = next
+        }
     }
     /// Where the host moves the box beyond its layout and its own CSS
     /// transform: a layout transition's offset, a sticky box's scroll offset
     /// (LLP 1083), a keyboard toolbar's lift and a context preview's projection.
     var hostPlacement: CGAffineTransform {
-        let placed = CGAffineTransform(translationX: layoutOffset.x + stickyOffset.x, y: layoutOffset.y - keyboardLift + stickyOffset.y + controlRide).concatenating(contextTransform)
+        let tx = layoutOffset.x + stickyOffset.x
+        let ty = layoutOffset.y - keyboardLift + stickyOffset.y + controlRide
+        let placed = (tx == 0 && ty == 0) ? contextTransform
+            : (contextTransform.isIdentity ? CGAffineTransform(translationX: tx, y: ty) : CGAffineTransform(translationX: tx, y: ty).concatenating(contextTransform))
         // A zoomable scroller's child, scaled about its box's top left and
         // moved to where its zoom centres it (`ScrollZoomIOS.swift`); UIKit
         // scales about the centre.
@@ -384,9 +412,10 @@ extension NodeView {
 
     /// Every write of the layer's transform comes here, which also decides
     /// its anchor and whether its transform animations play: a flight's
-    /// scale takes them off until it lands.
+    /// scale takes them off until it lands. A view flying on after its exit
+    /// released it holds no animations, and marks nothing for its id.
     package func applyTransform() {
-        let flying = flightLook?.scale != nil
+        let flying = flightLook?.scale != nil && presenter?.views[id] === self
         routeGlassTransform()
         let ownsTransform = presenter?.boxAnimations.playsTransform(id, flying: flying, clock: presenter?.session?.clock) == true
         layerOwnsTransform = ownsTransform
@@ -449,8 +478,7 @@ extension NodeView {
     /// once. An untransformed box has no press in it to undo.
     func pressInside(_ windowPoint: NSPoint) -> Bool {
         let p = local(windowPoint), f = plane == nil ? 1 : pressFactor, o = transformOriginPoint
-        let area = drawsRowBezel ? rowBezelRect ?? hitBounds : hitBounds
-        return area.contains(CGPoint(x: o.x + (p.x - o.x) * f, y: o.y + (p.y - o.y) * f))
+        return (rowBezelHitRect ?? hitBounds).contains(CGPoint(x: o.x + (p.x - o.x) * f, y: o.y + (p.y - o.y) * f))
     }
     #endif
 }
@@ -460,25 +488,26 @@ extension NodeView {
 /// shows none" for iOS): a pressable node that is not a native control and
 /// declares no feedback of its own dims while held, as a hand-built UIKit
 /// screen's custom button (`UIButton` `.custom` dims its content) or a
-/// SwiftUI plain-style button over a card does. Down is immediate and up
-/// fades back, as `UIButton`'s highlight. It rides on `pressed`, so it keeps
-/// UIKit's delayed touches: in a scroll view a touch that becomes a pan
-/// never presses (`delaysContentTouches`), and a pan that takes one already
-/// down cancels it, which fades back. A quick tap that arrives with its
-/// down and up in one turn still flashes (`dimHold`). The dim is an additive
-/// Core Animation on `opacity`, never the model's alpha, so it composes with
-/// every engine write and never stays behind. Being a dissolve, not motion,
-/// it is what Reduce Motion keeps (HIG, Motion). The Mac shows AppKit's own
-/// pressed effect, which is no dim (LLP 1115.000 D6, Mac/PressLookMac.swift);
-/// tvOS nothing: its focus is the feedback.
+/// SwiftUI plain-style button over a card does. It moves both ways as UIKit
+/// animates a property change it is not told how to time (LLP 1061 D7
+/// "Timing" item 2, `PlatformChange`), each edge from wherever the dim shows.
+/// It rides on `pressed`, so it keeps UIKit's delayed touches: in a scroll
+/// view a touch that becomes a pan never presses (`delaysContentTouches`),
+/// and a pan that takes one already down cancels it, which lifts it. A quick
+/// tap whose release comes before its press was presented lands dimmed and
+/// lifts a frame later (item 3). The dim is additive Core Animation on
+/// `opacity`, never the model's alpha, so it composes with every engine write
+/// and never stays behind: a constant hold of the dim's depth while pressed
+/// (`pressDim`), and per edge UIKit's animation from the step to nothing
+/// (`pressDim.in.…`, `pressDim.out.…`), which sum as UIKit's own additive
+/// animations do. Being a dissolve, not motion, it is what Reduce Motion
+/// keeps (HIG, Motion). The Mac shows AppKit's own pressed effect, which is
+/// no dim (LLP 1115.000 D6, Mac/PressLookMac.swift); tvOS nothing: its focus
+/// is the feedback.
 extension NodeView {
     /// The opacity a dimmed node shows, as a fraction of its own: UIKit's
     /// custom-button dim and SwiftUI's plain-style press sit near here.
     static let dimmedOpacity: Float = 0.65
-    /// How long a dim fades back.
-    static let dimFade: CFTimeInterval = 0.2
-    /// How long a dim shows at least, so a quick tap still flashes.
-    static let dimHold: CFTimeInterval = 0.1
 
     /// Whether the author left this node's press to the platform: a node
     /// the host presses (a `press` handler, a link's `href` or a custom
@@ -509,50 +538,112 @@ extension NodeView {
         -(pressPaint.lookOpacity ?? ownOpacity) * filterOpacityFactor * (1 - Self.dimmedOpacity)
     }
 
+    /// The node's opacity changed under a dim: the hold and every edge take
+    /// the new depth, on their own clocks.
     func refreshDimOpacity() {
-        guard let fade = layer.animation(forKey: "pressDim")?.copy() as? CABasicAnimation else { return }
-        fade.fromValue = dimOpacityDepth
-        if press.dimmedAt != nil { fade.toValue = fade.fromValue }
-        layer.add(fade, forKey: "pressDim")
+        let depth = dimOpacityDepth
+        for (key, animation) in dimAnimations() {
+            guard let copy = animation.copy() as? CABasicAnimation else { continue }
+            copy.fromValue = key == "pressDim" || key.hasPrefix("pressDim.out.") ? depth : -depth
+            if key == "pressDim" { copy.toValue = depth }
+            layer.add(copy, forKey: key)
+        }
     }
 
-    /// Dim (`down`) or fade back. `instantly` drops it without the fade.
+    /// Dim (`down`) or lift it. `instantly` drops it without moving.
     package func dimPress(_ down: Bool, instantly: Bool = false) {
-        let key = "pressDim"
+        if !down && press.dimmedAt == nil && !press.hasDim { return }
         let now = CACurrentMediaTime()
+        let depth = dimOpacityDepth
         if down {
             guard press.dimmedAt == nil else { return }
             press.dimmedAt = now
-            let delta = dimOpacityDepth
+            press.hasDim = true
+            // A release deferred a frame (item 3) is dropped: the dim shows still.
+            let deferred = dimAnimations().filter { $0.key.hasPrefix("pressDim.out.") && $0.animation.beginTime > layer.convertTime(now, from: nil) }
+            for (key, _) in deferred { layer.removeAnimation(forKey: key) }
             let hold = CABasicAnimation(keyPath: "opacity")
             hold.isAdditive = true
-            hold.fromValue = delta
-            hold.toValue = delta
+            hold.fromValue = depth
+            hold.toValue = depth
             hold.duration = .greatestFiniteMagnitude
             hold.isRemovedOnCompletion = false
             hold.fillMode = .both
-            layer.add(hold, forKey: key)
+            layer.add(hold, forKey: "pressDim")
+            // Under the agent's clock (LLP 1012) the press lands, as UIKit's animations are skipped.
+            if deferred.isEmpty, !ExactEnv.agentFreezes { addDimEdge("pressDim.in.\(now)", from: -depth, at: now) }
             return
         }
-        let at = press.dimmedAt
+        guard let at = press.dimmedAt else {
+            if instantly {
+                for (key, _) in dimAnimations() { layer.removeAnimation(forKey: key) }
+                press.hasDim = false
+            }
+            return
+        }
         press.dimmedAt = nil
-        // Under the agent's clock (LLP 1012) the release lands, as UIKit's
-        // animations are skipped; a view taken for another node or flying
-        // drops a fade still running too.
+        // A view taken for another node or flying, and the agent's clock, drop the dim at once (items 4, 5).
         if instantly || ExactEnv.agentFreezes {
-            if layer.animation(forKey: key) != nil { layer.removeAnimation(forKey: key) }
+            for (key, _) in dimAnimations() { layer.removeAnimation(forKey: key) }
+            press.hasDim = false
             return
         }
-        guard let at, let hold = layer.animation(forKey: key) as? CABasicAnimation, hold.duration == .greatestFiniteMagnitude else { return }
-        let back = CABasicAnimation(keyPath: "opacity")
-        back.isAdditive = true
-        back.fromValue = hold.fromValue
-        back.toValue = 0
-        back.duration = Self.dimFade
-        back.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        back.beginTime = layer.convertTime(max(now, at + Self.dimHold), from: nil)
-        back.fillMode = .backwards
-        layer.add(back, forKey: key)
+        layer.removeAnimation(forKey: "pressDim")
+        // Released before the press was presented: it lands dimmed and lifts a frame later.
+        var begin = now
+        if now - at < PressFeedback.unseen {
+            layer.removeAnimation(forKey: "pressDim.in.\(at)")
+            begin = now + PressFeedback.unseen
+        }
+        addDimEdge("pressDim.out.\(now)", from: depth, at: begin)
+    }
+
+    /// One edge of the dim: UIKit's animation from `from` to nothing, added
+    /// to what shows. Without one (UIKit animates nothing) the edge lands.
+    private func addDimEdge(_ key: String, from: Float, at begin: CFTimeInterval) {
+        guard let edge = PlatformChange.animation() else { return }
+        edge.keyPath = "opacity"
+        edge.isAdditive = true
+        edge.fromValue = from
+        edge.toValue = 0
+        edge.beginTime = layer.convertTime(begin, from: nil)
+        edge.fillMode = .backwards
+        layer.add(edge, forKey: key)
+    }
+
+    /// The dim's hold and edges on the layer, by key.
+    private func dimAnimations() -> [(key: String, animation: CABasicAnimation)] {
+        (layer.animationKeys() ?? []).compactMap { key in
+            guard key.hasPrefix("pressDim"), let animation = layer.animation(forKey: key) as? CABasicAnimation else { return nil }
+            return (key, animation)
+        }
+    }
+}
+
+/// UIKit's animation for a property change it is not told how to time (LLP
+/// 1061 D7 "Timing" item 2): what `UIView.animate` with every timing argument
+/// at its default adds for a detached view's `alpha`, read once and copied
+/// for each use. It follows the SDK the host is built with. While UIKit adds
+/// none (animations are off) the read is not kept, and callers land at once.
+@MainActor
+enum PlatformChange {
+    private static var read: CABasicAnimation?
+
+    static func animation() -> CABasicAnimation? {
+        if read == nil {
+            let probe = UIView()
+            UIView.animate(animations: { probe.alpha = 0 })
+            read = (probe.layer.animationKeys() ?? []).lazy
+                .compactMap { probe.layer.animation(forKey: $0) as? CABasicAnimation }
+                .first { $0.keyPath == "opacity" }
+            probe.layer.removeAllAnimations()
+        }
+        guard let copy = read?.copy() as? CABasicAnimation else { return nil }
+        copy.delegate = nil
+        copy.isRemovedOnCompletion = true
+        copy.byValue = nil
+        copy.timeOffset = 0
+        return copy
     }
 }
 #endif

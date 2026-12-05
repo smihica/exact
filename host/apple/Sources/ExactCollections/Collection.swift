@@ -44,6 +44,18 @@ package struct CollectionFacts: Equatable {
     /// owner thread (LLP 1072 §5): build only, off main; then retire only.
     /// `glimpse`: `limit` bounds the rows of what shows it builds too.
     /// `reading`: flag bits 5 to 7 (`Reading`).
+    /// Flag bit 9, a deep window (the runner's `CollectionFill::deep`): on
+    /// the Mac a list keeps two viewports of rows each side, since a grid's
+    /// rows are costly to build at a trackpad's turn and a desktop keeps
+    /// them cheaply.
+    #if os(macOS)
+    static let deep = true
+    #else
+    static let deep = false
+    #endif
+    /// The ports past what shows a deep window keeps its rows at rest (the
+    /// runner's `far_viewports`); none for a window that is not deep.
+    static var reach: Double? { deep ? 3 : nil }
     func encode(view: UInt32, revision: UInt64, sequence: UInt64, velocity: Double = 0, limit: UInt32? = nil, ancestorMoving: Bool = false, createOnly: Bool = false, noBuild: Bool = false, glimpse: Bool = false, reading: Reading = Reading()) -> Data {
         #if DEBUG
         Self.encodedReports += 1
@@ -63,7 +75,8 @@ package struct CollectionFacts: Equatable {
             integer(focus ?? 0); integer(interaction ?? 0)
             integer((velocity.isFinite ? velocity : 0).bitPattern); integer(limit.map { Swift.min($0, UInt32.max - 1) } ?? UInt32.max)
             integer(UInt32(ancestorMoving ? 1 : 0) | UInt32(createOnly ? 2 : 0) | UInt32(noBuild ? 4 : 0) | UInt32(glimpse ? 16 : 0)
-                | UInt32(reading.scrolling ? 32 : 0) | UInt32(reading.gesture ? 64 : 0) | UInt32(reading.animating ? 128 : 0))
+                | UInt32(reading.scrolling ? 32 : 0) | UInt32(reading.gesture ? 64 : 0) | UInt32(reading.animating ? 128 : 0)
+                | UInt32(Self.deep ? 512 : 0))
             integer(UInt32(measurements.count))
             for row in measurements { integer(row.view); integer(row.epoch); integer(row.size.bitPattern) }
         }
@@ -76,10 +89,14 @@ struct CollectionCursor {
     private var correctedRevision: UInt64?
     mutating func advance() { if sequence < UInt64.max { sequence += 1 } }
     /// The sequence of the last move that was not the reader's travel (an
-    /// authored offset, a port resize): a relative correction from before
+    /// authored offset, a cross-size change): a relative correction from before
     /// it is stale, as an absolute one is.
     private(set) var jumpedAt: UInt64 = 0
     mutating func jump() { advance(); jumpedAt = sequence }
+    /// A port resize advances the sequence (stale absolute corrections are
+    /// rejected) but invalidates in-flight relative row-measurement shifts only
+    /// when the cross size changed (LLP 1010 §6.5).
+    mutating func resize(crossChanged: Bool) { advance(); if crossChanged { jumpedAt = sequence } }
     /// `authored`: the correction is a `scrollIntoView`'s, which applies whatever the reader scrolled since.
     mutating func takeCorrection(revision: UInt64, sequence: UInt64, authored: Bool = false) -> Bool {
         guard authored || sequence == self.sequence, correctedRevision.map({ revision > $0 }) ?? true else { return false }
@@ -149,9 +166,7 @@ final class CollectionHost: ListHosting {
         /// A report the runner turned away (a revision it had moved past) carried measurements its newer snapshot
         /// doesn't acknowledge: they're owed again, whether or not the port moves (`update`).
         var owed = false
-        #if os(iOS) || os(tvOS)
         var travelled = false
-        #endif
         var port: [Double]?
         /// The offset when the batch began: where the reader is. Rows that
         /// leave above a deep offset shrink the document first, and the
@@ -165,6 +180,9 @@ final class CollectionHost: ListHosting {
         /// the list's axis when the batch began, relative to the port: a
         /// batch that moves them rides from there (`rideBatch`).
         var batchRows: [UInt32: CGFloat] = [:]
+        /// Of those, the ones that showed in the port when the batch began: a batch rides only from one of them still
+        /// in the list (`ridesFrom`), and the rows it mounts move as the nearest of them does (`rideBatch`).
+        var batchShown: Set<UInt32> = []
         #endif
         /// What the platform covers of the port at its start and end, as the runner was last told.
         var covered: [Double] = [0, 0]
@@ -182,6 +200,10 @@ final class CollectionHost: ListHosting {
         /// (a wheel's notch, a key), and whether a check of its end is due.
         var movedAt = -Double.infinity
         var quietDue = false
+        /// Whether a batch touched this list's rows since the last verified
+        /// measurement pass, or any row measurement remains unacknowledged.
+        var rowsChanged = true
+        var rowsUnacknowledged = false
         #endif
         /// The request's corrections are the app's: the reader has made no
         /// gesture since it was made (the web glue's `authored`).
@@ -238,6 +260,9 @@ final class CollectionHost: ListHosting {
     /// contact began: a `began` after a `mayBegin` is the same contact.
     var wheelPhase: UInt = 0 // `NSEvent.Phase`'s raw value
     var contactAt: TimeInterval = 0
+    /// Whether this presenter's viewport has been attached to an `NSWindow`:
+    /// once windowed, a detached viewport or list is off-window, not headless.
+    var hadWindow = false
     #endif
     /// LLP 1050.000's fill. A platform with a pump reports each moving
     /// collection's velocity (nil at rest) and builds `fillPending` in slices;
@@ -274,7 +299,11 @@ final class CollectionHost: ListHosting {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, let entry = entries[id], entry.quietDue else { return }
             let left = entry.movedAt + Self.quiet - ProcessInfo.processInfo.systemUptime
-            if left > 0 { checkQuiet(id, after: left) } else { entry.quietDue = false; changed(id) }
+            if left > 0 { checkQuiet(id, after: left) } else {
+                entry.quietDue = false
+                if let scroll = presenter?.views[id]?.scroll, KnobDrag.of(scroll)?.live != true { rested(id) }
+                changed(id)
+            }
         }
     }
     #endif
@@ -288,6 +317,8 @@ final class CollectionHost: ListHosting {
     /// scroll sequence past the corrections still to come: a message sent
     /// while the port's own follow ran was never followed.
     var animating = Set<UInt32>()
+    /// Reverse index mapping mounted row view ID -> owning collection list view ID.
+    var rowOwner: [UInt32: UInt32] = [:]
     /// Where each running animation is headed, and a later target taken
     /// when it lands (a correction, or a relative shift, that arrived
     /// while it ran).
@@ -324,10 +355,10 @@ final class CollectionHost: ListHosting {
         startOwed.remove(view); pendingSerial[view] = nil; pendingToken[view] = nil
         #if os(iOS) || os(tvOS)
         offsetDrivers.removeValue(forKey: view)?.cancel()
-        presenter?.forgetTravel(view)
         #else
         haltClip(view)
         #endif
+        presenter?.forgetTravel(view)
         animating.remove(view)
         animationTargets[view] = nil; owedTargets[view] = nil; animationSerial[view] = nil
         animationMoved.remove(view)
@@ -350,12 +381,14 @@ final class CollectionHost: ListHosting {
                 guard let self, self.animationSerial[view] == serial, self.animating.remove(view) != nil else { return }
                 self.animationTargets[view] = nil; self.animationSerial[view] = nil
                 self.landAnimation(view)
+                self.presenter?.views[view]?.finishPendingSnap()
                 self.dirty.insert(view)
                 self.schedule()
             }
             return
         }
         stopAnimation(view)
+        if !dragging { presenter?.views[view]?.finishPendingSnap() }
         dirty.insert(view)
         schedule()
     }
@@ -371,7 +404,17 @@ final class CollectionHost: ListHosting {
     /// Lists whose last report was a glimpse: the rest of what shows is
     /// built in the frames that follow, a glimpse at a time.
     private(set) var glimpses = Set<UInt32>()
-    private var glimpsing = Set<UInt32>()
+    private struct GlimpseBudget {
+        var start: UInt64
+        var limit: UInt32
+        var passes = 0
+        var deadline: TimeInterval
+    }
+    private var glimpseBudgets: [UInt32: GlimpseBudget] = [:]
+    private func glimpseDeadline(for view: UInt32, from started: TimeInterval) -> TimeInterval {
+        let refresh = max(1.0 / 120, ((presenter?.leadTime(view) ?? (1.0 / 30)) - (fillLatency[view] ?? 0)) / 2)
+        return started + refresh * 0.6
+    }
     /// After a report that built what shows inside the scroll callback: the
     /// platform paints what those rows show before the frame commits.
     var rescued: (() -> Void)?
@@ -414,15 +457,26 @@ final class CollectionHost: ListHosting {
         generation += 1; queued = false; batchDepth = 0; correcting = false
         stopTracking?(); stopTracking = nil
         // A list's animation goes with it, stopped where the port is (LLP 1070.000 §2.5).
-        for view in animating { stopAnimation(view) }
-        entries.removeAll(); dirty.removeAll(); interaction = nil; contactEvent = nil
-        fillPending.removeAll(); sliceLimits.removeAll(); glimpses.removeAll(); glimpsing.removeAll()
-        building = nil; retireOwed.removeAll(); fillLimits.removeAll(); fillSent.removeAll()
+        #if os(iOS) || os(tvOS)
+        let stopIDs = Set(animating).union(startOwed).union(offsetDrivers.keys)
+        #else
+        let stopIDs = Set(animating).union(startOwed)
+        #endif
+        for view in stopIDs { stopAnimation(view) }
+        animationTargets.removeAll(); owedTargets.removeAll(); startOwed.removeAll()
+        pendingSerial.removeAll(); pendingToken.removeAll(); animationSerial.removeAll(); animationMoved.removeAll()
+        entries.removeAll(); rowOwner.removeAll(); dirty.removeAll(); interaction = nil; contactEvent = nil
+        fillPending.removeAll(); sliceLimits.removeAll(); glimpses.removeAll(); glimpseBudgets.removeAll()
+        building = nil; retireOwed.removeAll(); fillLimits.removeAll(); fillSent.removeAll(); fillLatency.removeAll()
         budget = CollectionTurnBudget(); rescuing.removeAll()
         refreshPins = false; lastVisited = 0
         resting.removeAll()
         #if os(iOS) || os(tvOS)
+        offsetDrivers.values.forEach { $0.cancel() }; offsetDrivers.removeAll()
+        batchLeaving.removeAll(); rideOwed.removeAll(); riding.removeAll()
         focusFound = nil
+        #else
+        hadWindow = false
         #endif
     }
     func beginBatch(_ batch: Batch) {
@@ -434,9 +488,9 @@ final class CollectionHost: ListHosting {
             batchLeaving = presenter.map { Set($0.leaving.keys) } ?? []
             #endif
             for (view, entry) in entries {
-                entry.batchInsets = portInsets(view); entry.batchStart = batchOffset(view)
+                entry.batchInsets = batchPortInsets(view); entry.batchStart = batchOffset(view)
                 #if os(iOS) || os(tvOS)
-                entry.batchRows = rowStarts(view)
+                (entry.batchRows, entry.batchShown) = rowsAtBegin(view)
                 #endif
             }
         }
@@ -444,6 +498,8 @@ final class CollectionHost: ListHosting {
         #if os(iOS) || os(tvOS)
         rideOwed.formUnion(batch.rides)
         invalidateRecords(batch)
+        #else
+        invalidateMacRows(batch)
         #endif
         for op in batch.ops where op.op == .collections {
             guard let snapshots = op.collections else { continue }
@@ -455,6 +511,7 @@ final class CollectionHost: ListHosting {
             resting.formIntersection(live)
             fillPending.formIntersection(live)
             glimpses.formIntersection(live)
+            glimpseBudgets = glimpseBudgets.filter { live.contains($0.key) }
             for snapshot in snapshots {
                 if let entry = entries[snapshot.view] {
                     if snapshot.revision >= entry.snapshot.revision {
@@ -482,6 +539,7 @@ final class CollectionHost: ListHosting {
                         #if os(macOS)
                         let prior = Set(entry.snapshot.rows.map(\.view))
                         for row in snapshot.rows where !prior.contains(row.view) { entry.rowsAdded += 1 }
+                        entry.rowsChanged = true
                         #endif
                         // A gesture counts against the request it began after: a new one starts with none.
                         // A request that ends or is replaced takes its animation with it, stopped where the
@@ -507,6 +565,7 @@ final class CollectionHost: ListHosting {
                 #endif
             }
             if !fillPending.isEmpty { requestFill?() }
+            syncRowOwners()
         }
         if !entries.isEmpty, stopTracking == nil { startTracking() }
         if entries.isEmpty { stopTracking?(); stopTracking = nil; interaction = nil }
@@ -519,27 +578,55 @@ final class CollectionHost: ListHosting {
         // clamp against this coherent extent and suppress correction notifications.
         for (view, entry) in entries {
             guard let port = geometry(view) else { continue }
+            #if os(iOS) || os(tvOS)
+            // The port's new geometry keeps a list's end before any correction lands (`ScrollView.settlePort`)
+            let held = presenter?.views[view]?.scroll as? ScrollView
+            correcting = true
+            held?.settlePort()
+            correcting = false
+            let keptEnd = held?.restsAtEnd == true
+            #else
+            let keptEnd = false
+            #endif
             // The rows move once, after the outermost batch has placed them all
             #if os(iOS) || os(tvOS)
-            if batchDepth == 1, removes(view, began: batchLeaving) || rideOwed.contains(view) { riding.insert(view) }
+            // (A row's exit rides only a list that has settled, as a commit's does, and either only from a row
+            // the batch began with shown that is still there, mounted or leaving: rows that all came new, or
+            // replaced every row, have no place to ride from. LLP 1010 §6.12.)
+            if batchDepth == 1, ridesFrom(entry, in: view), entry.snapshot.live && removes(view, began: batchLeaving) || rideOwed.contains(view) { riding.insert(view) }
             #endif
             let dimensions = [port.portCross, port.portMain, port.cross]
             let planned = entry.cursor.sequence, jumped = entry.cursor.jumpedAt
-            if let previous = entry.port, previous != dimensions { entry.cursor.jump() }
+            if let previous = entry.port, previous != dimensions { entry.cursor.resize(crossChanged: previous[2] != dimensions[2]) }
             entry.port = dimensions
             // The port went under the bar or came out from under it (LLP
             // 1116.000 D1.3): the platform's clamp to the new frame and its
             // compensation for the new inset are not the reader moving, and
             // together they put an opened transcript's end an inset short.
             // Where the port starts stays (CSS's scrollTop), before any
-            // correction lands.
-            if let start = entry.batchStart, let insets = entry.batchInsets, insets != portInsets(view) {
+            // correction lands; a list resting at its end keeps its end.
+            if !keptEnd, let start = entry.batchStart, let insets = entry.batchInsets, let nowInsets = batchPortInsets(view), insets != nowInsets {
                 correcting = true
                 keepStart(view, at: start)
                 correcting = false
             }
             entry.batchInsets = nil
-            if let correction = entry.snapshot.correction, correction.from != nil {
+            // While a `scroll-start="end"` list is still opening, unmeasured rows
+            // taller than the estimate make the laid-out content taller than the
+            // runner's estimated extent (both at bootstrap and as overscan rows
+            // mount above the port). Pin to the laid-out end so Frame 1 and every
+            // opening frame keep the newest row at the bottom (#2286).
+            let openingAtEnd = entry.snapshot.atEnd && !entry.snapshot.underWay
+                && (entry.snapshot.count > 0 || !entry.snapshot.fixed.isEmpty)
+            if openingAtEnd {
+                if let correction = entry.snapshot.correction, correction.from == nil {
+                    _ = entry.cursor.takeCorrection(revision: entry.snapshot.revision,
+                        sequence: correction.sequence == planned ? entry.cursor.sequence : correction.sequence, authored: entry.authored)
+                }
+                correcting = true
+                correct(view, top: entry.snapshot.extent, extent: entry.snapshot.extent, smooth: false, authored: entry.authored, toEnd: true)
+                correcting = false
+            } else if let correction = entry.snapshot.correction, correction.from != nil {
                 // Rows before the anchor changed size in this batch: the
                 // offset moves with them before this frame displays, even
                 // under a pan or a fling, which go on from there. A port this
@@ -562,16 +649,18 @@ final class CollectionHost: ListHosting {
                 correcting = true
                 #if os(iOS) || os(tvOS)
                 // A list riding the batch takes its new place at once: its rows move from where they showed
-                correct(view, top: correction.offset, extent: entry.snapshot.extent, smooth: correction.smooth && !riding.contains(view), authored: entry.authored)
+                correct(view, top: correction.offset, extent: entry.snapshot.extent, smooth: correction.smooth && !riding.contains(view), authored: entry.authored, toEnd: correction.toEnd)
                 #else
-                correct(view, top: correction.offset, extent: entry.snapshot.extent, smooth: correction.smooth, authored: entry.authored)
+                correct(view, top: correction.offset, extent: entry.snapshot.extent, smooth: correction.smooth, authored: entry.authored, toEnd: correction.toEnd)
                 #endif
                 correcting = false
             }
             #if os(iOS) || os(tvOS)
             if batchDepth == 1, riding.remove(view) != nil { rideBatch(view) }
+            // The corrections landed under the geometry just kept: where the port rests now says whether it is at its end
+            if !animating.contains(view) { held?.judgeEnd(settledNow: true) }
             #endif
-            entry.batchStart = nil
+            if batchDepth == 1 { entry.batchStart = nil }
             dirty.insert(view)
         }
         #if os(iOS) || os(tvOS)
@@ -587,11 +676,20 @@ final class CollectionHost: ListHosting {
     /// runner discards a report whose pin is outside its rows, and the window
     /// would stop following the scroll. Native container views may sit
     /// between nodes.
+    private func syncRowOwners() {
+        rowOwner.removeAll(keepingCapacity: true)
+        for (listID, entry) in entries {
+            for row in entry.snapshot.rows {
+                rowOwner[row.view] = listID
+            }
+        }
+    }
+
     package func owningCollection(_ descendant: UInt32?) -> UInt32? {
-        guard let descendant, let node = presenter?.views[descendant] else { return nil }
+        guard let descendant, !rowOwner.isEmpty, let node = presenter?.views[descendant] else { return nil }
         func owner(_ node: NodeView) -> UInt32? {
             guard presenter?.views[node.id] === node else { return nil }
-            return entries.first { $0.value.snapshot.rows.contains { $0.view == node.id } }?.key
+            return rowOwner[node.id]
         }
         if let id = owner(node) { return id }
         var parent = node.superview
@@ -624,7 +722,7 @@ final class CollectionHost: ListHosting {
         #if os(macOS)
         if travel { readerMoved(view) }
         #endif
-        if travel { entry.cursor.advance() } else { entry.cursor.jump() }
+        if travel { entry.cursor.advance() } else { entry.cursor.jump(); entry.owed = true }
         dirty.insert(view)
         schedule()
     }
@@ -652,29 +750,41 @@ final class CollectionHost: ListHosting {
             view = current.superview
         }
     }
-    #if os(iOS) || os(tvOS)
     private func quiet(_ id: UInt32, facts: CollectionFacts, ignoringDirty: Bool = false, requiringLead: Bool = true) -> Bool {
         guard let entry = entries[id], let previous = entry.lastFacts, let window = entry.snapshot.window,
               (facts.portMain, facts.portCross, facts.cross, facts.paddingStart, facts.paddingEnd)
                 == (previous.portMain, previous.portCross, previous.cross, previous.paddingStart, previous.paddingEnd),
               !ExactEnv.agentFreezes, !resting.contains(id),
               ignoringDirty || !dirty.contains(id),
-              sliceLimits[id] == nil, !refreshPins, !entry.owed, !entry.gesture,
+              sliceLimits[id] == nil, glimpseBudgets[id] == nil, !refreshPins, !entry.owed, !entry.gesture,
               entry.travelled || !entry.snapshot.pending,
-              !animating.contains(id), !ancestorMoving(id), !entry.records.changed,
-              entry.records.unacknowledged.isEmpty, covered(id) == entry.covered else { return false }
+              !animating.contains(id), !ancestorMoving(id),
+              // A changed reading owes a report: the landing of a smooth correction tells the runner the port is at rest
+              entry.lastReading == Reading(scrolling: readerScrolling(id), gesture: entry.gesture, animating: false) else { return false }
+        #if os(iOS) || os(tvOS)
+        guard !entry.records.changed, entry.records.unacknowledged.isEmpty, covered(id) == entry.covered else { return false }
         let focus = focusFound ?? focusedView()
         focusFound = focus
+        #else
+        guard isAttached(id) else { return false }
+        refreshMacRows(id)
+        guard !entry.rowsChanged, !entry.rowsUnacknowledged else { return false }
+        let focus = focusedView()
+        #endif
         guard (owningCollection(focus) == id ? focus : nil) == previous.focus,
               (owningCollection(interaction) == id ? interaction : nil) == previous.interaction else { return false }
         let speed = motion?(id) ?? 0
         let ahead = speed * (presenter?.leadTime(id) ?? 0)
         let top = max(0, facts.offset), end = min(entry.snapshot.extent, top + facts.portMain)
+        // Stay quiet only while rows cover the scroll view's bounds and the lead past them: the built run is measured in
+        // the runner's port, which leaves out the insets the list does not draw through, such as a home indicator's,
+        // and content shows there
         guard !requiringLead || (max(0, top + min(0, ahead)) >= window.built[0]
-              && min(entry.snapshot.extent, end + max(0, ahead)) <= window.built[1]),
+              && min(entry.snapshot.extent, end + max(0, ahead)) <= window.built[1]
+              && covers(id, ahead: CGFloat(ahead))),
               !window.owesReveal(offset: top, port: facts.portMain, extent: entry.snapshot.extent),
               !window.owesEdge(offset: top, port: facts.portMain, velocity: speed),
-              !window.owesRetirement(offset: top, port: facts.portMain, moving: entry.travelled)
+              !window.owesRetirement(offset: top, port: facts.portMain, moving: entry.travelled, reach: CollectionFacts.reach)
         else { return false }
         // A reversal can bring an owed retirement back inside its band.
         retireOwed[id] = nil
@@ -691,7 +801,6 @@ final class CollectionHost: ListHosting {
         dirty.insert(id)
         requestFill?()
     }
-    #endif
     /// Record the reader's move before draining corrections planned on an older frame.
     func advanceScrollSequence(_ view: UInt32) {
         guard let entry = entries[view], !correcting, batchDepth == 0, !animating.contains(view) else { return }
@@ -713,7 +822,6 @@ final class CollectionHost: ListHosting {
         }
         #endif
         if user && !sequenceAdvanced { advanceScrollSequence(view) }
-        #if os(iOS) || os(tvOS)
         if user && batchDepth == 0 {
             entry.travelled = true
             if let facts = geometry(view) {
@@ -734,13 +842,12 @@ final class CollectionHost: ListHosting {
                         rescuing.remove(view)
                         return
                     }
-                    if window.owesRetirement(offset: facts.offset, port: facts.portMain, moving: entry.travelled) {
+                    if window.owesRetirement(offset: facts.offset, port: facts.portMain, moving: entry.travelled, reach: CollectionFacts.reach) {
                         retireOwed[view] = 0
                     }
                 }
             }
         }
-        #endif
         dirty.insert(view)
         guard batchDepth == 0 else { return }
         if !user { schedule(); return }
@@ -755,19 +862,28 @@ final class CollectionHost: ListHosting {
             // What shows is owed by estimated heights; two more rows cover
             // a port the estimates overstate (a jump into unmeasured rows).
             let bounded = glimpse?(view)
-            if let bounded { sliceLimits[view] = bounded; glimpsing.insert(view) } else if motion != nil { sliceLimits[view] = 2 }
+            if bounded == nil, motion != nil { sliceLimits[view] = 2 }
             lastVisited = view &- 1
             // What shows cannot wait for a slice in flight (T7): land it,
             // then report from the geometry that shows now.
             if filling?() == true { drain?() }
             let before = entry.rowsAdded, started = ProcessInfo.processInfo.systemUptime
+            if let bounded {
+                glimpseBudgets[view] = GlimpseBudget(start: before, limit: bounded, deadline: glimpseDeadline(for: view, from: started))
+            }
             rescuing.insert(view)
             flushIfNeeded()
             rescuing.remove(view)
             sliceLimits[view] = nil
+            glimpseBudgets[view] = nil
+            let created = entries[view]?.added(since: before) ?? 0
             if bounded != nil {
-                glimpsing.remove(view)
-                glimpsed?(view, ProcessInfo.processInfo.systemUptime - started, entries[view]?.added(since: before) ?? 0)
+                if covers(view) { glimpses.remove(view) }
+                glimpsed?(view, ProcessInfo.processInfo.systemUptime - started, created)
+            } else if motion != nil, created > 0 {
+                // Seed glimpse row cost from real synchronous rescues so the
+                // first glimpse sizes itself instead of guessing two rows.
+                glimpsed?(view, ProcessInfo.processInfo.systemUptime - started, created)
             }
             if motion != nil { rescued?() }
         }
@@ -791,17 +907,22 @@ final class CollectionHost: ListHosting {
         }
         fillPending.remove(view)
         guard let entry = entries[view], batchDepth == 0 else { return 0 }
-        let before = entry.rowsAdded
+        let before = entry.rowsAdded, started = ProcessInfo.processInfo.systemUptime
         budget.nextTurn()
         dirty.insert(view)
-        sliceLimits[view] = limit
         // The slice's own list first: the round-robin would visit it last.
         lastVisited = view &- 1
-        if glimpse { glimpsing.insert(view) } else if onFill != nil { building = (view, limit) }
+        if glimpse {
+            glimpseBudgets[view] = GlimpseBudget(start: before, limit: limit, deadline: glimpseDeadline(for: view, from: started))
+        } else {
+            sliceLimits[view] = limit
+            if onFill != nil { building = (view, limit) }
+        }
         flushIfNeeded()
         building = nil
-        glimpsing.remove(view)
+        glimpseBudgets[view] = nil
         sliceLimits[view] = nil
+        if glimpse, covers(view) { glimpses.remove(view) }
         return entries[view]?.added(since: before) ?? 0
     }
     /// A landed build may leave rows past the retirement bound or an edge
@@ -810,7 +931,6 @@ final class CollectionHost: ListHosting {
         if let sent = fillSent.removeValue(forKey: view) { fillLatency[view] = now - sent }
         defer { if !dirty.isEmpty { schedule() } }
         guard let limit = fillLimits.removeValue(forKey: view), entries[view] != nil else { return }
-        #if os(iOS) || os(tvOS)
         let facts = geometry(view)
         if let entry = entries[view], let facts {
             // Travel while this build was unpublished named the old
@@ -828,9 +948,6 @@ final class CollectionHost: ListHosting {
             return
         }
         retireOwed[view] = entries[view]?.travelled != true || entries[view]?.snapshot.window == nil ? limit : 0
-        #else
-        retireOwed[view] = limit
-        #endif
         // The pump's next frame: the slice's apply and its retirement are
         // two frames' work, not one (LLP 1072 §5).
         fillPending.insert(view)
@@ -858,10 +975,8 @@ final class CollectionHost: ListHosting {
     /// or moves them, as a turn of the main queue would do between a
     /// reader's frames. Bounded.
     func settle() {
-        #if os(iOS) || os(tvOS)
         for (id, entry) in entries where entry.travelled { rested(id) }
         for id in resting { sliceLimits[id] = UInt32.max - 1; dirty.insert(id) }
-        #endif
         for _ in 0..<8 {
             guard !dirty.isEmpty, batchDepth == 0 else { return }
             budget.nextTurn()
@@ -875,23 +990,27 @@ final class CollectionHost: ListHosting {
         dirty.formUnion(entries.keys)
         schedule()
     }
-    func pinsChanged() {
+    func pinsChanged() { pinsChanged(recheckResponder: true) }
+    private func pinsChanged(recheckResponder: Bool) {
         #if os(iOS) || os(tvOS)
         focusFound = nil
         #endif
         guard !entries.isEmpty else { return }
         dirty.formUnion(entries.keys)
-        // Responder callbacks may precede AppKit/UIKit committing the new
-        // first responder. Recheck once after that native event completes.
-        refreshPins = true
-        schedule()
+        if recheckResponder {
+            // Responder callbacks may precede AppKit/UIKit committing the new
+            // first responder. Recheck once after that native event completes.
+            refreshPins = true
+            schedule()
+        }
         if batchDepth == 0 { flushIfNeeded() }
+        if !dirty.isEmpty { schedule() }
     }
     func pointer(_ view: UInt32?) {
         gestureContact = nil
         contactSequence &+= 1
         interaction = view
-        pinsChanged()
+        pinsChanged(recheckResponder: false)
     }
     package func holdPointer(_ view: UInt32) -> UInt64 {
         pointer(view)
@@ -913,21 +1032,26 @@ final class CollectionHost: ListHosting {
 
     func flushIfNeeded() {
         guard batchDepth == 0, onFeedback != nil, !dirty.isEmpty, filling?() != true else { return }
-        #if os(iOS) || os(tvOS)
         // A queued measurement turn can precede the rest slice. Leave its
         // forced report to the pump, which supplies the retirement limit.
-        for id in dirty where resting.contains(id) && sliceLimits[id] == nil && retireOwed[id] == nil {
-            dirty.remove(id)
-            fillPending.insert(id)
-            requestFill?()
+        if motion != nil {
+            for id in dirty where resting.contains(id) && sliceLimits[id] == nil && retireOwed[id] == nil {
+                dirty.remove(id)
+                fillPending.insert(id)
+                requestFill?()
+            }
         }
         for id in dirty {
             if let facts = geometry(id), quiet(id, facts: facts, ignoringDirty: true) {
+                if let entry = entries[id],
+                   facts.offset != entry.lastFacts?.offset || entry.cursor.sequence != entry.lastSequence {
+                    presenter?.session?.runtime.noteCollectionScroll(id, revision: entry.snapshot.revision,
+                        sequence: entry.cursor.sequence, offset: facts.offset)
+                }
                 dirty.remove(id)
                 fillPending.remove(id)
             }
         }
-        #endif
         if !dirty.isEmpty { flush() }
     }
 
@@ -948,6 +1072,7 @@ final class CollectionHost: ListHosting {
         // Lists whose fixed sizes the kernel could not answer this flush:
         // they retry on the next turn, not again in this loop.
         var unmeasured = Set<UInt32>()
+        var rescueUncovered: [UInt32: Int] = [:]
         defer { dirty.formUnion(unmeasured) }
         while !dirty.isEmpty {
             // A fill holds every report until it lands (T4).
@@ -984,7 +1109,12 @@ final class CollectionHost: ListHosting {
             // Cached geometry permits a hidden previous owner to release its
             // pin. Measurements below still come only from visible live rows.
             var reported = false
-            let visibleFacts = geometry(id)
+            // A list out of its window reports cached geometry, as a hidden one does (`geometry`)
+            #if os(iOS) || os(tvOS)
+            let visibleFacts = presenter?.views[id]?.window == nil ? nil : geometry(id)
+            #else
+            let visibleFacts = isAttached(id) ? geometry(id) : nil
+            #endif
             if let entry = entries[id], var facts = visibleFacts ?? entry.lastFacts {
                 facts.focus = focusOwner == id ? focus : nil
                 facts.interaction = interactionOwner == id ? interaction : nil
@@ -1031,37 +1161,96 @@ final class CollectionHost: ListHosting {
                 #else
                 let defaultLimit: UInt32? = motion != nil && (entry.lastFacts == nil || velocity != nil || entry.snapshot.pending) ? 0 : nil
                 #endif
-                let limit: UInt32? = retireLimit ?? sliceLimits.removeValue(forKey: id)
-                    ?? defaultLimit
+                let activeGlimpse = retireLimit == nil ? glimpseBudgets[id] : nil
+                let limit: UInt32?
+                var glimpseDone = false
+                if let activeGlimpse {
+                    _ = sliceLimits.removeValue(forKey: id)
+                    let added = UInt32(clamping: entry.added(since: activeGlimpse.start))
+                    let remaining = activeGlimpse.limit > added ? activeGlimpse.limit - added : 0
+                    let continueGlimpse = activeGlimpse.passes == 0
+                        || (remaining > 0 && activeGlimpse.passes < 4 && !covers(id) && ProcessInfo.processInfo.systemUptime < activeGlimpse.deadline)
+                    if !continueGlimpse {
+                        glimpseDone = true
+                        limit = 0
+                    } else {
+                        limit = remaining
+                    }
+                } else {
+                    limit = retireLimit ?? sliceLimits.removeValue(forKey: id) ?? defaultLimit
+                }
                 let further = limit.map { $0 > 0 && $0 > (entry.lastLimit ?? .max) } ?? false
                 // Off main only when the report keeps the port, the width and
                 // the pins: a report that changes them may retire (§5).
                 let same = entry.lastFacts.map { ($0.portMain, $0.portCross, $0.cross, $0.focus, $0.interaction)
                     == (facts.portMain, facts.portCross, facts.cross, facts.focus, facts.interaction) } ?? false
-                let glimpse = glimpsing.contains(id) && retireLimit == nil && limit != nil
+                // While a list remains an uncovered glimpse, a measurement- or
+                // pin-only report (`limit == 0`) must stay `glimpse: true` so
+                // it acknowledges measurements without synchronously building
+                // the rest of the viewport on the next turn.
+                let keepGlimpse = activeGlimpse == nil && retireLimit == nil && limit == 0
+                    && glimpses.contains(id) && !covers(id)
+                let glimpse = (activeGlimpse != nil && limit != nil) || keepGlimpse
                 let offMain = building?.view == id && same && retireLimit == nil && !glimpse ? building : nil
-                let reading = Reading(scrolling: readerScrolling(id), gesture: entry.gesture, animating: animating.contains(id))
+                // A report from cached geometry (the list hidden or out of its window) is not one of a port at rest: the runner settles and
+                // opens on none, and the first visible report, its reading changed, is sent
+                let reading = Reading(scrolling: readerScrolling(id), gesture: entry.gesture, animating: animating.contains(id) || visibleFacts == nil)
                 // What the bars cover goes to the runner with a report, so a change of it alone owes one
                 #if os(iOS) || os(tvOS)
                 let coveredMoved = covered(id) != entry.covered
                 #else
                 let coveredMoved = false
                 #endif
-                if entry.lastFacts != facts || entry.lastSequence != entry.cursor.sequence || entry.lastReading != reading
-                    || (entry.snapshot.pending && limit != 0) || further || retireLimit != nil || entry.owed || atRest || coveredMoved {
-                    var report = facts
-                    // A sent report may be rejected atomically. Only the
-                    // runner's measured snapshot acknowledges a height;
-                    // invalidated or unacknowledged sizes are sent again.
-                    if let previous = entry.lastFacts, previous.cross == facts.cross {
-                        #if os(iOS) || os(tvOS)
-                        report.measurements = visibleFacts == nil ? [] : entry.records.eligibleUnacknowledged
-                        if !fixedSizes.isEmpty { report.measurements += fixedSizes }
-                        #else
-                        let known = Dictionary(entry.snapshot.rows.map { ($0.view, $0) }, uniquingKeysWith: { a, _ in a })
-                        report.measurements.removeAll { m in known[m.view].map { Self.acknowledges($0, m) } ?? false }
-                        #endif
+                #if os(macOS)
+                refreshMacRows(id)
+                #endif
+                var report = facts
+                // A sent report may be rejected atomically. Only the
+                // runner's measured snapshot acknowledges a height;
+                // invalidated or unacknowledged sizes are sent again.
+                if let previous = entry.lastFacts, previous.cross == facts.cross {
+                    #if os(iOS) || os(tvOS)
+                    report.measurements = visibleFacts == nil ? [] : entry.records.eligibleUnacknowledged
+                    if !fixedSizes.isEmpty { report.measurements += fixedSizes }
+                    #else
+                    let known = Dictionary(entry.snapshot.rows.map { ($0.view, $0) }, uniquingKeysWith: { a, _ in a })
+                    report.measurements.removeAll { m in known[m.view].map { Self.acknowledges($0, m) } ?? false }
+                    #endif
+                }
+                let factsChanged: Bool
+                if let previous = entry.lastFacts {
+                    if rescuing.contains(id) || activeGlimpse != nil {
+                        factsChanged = previous.offset != facts.offset
+                            || previous.portMain != facts.portMain
+                            || previous.portCross != facts.portCross
+                            || previous.cross != facts.cross
+                            || previous.paddingStart != facts.paddingStart
+                            || previous.paddingEnd != facts.paddingEnd
+                            || previous.focus != facts.focus
+                            || previous.interaction != facts.interaction
+                            || report.measurements.contains { !previous.measurements.contains($0) }
+                    } else {
+                        factsChanged = previous != facts
                     }
+                } else {
+                    factsChanged = true
+                }
+                let needsReport = factsChanged || entry.lastSequence != entry.cursor.sequence || entry.lastReading != reading
+                    || (entry.snapshot.pending && limit != 0) || further || retireLimit != nil || entry.owed || atRest || coveredMoved
+                let retryUncovered = !needsReport && rescuing.contains(id) && !glimpseDone
+                    && entry.snapshot.count > 0 && !covers(id) && (rescueUncovered[id] ?? 0) < 3
+                if needsReport || retryUncovered {
+                    if glimpseDone, priority != 0, retireLimit == nil, !atRest {
+                        // A glimpse that finished its row budget or already
+                        // covers the port builds nothing on a follow-up pass:
+                        // defer any unacknowledged measurement report off the
+                        // scroll callback to the next turn.
+                        unmeasured.insert(id)
+                        free -= 1
+                        budget.end(reported: free < 0)
+                        continue
+                    }
+                    if retryUncovered { rescueUncovered[id, default: 0] += 1 }
                     entry.lastFacts = facts
                     entry.lastReading = reading
                     entry.owed = false
@@ -1083,6 +1272,7 @@ final class CollectionHost: ListHosting {
                         budget.end()
                         return
                     }
+                    if activeGlimpse != nil { glimpseBudgets[id]?.passes += 1 }
                     if glimpse { glimpses.insert(id) } else { glimpses.remove(id) }
                     onFeedback(report.encode(view: id, revision: entry.snapshot.revision, sequence: entry.cursor.sequence,
                         velocity: velocity ?? 0, limit: limit, ancestorMoving: ancestorMoving, noBuild: retireLimit != nil, glimpse: glimpse,

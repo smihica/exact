@@ -58,8 +58,11 @@ pub enum PlayedCurve {
 impl Engine {
     /// Whether the host plays the transition on `property` of `node`: handed
     /// over, and since neither ended, retargeted, cancelled nor held.
+    /// Suppressed while `picture_hold` presents settled targets so Core
+    /// Animation drops its in-flight playback and restores it on release.
     pub fn is_played(&self, node: u64, property: Property) -> bool {
-        self.played.contains(&(node, property))
+        !(self.picture_hold && property != Property::Height)
+            && self.played.contains(&(node, property))
     }
 
     /// The transitions running now, which a host may play instead.
@@ -139,6 +142,9 @@ impl Engine {
         node: u64,
         property: Property,
     ) -> Option<PlayedTransition> {
+        if self.picture_hold && property != Property::Height {
+            return None;
+        }
         let key = (node, property);
         let at = self.sample_time();
         let slot = self.slots.get_mut(&key)?;
@@ -146,6 +152,9 @@ impl Engine {
             return None;
         }
         let running = slot.running()?;
+        if running.clamp.is_some() {
+            return None;
+        }
         let curve = played_curve(running)?;
         // A played transition is its host's: it never waits for a frame
         // here (LLP 1003.001 D8).
@@ -201,7 +210,7 @@ impl Engine {
         node: u64,
     ) -> Option<(Arc<PathValue>, Arc<PathValue>, f64, PlayedCurve)> {
         let key = (node, Property::D);
-        if !self.played.contains(&key) {
+        if self.picture_hold || !self.played.contains(&key) {
             return None;
         }
         let running = self.slots.get(&key)?.running()?;
@@ -227,7 +236,7 @@ impl Engine {
         PlayedCurve,
     )> {
         let key = (node, Property::ClipPath);
-        if !self.played.contains(&key) {
+        if self.picture_hold || !self.played.contains(&key) {
             return None;
         }
         let running = self.slots.get(&key)?.running()?;

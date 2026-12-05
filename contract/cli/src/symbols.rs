@@ -410,9 +410,11 @@ fn symbols(
             contract_types::check_all(&file, false, contract_lower::tags::style, strings)
                 .map(|c| (c.types.shapes, c.types.components, Some(c.expanded)))
                 .map_err(|all| {
-                    (all.into_iter().take(crate::MAX_DIAGNOSTICS))
-                        .map(|e| sources.resolve(authored_action_hint(&file, e.into())))
-                        .collect()
+                    CompileError::distinct(
+                        all.into_iter()
+                            .map(|e| sources.resolve(authored_action_hint(&file, e.into()))),
+                        crate::MAX_DIAGNOSTICS,
+                    )
                 })
         }
     });
@@ -529,6 +531,20 @@ impl<'a> Resolver<'a> {
                 let types = self.types;
                 let ty = (types.shapes.field(&shape.name, &field.name)).filter(|_| checked);
                 self.graph.definitions[at].ty = ty.and_then(|(_, ty)| self.typescript(ty, None));
+            }
+        }
+        for e in &self.file.enums {
+            let at = self
+                .graph
+                .define("enum", &e.name, names.name(e.span), None, None);
+            if !self.left_out.contains(&e.span) {
+                if let Some(values) = self.types.shapes.enums.get(&e.name) {
+                    let ty = contract_types::Ty::Enum(contract_types::EnumTy::named(
+                        e.name.clone(),
+                        values.clone(),
+                    ));
+                    self.graph.definitions[at].ty = self.typescript(&ty, None);
+                }
             }
         }
         for style in &self.file.styles {
@@ -1078,15 +1094,7 @@ impl<'a> Resolver<'a> {
         match (a.name.as_str(), &a.value) {
             ("id" | "testId", Expr::Str(..)) => {}
             ("font-family", Expr::Str(name, span)) => self.refer("font", name, *span, None, None),
-            ("class", Expr::Ident(name, span)) => self.refer("style", name, *span, None, None),
-            ("class", Expr::Ternary(cond, yes, no, _)) => {
-                self.expr(cond);
-                for side in [yes, no] {
-                    if let Expr::Ident(name, span) = &**side {
-                        self.refer("style", name, *span, None, None);
-                    }
-                }
-            }
+            ("class", value) => self.class_expr(value),
             ("navigationBack" | "contextTarget" | "popovertarget", Expr::Str(id, span)) => {
                 self.graph.id(id, *span)
             }
@@ -1099,6 +1107,18 @@ impl<'a> Resolver<'a> {
                 }
             }
             _ => self.expr(&a.value),
+        }
+    }
+    fn class_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Ident(name, span) => self.refer("style", name, *span, None, None),
+            Expr::None(_) => {}
+            Expr::Ternary(cond, yes, no, _) => {
+                self.expr(cond);
+                self.class_expr(yes);
+                self.class_expr(no);
+            }
+            other => self.expr(other),
         }
     }
     fn expr(&mut self, expr: &Expr) {

@@ -12,7 +12,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewTreeObserver
 import java.io.File
-import java.nio.ByteOrder
 import java.nio.IntBuffer
 
 /** Canvas reader for exact2's op stream (host/painted/src/canvas.rs; LLP 1076 §3.3).
@@ -56,8 +55,8 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     /** offscreen=0: a layer's dash is recorded each frame wherever its row is, to compare ([Layers.rowShows]). */
     private val skipOffscreen = (context as Activity).intent.getStringExtra("offscreen") != "0"
 
-    /** Each kept row's recorded height (px). */
-    private val rowTall = android.util.SparseIntArray()
+    /** Each kept row's recorded height and width (px). */
+    private val rowTall = android.util.SparseIntArray(); private val rowWide = android.util.SparseIntArray()
 
     /** Shows rows within a margin of one third of the view after pending scrolls; undrawn rows count as visible. */
     private fun rowShows(row: Int): Boolean {
@@ -82,13 +81,9 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         resolving(Player(fonts)).also { it.width = width; it.height = height; it.window.set(main.window) }
     }
     private val rows = HashMap<Int, android.graphics.RenderNode>()
-    /** Rows the last stream freed: dropped when the next stream arrives, as the last one may be replayed again. */
-    private val freeing = ArrayList<Int>()
-    /** Rows being recorded on the worker, and the optional predecessor drawn until it is ready. */
-    private val pending = HashMap<Int, Int?>()
-    /** Rows freed while being recorded, and replaced rows freed while still drawn for one being recorded. */
+    private val retirement = RowRetirement()
+    private val pending = retirement.pending
     private val cancelled = HashSet<Int>()
-    private val stale = HashSet<Int>()
     /** Each scroller's rows, one RenderNode, moved (translated) on frames exact2 did not paint. */
     private val groups = HashMap<Int, android.graphics.RenderNode>()
     internal val nativeOrigins = PaintedOrigins()
@@ -103,17 +98,18 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         // are read once. Through [relayer], as the drawing HWUI let go is recorded while [main] replays a row.
         val c = node.beginRecording()
         relayer.memo = memo; relayer.layerScale = scale
-        try { relayer.replayAt(c, IntBuffer.wrap(ops), 0, ops.size, ox, oy, node) } finally { relayer.memo = null; relayer.layerScale = 1f }
+        try { relayer.replayAt(c, IntBuffer.wrap(ops), 0, ops.size, ox, oy, node, fallback = layerFallback(layers.recordingRow, node, relayer.window)) } finally { relayer.memo = null; relayer.layerScale = 1f }
         node.endRecording()
     }) { fonts[it] }.also { it.origins = nativeOrigins; if (skipOffscreen) it.rowShows = Layers.RowShows { row -> rowShows(row) } }
     /** layerbounds=0: layers' nodes cover everything, unclipped (each move or fade damages the window), to compare. */
     private val layerBounds = (context as Activity).intent.getStringExtra("layerbounds") != "0"
-    private val bounds = Bounds().also { it.row = { id -> rows[id] } }
+    private val bounds = Bounds().also { it.row = { id -> rows[id] }; it.slot = { id -> slots.nodes[id] } }
     private val measured = RectF()
     private val placed = android.graphics.Rect()
+    @Volatile internal var deviceScale = Device.scale(context) // the scale ExactActivity.window last told exact2
     /** Resolve the stream's node references against the live scene. */
     private fun resolving(p: Player): Player {
-        p.origins = nativeOrigins
+        p.origins = nativeOrigins; p.density = { deviceScale }
         p.dotsAtOnce = (context as Activity).intent.getStringExtra("dots") != "0"
         p.layer = { id -> layers.drawn(id)?.also { slots.refill(Slots.layer(id)) } }
         p.shared = { shared.node(it) }
@@ -131,7 +127,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     /** Records a layer again from its kept drawing ([Layers]), which can come while [main] replays a row: a Player's
      * scratch state is one replay's. */
     private val relayer: Player = resolving(Player(fonts))
-    private val background = Player(fonts).also { it.origins = nativeOrigins }
+    private val background = Player(fonts).also { it.origins = nativeOrigins; it.density = { deviceScale } }
     private val shared = SharedElements(main, { images[it] }, layers::mapShared, layers::sharedOpacity) { id, rect ->
         rect.offset(groupOffsetX(id), groupOffsetY(id))
     }
@@ -149,8 +145,8 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     private var rootRetained = false
     /** An ownerless async boot ([Native.startAsync]), or a cold owner boot that holds the first draw. */
     var booting = false
-    // The first app frame dismisses the starting window even if the reader has nothing to draw yet.
-    private val bootDraw = ViewTreeObserver.OnPreDrawListener { !booting && owner?.waitingForColdWindow != true }
+    // The first app frame dismisses the starting window even if the reader has nothing to draw yet ([Owner.coldDraw]).
+    private val bootDraw = ViewTreeObserver.OnPreDrawListener { owner?.coldDraw(this) ?: !booting }
     /** The window's size in pixels, which a host that boots here boots in ([Native.start]). */
     var window = 0 to 0
     /** What the host says to draw around the page ([Native.chrome]), when exact2 runs here: told as it changes. */
@@ -217,14 +213,14 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         if (owner != null || started || w == 0 || h == 0) return
         if (booting) {
             // exact2 booted (and painted its first frame) while the activity was set up.
-            android.os.Trace.beginSection("exact adopt")
-            started = Native.adopt()
-            android.os.Trace.endSection()
+            started = traceSection("exact adopt") { Native.adopt() }
         } else {
             val dir = context.filesDir.absolutePath
             val store = context.noBackupFilesDir.absolutePath
             try { Native.hardwarePictures(hwbuf) } catch (e: UnsatisfiedLinkError) { }
             Native.trust(context.applicationContext)
+            Native.assets(context.applicationContext.assets)
+            HttpNetworkWatch.start(context.applicationContext)
             started = Native.start(window.first, window.second, Device.scale(context), dir, store, live)
         }
         // Executor replies and decoded images wake the main looper; poll drains them. A wake with no turn to take
@@ -264,7 +260,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         touching(false) // a stopped activity hears no lift
         frames.removeFrameCallback(turn); turnPosted = false
         frames.removeFrameCallback(sampler); samplerPosted = false
-        frames.removeFrameCallback(holder); holdFrom = 0L
+        frames.removeFrameCallback(holder); removeCallbacks(unpin); holdScheduled = false; holdFrom = 0L; owner?.held(false)
         removeCallbacks(timer); removeCallbacks(refiner)
         pendingStream = null
         if (host && owner == null && started) schedule()
@@ -272,7 +268,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
 
     /** A finger's scroll, its fling and its ends ([Scrolling], LLP 1115.001 D7), and the fingers past a touch's first. */
     private val scrolling = Scrolling(this)
-    internal val fingers = Fingers(this)
+    internal val fingers = Fingers(this, scrolling)
 
     internal val textSelection = TextSelection(this)
     internal val contacts = Contacts(this, scrolling)
@@ -310,7 +306,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     /** The hit reply follows the down on the engine's thread. */
     internal fun ask(x: Float, y: Float, then: (IntArray) -> Unit) {
         val o = owner
-        if (o != null) o.under(x, y, then) else then(Native.under(x, y))
+        if (o != null) o.under(x, y) { u, at -> scrolling.replied(u, at); then(u) } else then(Native.under(x, y))
     }
 
     /** [Native.snapsAround], on exact2's thread when it has one. */
@@ -341,7 +337,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     private var heard = false
 
     /** Forward a touch in view pixels. A negative [wait] uses the action's usual wait in milliseconds. */
-    internal fun forward(action: Int, x: Float, y: Float, tool: Int, wait: Long, at: Long, history: MotionEvent? = null) {
+    internal fun forward(action: Int, x: Float, y: Float, tool: Int, wait: Long, at: Long, history: MotionEvent? = null, sample: Int = Int.MAX_VALUE) {
         // A scroll that takes a hosted field's touch cancels it in the field: exact2 never heard of it.
         if (action == 3 && fields?.cancel() == true) return
         // Nor is a touch whose end exact2 has heard cancelled there: one that lifted before exact2's answer for its
@@ -357,21 +353,21 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
             // comes with the next frame): no frame is held by the wait, and the release's response finds the GPU
             // awake (warm=0: the press waits, as a release does).
             val press = action == 0 && warm
-            if (action != 2) o.input()
+            if (action == 2) { o.dragInput(); armHold() } else o.input()
             if (press) {
-                warmer.poke(); holdFrom = System.nanoTime(); holdFrames = 0
-                android.view.Choreographer.getInstance().removeFrameCallback(holder); hold()
+                warmer.poke(); holdFrames = 0
+                android.view.Choreographer.getInstance().removeFrameCallback(holder); holdScheduled = false; armHold()
                 o.held(true)
             }
-            if (action == 1 || action == 3) holdFrom = 0L
-            val answered = o.touch(action, x, y, tool, if (wait >= 0) wait else if (press) 0L else if (action == 2) 2L else releaseWait, at, history, scrolling.onHeightRelease(action))
+            if (action == 1 || action == 3) { holdFrom = 0L; removeCallbacks(unpin); if (holdScheduled) { android.view.Choreographer.getInstance().removeFrameCallback(holder); holdScheduled = false } }
+            val answered = o.touch(action, x, y, tool, if (wait >= 0) wait else if (press) 0L else if (action == 2) 2L else releaseWait, at, history, scrolling.onHeightRelease(action), scrolling.onPaired(sample))
             if (action == 1 || action == 3) o.held(false)
             if (answered) publish()
             return
         }
-        history?.forwardHistory(tool)
-        val list = Native.touch(action, x, y, tool, at)
-        if (list != null) scrolling.heightReleased(scrolling.serial, list)
+        val paired = scrolling.onPaired(sample)
+        history?.forwardHistory(tool) { h -> scrolling.heard(null, paired, h) }
+        scrolling.heard(Native.touch(action, x, y, tool, at), paired)
         // A frame only when the touch changed what exact2 draws (a down on a plain row changes nothing).
         if (started) pump()
     }
@@ -449,11 +445,11 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         if (!started || !running) return
         val owned = owner != null
         if (owned) takeOwned() else if (taken) taken = false else take()
-        android.os.Trace.beginSection("exact replay")
-        ops?.let { main.replay(canvas, it, 0, it.limit()); nativeOrigins.publishing = false; natives?.placeFrames(); fields?.place(); retireGroups() }
-        shared.draw(canvas)
-        textSelection.draw(canvas)
-        android.os.Trace.endSection()
+        traceSection("exact replay") {
+            ops?.let { main.replay(canvas, it, 0, it.limit()); nativeOrigins.publishing = false; natives?.placeFrames(); fields?.place(); retireGroups() }
+            shared.draw(canvas)
+            textSelection.draw(canvas)
+        }
         presents.drew()
         // The first frame after startup counts even with no page ops (an empty page, or only bars).
         // Its mark goes before any turn this frame schedules.
@@ -507,15 +503,19 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
      * and the response frame's first submit took 1-4.4 ms (Pixel 10 Pro XL), 0.6-0.9 ms kept warm. Every third frame
      * kept it as warm as every frame for a fraction of the CPU (warmhold=N: every N frames; 0: only at the press). */
     private val holdEvery = (context as Activity).intent.getStringExtra("warmhold")?.toIntOrNull() ?: 3
-    private var holdFrom = 0L
-    private var holdFrames = 0
-    private val holder = android.view.Choreographer.FrameCallback { hold() }
+    private var holdFrom = 0L; private var holdFrames = 0; private var holdScheduled = false
+    private val unpin = Runnable { holdFrom = 0L; owner?.held(false) }
+    private val holder = android.view.Choreographer.FrameCallback { holdScheduled = false; hold() }
+    private fun armHold() {
+        holdFrom = System.nanoTime()
+        if (warm && holdEvery > 0) { if (!holdScheduled) hold() } else { removeCallbacks(unpin); postDelayed(unpin, HOLD_MS) }
+    }
     private fun hold() {
-        if (holdEvery <= 0 || holdFrom == 0L) return
+        if (!warm || holdEvery <= 0 || holdFrom == 0L) return
         if (System.nanoTime() - holdFrom > HOLD_MS * 1_000_000) { owner?.held(false); return }
         if (holdFrames > 0 && holdFrames % holdEvery == 0) warmer.poke()
         holdFrames++
-        android.view.Choreographer.getInstance().postFrameCallback(holder)
+        if (!holdScheduled) { holdScheduled = true; android.view.Choreographer.getInstance().postFrameCallback(holder) }
     }
     private val HOLD_MS = 400L
     private val warmer = Warm()
@@ -528,7 +528,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         if (owner?.awaitingColdDraw == true) viewTreeObserver.addOnPreDrawListener(bootDraw)
-        presents.attach()
+        presents.attach(); viewTreeObserver.addOnDrawListener(warmer)
     }
     internal fun stopMainWakes() {
         owner?.endColdDraw()
@@ -538,13 +538,13 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     }
     override fun onDetachedFromWindow() {
         viewTreeObserver.removeOnPreDrawListener(bootDraw)
-        presents.detach()
+        presents.detach(); viewTreeObserver.removeOnDrawListener(warmer)
         running(false, host = false)
         stopMainWakes()
         scrolling.stopped()
         val frames = android.view.Choreographer.getInstance()
         for (callback in listOf(laterFrame, regroupFrame, turn, sampler, holder)) frames.removeFrameCallback(callback)
-        laterPosted = false; regrouping = false; turnPosted = false; samplerPosted = false; holdFrom = 0L
+        laterPosted = false; regrouping = false; turnPosted = false; samplerPosted = false; holdScheduled = false; holdFrom = 0L; removeCallbacks(unpin); owner?.held(false)
         warmer.destroy()
         worker.shutdown()
         super.onDetachedFromWindow()
@@ -585,7 +585,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
             while (sent.isNotEmpty() && sent.first().first <= p.seq) sent.removeFirst()
             // What the reader's own scrolling was told with this stream, in the streams' order.
             scrolling.acked(p.seq)
-            p.scrollers?.let { scrolling.told(it) }
+            p.scrollers?.let { scrolling.told(it, p.publication) }
         }
         val moveOps = move?.ops
         if (moveOps != null) {
@@ -625,9 +625,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
 
     private fun recordGroup(stream: IntBuffer, range: IntArray, trace: String): Boolean {
         val node = groups[range[0]] ?: return false
-        android.os.Trace.beginSection(trace)
-        main.recordGroup(stream, range, node)
-        android.os.Trace.endSection()
+        traceSection(trace) { main.recordGroup(stream, range, node) }
         return true
     }
 
@@ -910,21 +908,18 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     }
 
     private enum class Change { NONE, MOVE, GROUP, ROOT }
-    private var pendingStream: IntBuffer? = null
-    /** Take the next ownerless stream and report which recording changed. */
+    private var pendingStream: Pair<IntBuffer, Long>? = null
     private fun take(vsync: Boolean = false): Change {
         if (!running) return Change.NONE
-        val stream = pendingStream ?: run {
-            android.os.Trace.beginSection("exact native frame")
-            val fresh = Native.frame(vsync)
-            presents.ingested(Native.presentToken())
-            android.os.Trace.endSection()
-            fresh?.order(ByteOrder.LITTLE_ENDIAN)?.asIntBuffer()?.let { b ->
-                val words = IntArray(b.limit()); b.get(words); IntBuffer.wrap(words)
+        var picture = pendingStream?.second ?: 0L
+        val stream = pendingStream?.first ?: run {
+            val fresh = traceSection("exact native frame") {
+                Native.frame(vsync).also { if (it != null) picture = Native.presentToken() }
             }
+            fresh?.let(IntBuffer::wrap)
         }
         if (stream != null && natives?.prepare(stream, structure) { post { pump() } } == false) {
-            pendingStream = stream
+            pendingStream = stream to picture
             return Change.NONE
         }
         pendingStream = null
@@ -936,6 +931,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         Formas.turned()
         Native.chrome()?.let(chrome)
         stream ?: return Change.NONE
+        presents.ingested(picture)
         val told = Native.scrollers()
         val move = stream.limit() > 0 && stream.get(0) == 22
         val change = if (move) {
@@ -966,12 +962,12 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     private fun applyMoveTracks(stream: IntBuffer) {
         val from = 2 + 3 * stream.get(1)
         if (from >= stream.limit()) return
-        android.os.Trace.beginSection("exact move tracks")
-        ingest(stream, from, stream.limit())
-        // Sampled at the next frame, with every other layer (sampling them all here, per move, was 0.4 ms of the main
-        // thread a move).
-        playLayers()
-        android.os.Trace.endSection()
+        traceSection("exact move tracks") {
+            ingest(stream, from, stream.limit())
+            // Sampled at the next frame, with every other layer (sampling them all here, per move, was 0.4 ms of the main
+            // thread a move).
+            playLayers()
+        }
     }
 
     /** A new paint: what it announces made, then replayed by [onDraw]. */
@@ -981,42 +977,45 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         for (g in groups.values) nativeOrigins.translate(g, 0f, 0f)
         ops = stream
         tookAt = System.nanoTime()
-        android.os.Trace.beginSection("exact ingest")
-        val freed = ArrayList(freeing)
-        for (id in freeing) free(id)
-        freeing.clear()
-        layers.flush { slots.gone(Slots.layer(it)); natives?.layerFreed(it) }
-        unrowedSeen.clear()
-        nativeLayerRows.clear()
-        rowTop.clear(); rowGroup.clear(); ingestGroups.clear(); ingestGroup = 0; liveGroups.clear()
-        nearRows(stream)
-        // A row's platform view waits for [feedRows] to say where the row is (it gives every one its view when it cannot).
-        natives?.lazy = lazyOn
-        ingest(stream, 0, stream.limit())
-        // A reference can precede its replacement drawing: bind the row to the final contents of the layer.
-        for ((layer, row) in nativeLayerRows) layers.natives(layer) { owner, id -> natives?.retained(owner, id, row) }
-        nativeLayerRows.clear()
-        shared.finish()
-        shared.releaseImages { id -> ingest(IntBuffer.wrap(intArrayOf(12, id)), 0, 2) }
-        if (layers.playing()) { layers.sample(System.nanoTime()); playLayers() }
-        // After the stream: a row drawn again under a new id names its elements before the old row lets them go.
-        natives?.let { n -> for (id in freed) n.rowFreed(id); n.unrowed(unrowedSeen) }
-        feedRows()
-        placeLater()
-        // The shared copies live for one stream: kept longer, they hold pictures exact2 has let go of from the GC.
-        picturesCopy = null; playingCopy = null; heldCopy = null
-        android.os.Trace.endSection()
+        traceSection("exact ingest") {
+            val freed = retirement.takeQueued()
+            freed.removeAll { !free(it) }
+            layers.flush { slots.gone(Slots.layer(it)); natives?.layerFreed(it) }
+            unrowedSeen.clear()
+            nativeLayerRows.clear()
+            rowTop.clear(); rowGroup.clear(); ingestGroups.clear(); ingestGroup = 0; liveGroups.clear()
+            nearRows(stream)
+            // A row's platform view waits for [feedRows] to say where the row is (it gives every one its view when it cannot).
+            natives?.lazy = lazyOn
+            ingest(stream, 0, stream.limit())
+            // A reference can precede its replacement drawing: bind the row to the final contents of the layer.
+            for ((layer, row) in nativeLayerRows) layers.natives(layer) { owner, id -> natives?.retained(owner, id, row) }
+            nativeLayerRows.clear()
+            shared.finish()
+            shared.releaseImages { id -> ingest(IntBuffer.wrap(intArrayOf(12, id)), 0, 2) }
+            if (layers.playing() && layers.sample(System.nanoTime())) playLayers()
+            // After the stream: a row drawn again under a new id names its elements before the old row lets them go.
+            natives?.let { n -> for (id in freed) n.rowFreed(id); n.unrowed(unrowedSeen) }
+            feedRows()
+            placeLater()
+            // The shared copies live for one stream: kept longer, they hold pictures exact2 has let go of from the GC.
+            picturesCopy = null; playingCopy = null; heldCopy = null
+        }
     }
 
-    private fun free(id: Int) {
+    private fun free(id: Int): Boolean {
         // Still waiting to be made: it never is, but its slots' sets are recorded ([keepSlots]).
-        laterRows.remove(id)?.let { if (!it.made) { it.made = true; keepSlots(it) } }
-        rowTall.delete(id)
-        when {
-            pending.containsKey(id) -> { cancelled.add(id); slots.gone(id) }
-            pending.containsValue(id) -> stale.add(id)
-            else -> { rows.remove(id)?.discardDisplayList(); tokens.remove(id); slots.gone(id) }
+        laterRows.remove(id)?.let {
+            val previous = pending.remove(id)
+            if (!it.made) { it.made = true; keepSlots(it) }
+            retirement.releasePrevious(previous)
         }
+        rowTall.delete(id); rowWide.delete(id)
+        if (retirement.keepIfDrawn(id)) return false
+        if (pending.containsKey(id)) cancelled.add(id)
+        else { rows.remove(id)?.discardDisplayList(); tokens.remove(id) }
+        slots.gone(id)
+        return true
     }
 
     /** A scroll step draws retained changes through the ticker and a changed root through this view. The rows it
@@ -1039,9 +1038,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     private var steps = 0
     private val prefetch = (context as Activity).intent.getStringExtra("prefetch") != "0"
     private val refiner = Runnable {
-        android.os.Trace.beginSection("exact prefetch")
-        if (Native.refine(-1, 0f) and 1 != 0) pump()
-        android.os.Trace.endSection()
+        traceSection("exact prefetch") { if (Native.refine(-1, 0f) and 1 != 0) pump() }
     }
     /** A wake (a reply, a picture, a timer): draw only when the stream changed. */
     internal fun pump(vsync: Boolean = false) {
@@ -1151,7 +1148,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
                     val bytes = ByteArray(len)
                     for (k in 0 until len) bytes[k] = (b.get(i + 3 + k / 4) ushr (8 * (k % 4))).toByte()
                     try {
-                        val d = android.graphics.ImageDecoder.decodeDrawable(android.graphics.ImageDecoder.createSource(File(String(bytes))))
+                        val d = android.graphics.ImageDecoder.decodeDrawable(AssetRoot.imageSource(context, String(bytes)))
                         if (d is android.graphics.drawable.AnimatedImageDrawable) {
                             d.repeatCount = android.graphics.drawable.AnimatedImageDrawable.REPEAT_INFINITE
                             d.start()
@@ -1167,7 +1164,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
                     val body = i + 6; val end = body + len - 1
                     rowW = Math.ceil(f(b, i + 3).toDouble()).toInt(); rowH = Math.ceil(f(b, i + 4).toDouble()).toInt()
                     val outerRow = ingestRow
-                    if (outerRow == 0) rowTall.put(id, rowH)
+                    if (outerRow == 0) { rowTall.put(id, rowH); rowWide.put(id, rowW) }
                     val outerOwner = slotOwner
                     ingestRow = id; slotOwner = id
                     ingest(b, body, end)
@@ -1185,9 +1182,10 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
                                 // A row still waiting with an older set of that slot is made first, as below (op 24).
                                 24 -> { val l = b.get(j + 2); laterSlots.put(b.get(j + 1), wait)?.takeIf { it !== wait }?.let { makeOne(it) }
                                     ingest(b, j + 3, j + 3 + l); j += 3 + l }
-                                30 -> { val l = b.get(j + 2); laterLayers[b.get(j + 1)] = wait; layerDefs(b, j, l); j += 3 + l }
-                                31 -> { laterLayers[b.get(j + 1)] = wait; j += 3 + b.get(j + 2) }
-                                33 -> { laterLayers[b.get(j + 1)] = wait; j += 3 }
+                                30 -> { val l = b.get(j + 2); laterLayers.put(b.get(j + 1), wait)?.takeIf { it !== wait }?.let { makeOne(it) }; layerDefs(b, j, l); j += 3 + l }
+                                31 -> { laterLayers.put(b.get(j + 1), wait)?.takeIf { it !== wait }?.let { makeOne(it) }; j += 3 + b.get(j + 2) }
+                                33 -> j += 3
+                                34 -> { laterLayers.put(b.get(j + 1), wait)?.takeIf { it !== wait }?.let { makeOne(it) }; j += 10 }
                                 else -> break@sets
                             }
                         }
@@ -1195,6 +1193,8 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
                         // Where the stream draws it (op 17, right after its sets), if it does.
                         if (j < n && b.get(j) == 17 && b.get(j + 1) == id) wait.top = f(b, j + 3)
                         laterRows[id] = wait
+                        val previous = b.get(i + 2) and 0x3fffffff
+                        pending[id] = retirement.predecessor(previous)
                         later.add(wait)
                         if (!laterPosted) { laterPosted = true; android.view.Choreographer.getInstance().postFrameCallback(laterFrame) }
                     } else makeRow(b, i, shown)
@@ -1205,7 +1205,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
                     if (ingestRow == 0) { rowTop.put(b.get(i + 1), b.get(i + 3)); rowGroup.put(b.get(i + 1), ingestGroup) }
                     i += 4
                 }
-                18 -> { freeing.add(b.get(i + 1)); i += 2 }
+                18 -> { retirement.queue(b.get(i + 1)); i += 2 }
                 20 -> { if (ingestRow == 0) { val gid = b.get(i + 1); liveGroups.add(gid); ingestGroups.add(ingestGroup); ingestGroup = gid }; i += 2 }
                 21 -> { if (ingestRow == 0) ingestGroup = if (ingestGroups.isEmpty()) 0 else ingestGroups.removeAt(ingestGroups.lastIndex); i += 1 }
                 23 -> {
@@ -1240,16 +1240,16 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
                     layers.flat(id, flatAlpha && main.singleShape(b, body, i + 3 + len))
                     slots.refill(Slots.layer(id))
                     val c = node.beginRecording()
-                    main.replayAt(c, b, body, i + 3 + len, layers.originX(id), layers.originY(id), node)
+                    main.replayAt(c, b, body, i + 3 + len, layers.originX(id), layers.originY(id), node, fallback = layerFallback(layers.row(id), node, main.window))
                     node.endRecording()
                     i += 3 + len
                 }
-                31 -> {
-                    // A waiting row's layer: these tracks follow its own, when it is made (a move sends each layer's).
-                    val n31 = 3 + b.get(i + 2)
+                31, 34 -> {
+                    val len = if (b.get(i) == 34) 10 else 3 + b.get(i + 2)
                     val wait = if (skipDefs) null else laterLayers[b.get(i + 1)]?.takeIf { !it.made }
-                    if (wait != null) wait.after.add(IntArray(n31) { b.get(i + it) }) else layers.tracks(b.get(i + 1), b, i + 3, b.get(i + 2))
-                    i += n31
+                    if (wait != null) wait.after.add(b.copyRange(i, len))
+                    else if (b.get(i) == 34) layers.base(b.get(i + 1), b, i + 2) else layers.tracks(b.get(i + 1), b, i + 3, b.get(i + 2))
+                    i += len
                 }
                 32 -> { laterLayers[b.get(i + 1)]?.let { makeOne(it) }; layers.free(b.get(i + 1)); i += 2 }
                 33 -> { layers.clock(b.get(i + 1), b.get(i + 2)); i += 3 }
@@ -1270,28 +1270,37 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
      * frame, else on the worker. */
     private fun makeRow(b: IntBuffer, i: Int, shown: Boolean) {
         val id = b.get(i + 1); val previous = b.get(i + 2) and 0x3fffffff; val len = b.get(i + 5)
+        val deferred = laterRows.remove(id) != null
+        val predecessor = if (deferred) pending.remove(id) else retirement.predecessor(previous)
         val body = i + 6; val end = body + len - 1
-        val node = android.graphics.RenderNode("exact row")
-        node.setPosition(0, 0, Math.ceil(f(b, i + 3).toDouble()).toInt(), Math.ceil(f(b, i + 4).toDouble()).toInt())
+        val w = Math.ceil(f(b, i + 3).toDouble()).toInt()
+        val h = Math.ceil(f(b, i + 4).toDouble()).toInt()
         // Clipped to its bounds (exact2 pads them): HWUI then skips a row out of view. Not when a filter in it
         // reaches past them to the left or above (bit 30).
         val clip = b.get(i + 2) and (1 shl 30) == 0
-        node.setClipToBounds(clip)
         // In view this frame: made now, never a blank row for a frame. Otherwise on the worker.
-        if (async && !shown) record(id, previous, node, b, body, end) else {
+        if (async && !shown) {
+            val node = android.graphics.RenderNode("exact row")
+            node.setPosition(0, 0, w, h)
+            node.setClipToBounds(clip)
+            record(id, predecessor ?: 0, node, b, body, end)
+        } else {
             // Again into the node of the row it replaces (owned, shown, and nothing else drawing that node):
             // what references it stands, and HWUI damages this row only.
-            val again = if (retain && owner != null && previous != 0 && !pending.containsKey(previous) &&
+            val again = if (!deferred && retain && owner != null && previous != 0 && !pending.containsKey(previous) &&
                 !pending.containsValue(previous)) rows.remove(previous) else null
-            val into = again ?: node
+            val into = again ?: android.graphics.RenderNode("exact row").also {
+                it.setPosition(0, 0, w, h); it.setClipToBounds(clip)
+            }
             if (again != null) {
-                val resized = into.setPosition(0, 0, node.width, node.height)
+                val resized = into.setPosition(0, 0, w, h)
                 if (into.setClipToBounds(clip) || resized) nativeOrigins.moved(into)
                 tokens[id] = tokens.remove(previous) ?: nextToken++
             } else tokens[id] = nextToken++
             rowDrawings.record(into, b, body, end, main)
             rows.put(id, into)?.let { if (it !== into) it.discardDisplayList() }
         }
+        if (deferred) retirement.releasePrevious(predecessor)
     }
 
     private val later = java.util.ArrayDeque<Structure.Later>()
@@ -1336,10 +1345,10 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
             if (top + f(l.b, l.at + 4) > -margin && top < height + margin) (soon ?: ArrayList<Structure.Later>().also { soon = it }).add(l)
         }
         val now = soon ?: return
-        android.os.Trace.beginSection("exact rows soon")
-        for (l in now) makeOne(l, true)
-        picturesCopy = null; playingCopy = null; heldCopy = null
-        android.os.Trace.endSection()
+        traceSection("exact rows soon") {
+            for (l in now) makeOne(l, true)
+            picturesCopy = null; playingCopy = null; heldCopy = null
+        }
     }
 
     /** Where the stream just applied draws the waiting rows. */
@@ -1352,17 +1361,17 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         }
     }
 
-    /** A waiting row freed before it was made: its slots' sets, the latest of each slot (a later one makes this row
-     * first), are recorded, as exact2 does not send a slot's drawing again. */
-    private fun keepSlots(l: Structure.Later) {
-        val outer = skipDefs
-        skipDefs = true
-        var j = l.sets
+    /** A waiting row freed before it was made: its slots' and layers' sets, the latest of each (a later one makes this
+     * row first), are recorded, as exact2 does not send a slot's or layer's drawing again. */
+    internal fun keepSlots(l: Structure.Later) {
+        val outer = skipDefs; skipDefs = true; var j = l.sets
         while (j < l.end) {
-            val len = if (l.b.get(j) == 33) 3 else 3 + l.b.get(j + 2)
-            if (l.b.get(j) == 24) ingest(l.b, j, j + len)
+            val op = l.b.get(j)
+            val len = when (op) { 33 -> 3; 34 -> 10; else -> 3 + l.b.get(j + 2) }
+            if (op == 24 || op == 30 || op == 31 || op == 33 || op == 34) ingest(l.b, j, j + len)
             j += len
         }
+        for (a in l.after) ingest(IntBuffer.wrap(a), 0, a.size)
         skipDefs = outer
     }
 
@@ -1372,7 +1381,6 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         if (l.made) return
         l.made = true
         val id = l.b.get(l.at + 1)
-        laterRows.remove(id)
         makeRow(l.b, l.at, now || l.b.get(l.at + 2) < 0 || near(id, f(l.b, l.at + 4)))
         // Its groups were recorded without it: they are recorded again once it is made, not with the next stream.
         if (!pending.containsKey(id)) rowPainted = true
@@ -1387,19 +1395,19 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     /** Make the rows that wait, nearest the way the view travels first, until [budget] ns are spent. */
     private fun makeLater(budget: Long) {
         if (later.isEmpty()) return
-        android.os.Trace.beginSection("exact rows later")
-        val t = System.nanoTime()
-        while (true) {
-            val l = (if (scrollV < 0f) later.pollLast() else later.pollFirst()) ?: break
-            if (l.made) continue
-            makeOne(l)
-            if (System.nanoTime() - t >= budget) break
+        traceSection("exact rows later") {
+            val t = System.nanoTime()
+            while (true) {
+                val l = (if (scrollV < 0f) later.pollLast() else later.pollFirst()) ?: break
+                if (l.made) continue
+                makeOne(l)
+                if (System.nanoTime() - t >= budget) break
+            }
+            picturesCopy = null; playingCopy = null; heldCopy = null
+            if (later.isEmpty()) { laterLayers.clear(); laterSlots.clear() }
+            if (layers.playing()) playLayers()
+            if (later.isNotEmpty() && !laterPosted) { laterPosted = true; android.view.Choreographer.getInstance().postFrameCallback(laterFrame) }
         }
-        picturesCopy = null; playingCopy = null; heldCopy = null
-        if (later.isEmpty()) { laterLayers.clear(); laterSlots.clear() }
-        if (layers.playing()) playLayers()
-        if (later.isNotEmpty() && !laterPosted) { laterPosted = true; android.view.Choreographer.getInstance().postFrameCallback(laterFrame) }
-        android.os.Trace.endSection()
     }
     /** A row recorded on the worker: its ops copied, the pictures it draws resolved now. Until it is made, the row it
      * replaces draws in its place. */
@@ -1418,17 +1426,17 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         val replacing = previous != 0
         worker.execute {
             if (worker.isShutdown) return@execute
-            android.os.Trace.beginSection(if (replacing) "exact row again" else "exact row new")
-            background.image = { pictures[it] }
-            background.animated = { playing[it] }
-            background.native = { elements[it] ?: hosted[it] }
-            background.slot = { held[it] }
-            background.layer = { animating[it] }
-            background.shared = { named[it] }
-            val c = node.beginRecording()
-            background.replay(c, IntBuffer.wrap(copy), 0, copy.size, into = node)
-            node.endRecording()
-            android.os.Trace.endSection()
+            traceSection(if (replacing) "exact row again" else "exact row new") {
+                background.image = { pictures[it] }
+                background.animated = { playing[it] }
+                background.native = { elements[it] ?: hosted[it] }
+                background.slot = { held[it] }
+                background.layer = { animating[it] }
+                background.shared = { named[it] }
+                val c = node.beginRecording()
+                background.replay(c, IntBuffer.wrap(copy), 0, copy.size, into = node)
+                node.endRecording()
+            }
             completions.post {
                 if (worker.isShutdown) { node.discardDisplayList(); return@post }
                 pending.remove(id)
@@ -1441,11 +1449,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
                         if (!regrouping) { regrouping = true; android.view.Choreographer.getInstance().postFrameCallback(regroupFrame) }
                     }
                 }
-                // The row it replaces may still be in the last recorded drawing: it goes with the next stream.
-                if (stale.contains(previous) && !pending.containsValue(previous)) {
-                    stale.remove(previous)
-                    freeing.add(previous)
-                }
+                retirement.releasePrevious(previous)
             }
         }
     }
@@ -1475,21 +1479,19 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
 
     internal fun picture(id: Int, w: Int, h: Int): Bitmap = owner?.made?.remove(id) ?: makePicture(id, w, h, hwbuf)
 
-    private var rowW = 0
-    private var rowH = 0
+    private var rowW = 0; private var rowH = 0
     /** The row or layer ([Slots.layer]) whose drawing [ingest] walks, innermost: the owner of the slots it draws. */
     private var slotOwner = 0
-
+    /** Fallback bounds for an unbounded animated layer: page-owned uses [win], row-owned uses its kept row's bounds (#2963). */
+    private fun layerFallback(row: Int, node: android.graphics.RenderNode, win: RectF): RectF? =
+        if (node.clipToBounds) null else if (row == 0) win else RectF(0f, 0f, rowWide.get(row, width).toFloat(), rowTall.get(row, height).toFloat())
     /** A layer's drawing, op 30 at [at] and [len] long, walked for what it defines. */
     private fun layerDefs(b: IntBuffer, at: Int, len: Int) {
-        val id = b.get(at + 1)
-        val outer = slotOwner
-        val outerRow = ingestRow
-        slotOwner = Slots.layer(id)
-        ingestRow = layers.row(id)
+        val id = b.get(at + 1); val outer = slotOwner; val outerRow = ingestRow; val outerW = rowW; val outerH = rowH
+        slotOwner = Slots.layer(id); ingestRow = layers.row(id)
+        if (ingestRow != 0) { rowW = rowWide.get(ingestRow, 0); rowH = rowTall.get(ingestRow, 0) }
         val walk = { slots.again(slotOwner) { ingest(b, at + 3 + Layers.HEADER_WORDS, at + 3 + len) } }
         natives?.layerAgain(id, walk) ?: walk()
-        slotOwner = outer
-        ingestRow = outerRow
+        slotOwner = outer; ingestRow = outerRow; rowW = outerW; rowH = outerH
     }
 }

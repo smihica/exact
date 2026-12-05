@@ -80,7 +80,12 @@ final class TextField: UITextField {
     }
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { ResignTrace.detached(self, node: owner?.id) }
+        if window == nil {
+            #if os(iOS)
+            owner?.presenter?.editorDetached(self)
+            #endif
+            ResignTrace.detached(self, node: owner?.id)
+        }
     }
     /// The hardware key whose handlers ran in `pressesBegan`: UIKit's own
     /// Backspace or Return for it does not run them again.
@@ -121,6 +126,9 @@ final class TextField: UITextField {
     /// is shown instead (x2apps codeedit #2).
     override func becomeFirstResponder() -> Bool {
         if owner?.keepsFocus(from: self) == true { return false } // a prevented pointerdown's touch (LLP 1005 §3)
+        #if !os(tvOS)
+        owner?.presenter?.session?.view?.installKeyboardProbe()
+        #endif
         let selections = owner?.presenter?.fieldSelections
         let ok = selections?.quietly { super.becomeFirstResponder() } ?? super.becomeFirstResponder()
         if ok, let owner { selections?.focused(owner) }
@@ -151,16 +159,51 @@ final class TextField: UITextField {
     // DOM's clipboard events, before the field's own (Clipboard.swift).
     override func copy(_ sender: Any?) { NodeView.fieldEdit(owner, #selector(NodeView.copy(_:))) { super.copy(sender) } }
     override func cut(_ sender: Any?) { NodeView.fieldEdit(owner, #selector(NodeView.cut(_:))) { super.cut(sender) } }
+    #if os(iOS)
+    /// The pasteboard `canPerformAction` and `paste` inspect; nil uses `UIPasteboard.general`.
+    var pasteboard: UIPasteboard?
+    private var forwardingPaste = false
+    override func paste(_ sender: Any?) { performPaste(#selector(paste(_:)), sender: sender) }
+    override func pasteAndMatchStyle(_ sender: Any?) { performPaste(#selector(pasteAndMatchStyle(_:)), sender: sender) }
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if let owner, owner.fieldIsEditable {
+            if owner.pastesFiles(action, on: pasteboard) { return true }
+        } else if isEnabled, owner?.pastesDeclaredAttachment(action, on: pasteboard) == true {
+            return false
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+    private func performPaste(_ action: Selector, sender: Any?) {
+        // Drop re-entry from an embedder target that redirects the forwarded attachment back to this field.
+        guard !forwardingPaste else { return }
+        if let owner, !owner.fieldIsEditable, owner.clipboardHearer(#selector(NodeView.paste(_:))) != nil {
+            let board = pasteboard ?? .general
+            // `canPerformAction` cannot separate `UIPasteboard.urls = [file]` from a web link
+            // without reading values. Decide at the paste itself, forwarding any attachment up
+            // the responder chain as declining `canPerformAction` would have.
+            let claim = NodeView.pasteClaim(board)
+            if !claim.urls.isEmpty || claim.png != nil {
+                if let target = next?.target(forAction: action, withSender: sender), (target as AnyObject) !== self {
+                    forwardingPaste = true
+                    defer { forwardingPaste = false }
+                    UIApplication.shared.sendAction(action, to: target, from: sender, for: nil)
+                }
+                return
+            }
+            NodeView.fieldEdit(owner, #selector(NodeView.paste(_:)), board: board, files: []) {
+                if super.canPerformAction(#selector(paste(_:)), withSender: sender) { super.paste(sender) }
+            }
+            return
+        }
+        NodeView.fieldEdit(owner, #selector(NodeView.paste(_:)), board: pasteboard) {
+            if super.canPerformAction(#selector(paste(_:)), withSender: sender) { super.paste(sender) }
+        }
+    }
+    #else
     override func paste(_ sender: Any?) {
         NodeView.fieldEdit(owner, #selector(NodeView.paste(_:))) {
             if super.canPerformAction(#selector(paste(_:)), withSender: sender) { super.paste(sender) }
         }
-    }
-    #if os(iOS)
-    override func pasteAndMatchStyle(_ sender: Any?) { paste(sender) }
-    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if owner?.pastesFiles(action) == true { return isEnabled && owner?.props["editable"] != "false" }
-        return super.canPerformAction(action, withSender: sender)
     }
     #endif
 }
@@ -245,17 +288,17 @@ package final class TextArea: UITextView {
     /// comes with a new length is an edit's.
     var markupSelection: NSRange?
     var markupLength = 0
-    /// Its inline atoms' accessibility elements, and the tap that presses one (FieldAtoms.swift, LLP 1045.000 D7, D8).
+    /// Its inline atoms' and task checkboxes' accessibility elements, and the tap that presses them (FieldAtoms.swift).
     var atomElements: [AtomElement] = []
+    var taskElements: [TaskElement] = []
     var atomTap: (AnyObject, UITapGestureRecognizer)?
     /// Where the atom under the pointer starts, and the hover that finds it, while a kind has `:hover` paint.
     package var hoveredAtom: Int?
     var atomHover: (AnyObject, UIGestureRecognizer)?
-    // Typed text never takes a link's marks from the character before the
-    // caret (its closing parenthesis, or its `[`).
+    // Typed text never takes a link's, atom's or task's marks from the character before the caret.
     package override var typingAttributes: [NSAttributedString.Key: Any] {
         get { super.typingAttributes }
-        set { var shown = newValue; shown[.markupHidden] = nil; shown[.markupOpener] = nil; shown[.markupAtom] = nil; super.typingAttributes = shown }
+        set { var shown = newValue; shown[.markupHidden] = nil; shown[.markupOpener] = nil; shown[.markupAtom] = nil; shown[.markupTask] = nil; super.typingAttributes = shown }
     }
     // VoiceOver reads the text without hidden link destinations (LLP 1045 D1).
     package override var accessibilityValue: String? {
@@ -366,6 +409,9 @@ package final class TextArea: UITextView {
     }
     package override func becomeFirstResponder() -> Bool {
         if owner?.keepsFocus(from: self) == true { return false } // a prevented pointerdown's touch (LLP 1005 §3)
+        #if !os(tvOS)
+        owner?.presenter?.session?.view?.installKeyboardProbe()
+        #endif
         let wasFirst = isFirstResponder
         let focused = super.becomeFirstResponder()
         // Read-only selection has no editing-began delegate callback.
@@ -396,7 +442,12 @@ package final class TextArea: UITextView {
     }
     package override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { ResignTrace.detached(self, node: owner?.id) }
+        if window == nil {
+            #if os(iOS)
+            owner?.presenter?.editorDetached(self)
+            #endif
+            ResignTrace.detached(self, node: owner?.id)
+        }
     }
     package override var keyCommands: [UIKeyCommand]? {
         #if os(tvOS)
@@ -439,17 +490,23 @@ package final class TextArea: UITextView {
         }
     }
     #if os(iOS)
+    /// The pasteboard `canPerformAction` inspects; nil uses `UIPasteboard.general`.
+    var pasteboard: UIPasteboard?
     package override func pasteAndMatchStyle(_ sender: Any?) { paste(sender) }
     package override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if owner?.pastesFiles(action) == true { return isEditable }
+        if let owner, owner.fieldIsEditable, owner.pastesFiles(action, on: pasteboard) { return true }
         return super.canPerformAction(action, withSender: sender)
     }
     #endif
-    // Keep TextKit's lines the authored CSS line boxes (`setLineHeight`), and the
+    // Keep TextKit's lines in their computed CSS line boxes (`setLineHeight`), and the
     // node's `direction` the base (LLP 1001 §1). Updating storage attributes
     // preserves the value and selected range; replacing attributedText would
     // reset a selection (including a read-only one).
     func applyLineHeight(_ height: CGFloat?, direction: NSWritingDirection) {
+        // A fixed pitch already includes leading. TextKit must not add the font's again.
+        if let manager = textLayoutManager, manager.usesFontLeading != (height == nil) {
+            manager.usesFontLeading = height == nil
+        }
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = textAlignment
         paragraph.baseWritingDirection = direction
@@ -569,6 +626,15 @@ extension NodeView {
         default: return .default
         }
     }
+    var inputInlinePrediction: UITextInlinePredictionType {
+        props["writingSuggestions"] == "false" ? .no : .default
+    }
+    #if os(iOS)
+    @available(iOS 18.0, *)
+    var inputWritingTools: UIWritingToolsBehavior {
+        props["writingSuggestions"] == "false" ? .none : .default
+    }
+    #endif
 
     func makeTextArea() {
         // UIKit defaults to TextKit 2 on our iOS 17 floor. Never access
@@ -617,10 +683,10 @@ extension NodeView {
             f.atomsChanged()
         }
     }
-    func applyTextArea() {
+    func applyTextArea(value: String?) {
         guard let f = textArea else { return }
         configureMarkup()
-        writeValue(props["value"] ?? "", into: f)
+        if let value { writeValue(value, into: f) }
         restyleMarkupProps()
         restyleDecorations()
         #if !os(tvOS)
@@ -630,13 +696,20 @@ extension NodeView {
         let content = Autofill.contentType(props["autocomplete"], fallback: nil)
         // Unsaid, a textarea's Return inserts a line break under UIKit's default label.
         let returnKey = NodeView.returnKey(props["enterKeyHint"], unsaid: .default)
-        let traitsChanged = f.autocapitalizationType != inputCapitalization || f.autocorrectionType != inputCorrection || f.spellCheckingType != inputSpellChecking || f.smartQuotesType != inputSmartQuotes || f.smartDashesType != inputSmartDashes || f.textContentType != content || f.returnKeyType != returnKey
+        var traitsChanged = f.autocapitalizationType != inputCapitalization || f.autocorrectionType != inputCorrection || f.spellCheckingType != inputSpellChecking || f.smartQuotesType != inputSmartQuotes || f.smartDashesType != inputSmartDashes || f.inlinePredictionType != inputInlinePrediction || f.textContentType != content || f.returnKeyType != returnKey
         f.returnKeyType = returnKey
         f.autocapitalizationType = inputCapitalization
         f.autocorrectionType = inputCorrection
         f.spellCheckingType = inputSpellChecking
         f.smartQuotesType = inputSmartQuotes
         f.smartDashesType = inputSmartDashes
+        f.inlinePredictionType = inputInlinePrediction
+        #if os(iOS)
+        if #available(iOS 18.0, *) {
+            if f.writingToolsBehavior != inputWritingTools { traitsChanged = true }
+            f.writingToolsBehavior = inputWritingTools
+        }
+        #endif
         f.textContentType = content
         if traitsChanged, f.isFirstResponder { f.reloadInputViews() }
         f.accessibilityLabel = props["accessibilityLabel"]
@@ -774,19 +847,21 @@ extension NodeView {
     }
     package func textViewDidChangeSelection(_ textView: UITextView) {
         // A person's selection beside a hidden link destination (LLP 1045 D5).
-        if let f = textView as? TextArea, let editor = f.markup, !editor.applying, !editor.styling, f.markedTextRange == nil {
+        if let f = textView as? TextArea, let editor = f.markup {
+            guard !editor.applying, !editor.styling, f.markedTextRange == nil else { return }
             let live = f.selectedRange
             let edited = f.changingText || f.placingCaret || f.markupLength != f.textStorage.length
             let placed = edited ? live : editor.place(live, from: f.markupSelection, in: f.textStorage)
             f.markupSelection = placed
             f.markupLength = f.textStorage.length
             if placed != live { f.selectedRange = placed }
+            presenter?.fieldSelections.changed(self)
+            if f.isFirstResponder { editor.bookmark = f.selectedRange }
+            restyleMarkup()
+            publishMarkupSelection()
+            return
         }
         presenter?.fieldSelections.changed(self) // a plain textarea's `select` (x2apps codeedit #2)
-        guard let f = textView as? TextArea, let editor = f.markup, !editor.applying, !editor.styling, f.markedTextRange == nil else { return }
-        if f.isFirstResponder { editor.bookmark = f.selectedRange }
-        restyleMarkup()
-        publishMarkupSelection()
     }
     package func textViewDidBeginEditing(_ textView: UITextView) {
         presenter?.collections.pinsChanged()
@@ -798,8 +873,13 @@ extension NodeView {
     }
     package func textViewDidEndEditing(_ textView: UITextView) { presenter?.collections.pinsChanged();
         if presenter?.editing === self { presenter?.editing = nil }
-        presenter?.commitEdit(id, textView.text ?? "", change: handlers.contains("change"))
+        presenter?.commitEdit(id, textView.text ?? "", change: handlers.contains("change"), endingEditing: true)
         presenter?.blur(id)
+        if let p = presenter {
+            DispatchQueue.main.async { [weak p] in
+                p?.reconcileWriterHeldPinnedRoom()
+            }
+        }
     }
 }
 #endif

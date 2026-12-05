@@ -169,6 +169,34 @@ fn a_pane_sizes_its_roots_border_box_and_releases_it_to_the_row() {
     assert_eq!(size(&mut k), (220.0, 400.0));
 }
 
+#[test]
+fn laid_out_node_ignores_unrelated_host_blocks() {
+    use super::block::HELD_COMPARISONS;
+    let mut k = Kernel::with_monospace();
+    let children_ids = 2..402;
+    let mut ops = Vec::from(view(1, NodeType::View, &[]));
+    for id in children_ids.clone() {
+        ops.extend(view(id, NodeType::View, &[]));
+    }
+    ops.extend([children(1, children_ids.clone()), Op::AttachRoot { id: 1 }]);
+    k.apply(0, 1, &ops).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    let root = k.node(1).unwrap();
+    let (key, frame) = (root.key, root.frame);
+    let root_comparisons = |k: &Kernel| {
+        HELD_COMPARISONS.set(0);
+        assert_eq!(k.laid_out_node(key).unwrap().frame, frame);
+        HELD_COMPARISONS.get()
+    };
+    let before = root_comparisons(&k);
+    for id in children_ids {
+        k.set_host_block(id, is(10.0, 10.0)).unwrap();
+    }
+    k.compute_layout(1, OFFER).unwrap();
+    let after = root_comparisons(&k);
+    assert_eq!([before, after], [0, 0]);
+}
+
 /// D8.3: when one block's constraints change, the other subtrees and the
 /// page around them are not laid out again. Counted four ways: paragraphs
 /// measured (by subtree), leaves the engine laid out, nodes publication
@@ -452,6 +480,50 @@ fn laid_out(ops: Vec<Op>) -> Kernel {
     k.apply(0, 1, &ops).unwrap();
     k.compute_layout(1, OFFER).unwrap();
     k
+}
+
+#[test]
+fn a_stretched_results_root_bounds_an_auto_height_scroller() {
+    let mut ops = Vec::new();
+    ops.extend(view(1, NodeType::View, &[]));
+    ops.extend(view(
+        2,
+        NodeType::View,
+        &[
+            (StyleId::Display, t("flex")),
+            (StyleId::FlexDirection, t("column")),
+            (StyleId::MarginTop, n(8.0)),
+            (StyleId::PaddingTop, n(10.0)),
+        ],
+    ));
+    ops.extend(view(
+        3,
+        NodeType::ScrollView,
+        &[(StyleId::FlexGrow, n(1.0)), (StyleId::MinHeight, n(0.0))],
+    ));
+    ops.extend(view(4, NodeType::View, &[(StyleId::Height, n(500.0))]));
+    ops.extend([
+        children(3, [4]),
+        children(2, [3]),
+        children(1, [2]),
+        Op::AttachRoot { id: 1 },
+    ]);
+    let mut k = laid_out(ops);
+    let viewport = |height| HostBlock {
+        width: BlockAxis::Stretch(300.0),
+        height: BlockAxis::Stretch(height),
+        tactic: Default::default(),
+    };
+    for height in [300.0, 200.0] {
+        k.set_host_block(2, Some(viewport(height))).unwrap();
+        k.compute_layout(1, OFFER).unwrap();
+        assert_eq!(k.node(3).unwrap().frame.height, height - 18.0);
+        assert_eq!(k.node(4).unwrap().frame.height, 500.0);
+    }
+    k.apply(0, 2, &[style(2, &[(StyleId::Height, n(120.0))])])
+        .unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(k.node(3).unwrap().frame.height, 120.0);
 }
 
 /// A root, a holder and a route with one child, 150 by 40.
@@ -806,10 +878,11 @@ fn a_blocks_root_fits_its_content_at_the_blocks_width() {
     assert_eq!(fit(&mut k), 30.0, "the author's maximum still applies");
 }
 
-/// A page written at 30 px in red, serif, italic, uppercase, spaced and at
-/// twice its line height; a header 2 holding readout 3 (`role="status"`), its
-/// text 4, "Updating", and text 6 at `2em`. The readout is the bar's item
-/// once `hosted` gives it a block and says so.
+/// A page written at 30 px in red, serif, italic, condensed, light by its
+/// `wght` axis, at its own optical size, uppercase, spaced and at twice its
+/// line height; a header 2 holding readout 3 (`role="status"`), its text 4,
+/// "Updating", and text 6 at `2em`. The readout is the bar's item once
+/// `hosted` gives it a block and says so.
 fn readout_page() -> Kernel {
     let mut ops = Vec::new();
     ops.extend(view(
@@ -820,6 +893,9 @@ fn readout_page() -> Kernel {
             (StyleId::TextColor, t("#ff0000")),
             (StyleId::FontFamily, n(3.0)),
             (StyleId::FontStyle, t("italic")),
+            (StyleId::FontStretch, t("75%")),
+            (StyleId::FontVariationSettings, t(r#""wght" 300"#)),
+            (StyleId::FontOpticalSizing, t("none")),
             (StyleId::TextTransform, t("uppercase")),
             (StyleId::LetterSpacing, n(2.0)),
             (StyleId::LineHeight, n(2.0)),
@@ -867,27 +943,45 @@ fn computed(k: &Kernel, id: ViewId) -> StyleProps {
 }
 
 /// LLP 1141.004 D3: what a readout the bar hosts leaves unsaid is the bar's,
-/// a plain bar item title's face, size, weight and style, its own line
-/// height, no added spacing or case, and the label colour, not the page's;
+/// a plain bar item title's face, size, weight and style, the face's own
+/// width, axes and line height, no added spacing or case, and the label
+/// colour, not the page's;
 /// what is written on it or inside it, an `inherit` included, wins; Bold Text
 /// steps the weight once; a new font measures its text and the lengths that
 /// read it again; and the host is told which readout to send again.
 #[test]
 fn a_hosted_readout_takes_the_bars_type_for_what_it_leaves_unsaid() {
     let mut k = readout_page();
-    let page = computed(&k, 4);
+    let face_rows = [
+        StyleId::FontStretch,
+        StyleId::FontVariationSettings,
+        StyleId::FontOpticalSizing,
+    ];
+    let text_rows = |k: &Kernel, id| k.node(id).unwrap().computed_style(crate::StyleMask::TEXT);
+    let page = k.node(1).unwrap();
+    let unhosted = text_rows(&k, 4);
+    let initial = StyleProps::default();
+    for row in face_rows {
+        assert_eq!(unhosted.get(row), page.style.get(row), "{row:?}");
+        assert_ne!(unhosted.get(row), initial.get(row), "{row:?}");
+    }
     assert_eq!(computed(&k, 6).font_size, 60.0, "2em of the page's 30");
     bar_font(&mut k, 17.0, 500);
     hosted(&mut k);
     let label = crate::ColorValue::Role(crate::style::roles::role("-exact-label").unwrap());
     let s = computed(&k, 4);
     assert_eq!((s.font_size, s.font_weight, s.font_family), (17.0, 500, 0));
-    assert_ne!(page.font_family, 0, "the page's family is another");
+    assert_ne!(unhosted.font_family, 0, "the page's family is another");
     assert_eq!(s.font_style, crate::FontStyle::Normal);
     assert_eq!(s.line_height, crate::LineHeight::Normal);
     assert_eq!(s.letter_spacing, 0.0);
     assert_eq!(s.text_transform, crate::TextTransform::None);
     assert_eq!(s.text_color, label, "the label's, not the page's red");
+    let hosted_rows = text_rows(&k, 4);
+    for row in face_rows {
+        assert_eq!(hosted_rows.get(row), initial.get(row), "{row:?}");
+        assert!(hosted_rows.mask.has(row), "{row:?} said, for the hosts");
+    }
     for id in [
         StyleId::FontFamily,
         StyleId::FontSize,
@@ -920,7 +1014,13 @@ fn a_hosted_readout_takes_the_bars_type_for_what_it_leaves_unsaid() {
         0,
         2,
         &[
-            style(3, &[(StyleId::FontSize, n(13.0))]),
+            style(
+                3,
+                &[
+                    (StyleId::FontSize, n(13.0)),
+                    (StyleId::FontStretch, t("87.5%")),
+                ],
+            ),
             style(4, &[(StyleId::TextColor, t("#0000ff"))]),
         ],
     )
@@ -928,6 +1028,7 @@ fn a_hosted_readout_takes_the_bars_type_for_what_it_leaves_unsaid() {
     k.compute_layout(1, OFFER).unwrap();
     let s = computed(&k, 4);
     assert_eq!(s.font_size, 13.0, "a size written on the readout");
+    assert_eq!(text_rows(&k, 4).font_stretch, 87.5);
     assert_ne!(s.text_color, label, "a colour written inside it");
     assert_eq!(
         s.font_weight, 500,
@@ -953,7 +1054,8 @@ fn a_hosted_readout_takes_the_bars_type_for_what_it_leaves_unsaid() {
     );
     let inherit = Op::ClearStyle {
         id: 3,
-        mask: crate::StyleMask::of(StyleId::FontSize),
+        mask: crate::StyleMask::of(StyleId::FontSize)
+            .union(crate::StyleMask::of(StyleId::FontStretch)),
         written: true,
     };
     k.apply(0, 4, &[inherit]).unwrap();
@@ -963,6 +1065,7 @@ fn a_hosted_readout_takes_the_bars_type_for_what_it_leaves_unsaid() {
         30.0,
         "an `inherit` written on the readout keeps the page's"
     );
+    assert_eq!(text_rows(&k, 4).font_stretch, 75.0);
     assert!(k.set_bold_text(true));
     k.apply(0, 5, &[]).unwrap();
     assert_eq!(
@@ -1069,4 +1172,117 @@ fn an_em_size_on_a_hosted_readout_reads_the_bars() {
     k.set_bar_item(3, false).unwrap();
     k.compute_layout(1, OFFER).unwrap();
     assert_eq!(computed(&k, 4).font_size, 15.0, "no item: the page's");
+}
+
+/// LLP 1141.004 D3: a hosted readout's unsaid colour is the label's in the
+/// bar's traits, so a `color-scheme` it would only inherit from the header or
+/// the page does not reach it, and a change to the page's stops at it. One
+/// written on it or inside it wins, an `inherit` on it included. A readout
+/// the bar gives back takes the page's again.
+#[test]
+fn a_hosted_readout_takes_no_color_scheme_from_the_page() {
+    let mut k = readout_page();
+    let dark = style(1, &[(StyleId::ColorScheme, t("dark"))]);
+    k.apply(0, 2, &[dark]).unwrap();
+    let scheme = |k: &Kernel, id| k.node(id).unwrap().color_scheme_dark();
+    assert_eq!(scheme(&k, 4), Some(true), "in the page, the page's");
+    bar_font(&mut k, 17.0, 500);
+    hosted(&mut k);
+    assert_eq!(scheme(&k, 2), Some(true), "the header keeps the page's");
+    assert_eq!(scheme(&k, 3), None, "the readout takes the bar's");
+    assert_eq!(scheme(&k, 4), None, "its text too");
+    k.set_bar_item(3, false).unwrap();
+    assert_eq!(scheme(&k, 4), Some(true), "no item: the page's again");
+    k.set_bar_item(3, true).unwrap();
+    let light = style(6, &[(StyleId::ColorScheme, t("light"))]);
+    k.apply(0, 3, &[light]).unwrap();
+    assert_eq!(scheme(&k, 6), Some(false), "one written inside it");
+    assert_eq!(scheme(&k, 4), None);
+    let light = style(3, &[(StyleId::ColorScheme, t("light"))]);
+    k.apply(0, 4, &[light]).unwrap();
+    assert_eq!(scheme(&k, 4), Some(false), "one written on the readout");
+    let unsaid = Op::ClearStyle {
+        id: 3,
+        mask: crate::StyleMask::of(StyleId::ColorScheme),
+        written: false,
+    };
+    let page = style(1, &[(StyleId::ColorScheme, t("light"))]);
+    k.apply(0, 5, &[unsaid, page]).unwrap();
+    assert_eq!(scheme(&k, 2), Some(false), "the page's new scheme");
+    assert_eq!(scheme(&k, 4), None, "which stops at the readout");
+    let inherit = Op::ClearStyle {
+        id: 3,
+        mask: crate::StyleMask::of(StyleId::ColorScheme),
+        written: true,
+    };
+    k.apply(0, 6, &[inherit]).unwrap();
+    assert_eq!(scheme(&k, 4), Some(false), "an `inherit` on the readout");
+}
+
+/// The root font size, display scale and Bold Text a host set wait for the
+/// next commit, whose receipt names what they changed (LLP 1069.000 D3).
+/// What the host changes first resolves only the lengths that read it, at
+/// the sizes the last commit applied: a readout made a bar's item, a new bar
+/// font, a block taken back.
+#[test]
+fn what_a_host_sets_for_the_next_commit_waits_through_a_bar_items_claim() {
+    use crate::Dimension::Points;
+    let mut k = readout_page();
+    // 6 in the readout and 7 outside it are `2rem` wide, 7 under a hairline
+    let hairline = [
+        (StyleId::Width, t("2rem")),
+        (StyleId::BorderWidthTop, t("-exact-hairline")),
+        (StyleId::BorderStyleTop, t("solid")),
+    ];
+    let mut ops = Vec::from(view(7, NodeType::View, &hairline));
+    ops.extend(view(8, NodeType::View, &[(StyleId::FontSize, t("10cqw"))]));
+    ops.push(style(6, &[(StyleId::Width, t("2rem"))]));
+    ops.extend([children(3, [4, 6, 8]), children(1, [2, 7])]);
+    k.apply(0, 2, &ops).unwrap();
+    bar_font(&mut k, 17.0, 500);
+    k.set_host_cover(2, Some(HostCover::Bar)).unwrap();
+    k.set_host_block(3, is(300.0, 44.0)).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(computed(&k, 8).font_size, 30.0, "a tenth of its block");
+    let slot = |k: &Kernel, id| k.arena.slot_of(id).unwrap();
+    let lengths = |k: &Kernel| {
+        let rem = [6, 7].map(|id| k.arena.style(slot(k, id)).width.clone());
+        (rem, k.arena.style(slot(k, 7)).border_widths()[0])
+    };
+    let waits = |k: &mut Kernel, px: f32, scale: f32, change: &dyn Fn(&mut Kernel)| {
+        let before = lengths(k);
+        assert!(k.set_root_font_size(px).unwrap());
+        assert!(k.set_display_scale(scale).unwrap());
+        change(k);
+        assert_eq!(lengths(k), before, "as the last commit left them");
+        let receipt = k.apply(0, k.epoch() + 1, &[]).unwrap();
+        let rem = Points(2.0 * px);
+        assert_eq!(lengths(k), ([rem.clone(), rem], 1.0 / scale));
+        for id in [6, 7] {
+            let key = k.arena.key(slot(k, id));
+            assert!(receipt.touched.contains(&key), "{id} published at {px}");
+        }
+        assert!(receipt.layout_invalidated);
+        receipt
+    };
+    waits(&mut k, 20.0, 2.0, &|k| {
+        crate::txn::relative::RESOLVED.set(0);
+        k.set_bar_item(3, true).unwrap();
+        let resolved = crate::txn::relative::RESOLVED.get();
+        assert_eq!(resolved, 1, "6 alone, whose `2em` reads the bar's size");
+        assert_eq!(computed(k, 6).font_size, 34.0, "2em of the bar's 17");
+    });
+    let bold = waits(&mut k, 24.0, 3.0, &|k| {
+        assert!(k.set_bold_text(true));
+        bar_font(k, 20.0, 500);
+        assert_eq!(computed(k, 6).font_size, 40.0, "2em of the bar's 20");
+        assert_eq!(computed(k, 4).font_weight, 500, "Bold Text waits too");
+    });
+    assert_eq!(computed(&k, 4).font_weight, 700);
+    assert!(bold.touched.contains(&k.arena.key(slot(&k, 4))));
+    k.set_bar_item(3, false).unwrap();
+    waits(&mut k, 16.0, 1.0, &|k| {
+        k.set_host_block(3, None).unwrap();
+        assert_eq!(computed(k, 8).font_size, 80.0, "of the viewport again");
+    });
 }

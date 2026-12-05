@@ -4,7 +4,8 @@
 // or a clip cuts it, a control and who sized it (UIKit's own controls at
 // their own size are the platform's), what a finger at its middle reaches at
 // rest (a bar, the keyboard, a sheet, a system alert, another node) and whether a scroller
-// could move it clear, a filled box's fill and edge, how far a view runs
+// could move it clear, a control whose hit slop alone takes a touch in the
+// window (its box off the screen, or empty), a filled box's fill and edge, how far a view runs
 // past the viewport's sides, and a percentage width its own padding pushes
 // past its parent (LLP 1116.009 D5). UIKit's own labels (a native button's title, a
 // segment's, a list cell's) are text too. Read from the view tree, never a
@@ -18,13 +19,26 @@ extension Agent {
     func check(_ req: [String: Any]) -> [String: Any] {
         finishCheckPicture()
         if req["release"] as? Bool == true { return [:] }
+        let startCheckEpoch = checkEpoch
         let holding = req["capture"] as? Bool == true
-        if holding { checkPicture = preparePicture(req) }
-        else { _ = settleForPicture(); settleMotion() }
+        setPictureHold(true)
+        if holding {
+            let prepared = preparePicture(req)
+            guard checkEpoch == startCheckEpoch, prepared.generation == session.generation else {
+                finishCheckPicture()
+                return ["stale": true, "error": "check: interrupted during preparation"]
+            }
+            checkPicture = prepared
+            CATransaction.flush()
+        } else {
+            _ = settleForPicture()
+            settleMotion()
+        }
         presenter.menus.beginCheck()
         defer { if !holding { finishCheckPicture() } }
         let vp = presenter.viewport
         guard let win = vp.window else { finishCheckPicture(); return ["error": "check: the app has no window yet"] }
+        win.updateTraitsIfNeeded()
         // What lies over a view is what a finger at its middle lands on, not the cell's widening of its field's
         // target: a touch a grouped row leaves to no control falls to the row's field, which covers nothing the
         // row draws (LLP 1116.009 D5).
@@ -101,7 +115,8 @@ extension Agent {
         func reachable(_ v: UIView, hit: UIView?, above: Bool, by: CGFloat = 0, across: Bool = false) -> Bool {
             var at = v.superview
             while let cur = at {
-                if let sv = cur as? UIScrollView, sv.isScrollEnabled, !sv.isHidden, !(hit.map { movesWith($0, sv) } ?? false) {
+                if let sv = cur as? UIScrollView, sv.isScrollEnabled, !sv.isHidden,
+                   across ? sv.allowsHorizontalScroll : sv.allowsVerticalScroll, !(hit.map { movesWith($0, sv) } ?? false) {
                     let i = sv.adjustedContentInset, now = across ? sv.contentOffset.x : sv.contentOffset.y, start = across ? -i.left : -i.top
                     let end = max(start, across ? sv.contentSize.width + i.right - sv.bounds.width : sv.contentSize.height + i.bottom - sv.bounds.height)
                     let room = max(0.5, by)
@@ -110,6 +125,61 @@ extension Agent {
                 at = cur.superview
             }
             return false
+        }
+        /// Whether a box that scrolls sideways holds `v` clipped at rest, its middle `mx` past the box's edge,
+        /// with room to scroll that middle into view without another horizontal clip blocking it (the web's `slides`,
+        /// host/web-js/check.js).
+        let nodeByView = Dictionary(uniqueKeysWithValues: presenter.views.values.map { (ObjectIdentifier($0), $0) })
+        func slides(_ v: UIView, _ mx: CGFloat) -> Bool {
+            var lo = mx, hi = mx, clipped = false
+            func clip(_ box: CGRect) -> Bool {
+                guard box.width > 1 else { return false }
+                if mx >= box.maxX {
+                    clipped = true
+                    guard lo < box.maxX - 0.5 else { return false }
+                } else if mx < box.minX {
+                    clipped = true
+                    guard hi > box.minX + 0.5 else { return false }
+                }
+                lo = max(lo, box.minX); hi = min(hi, box.maxX)
+                return clipped ? lo < hi - 0.5 : lo <= hi
+            }
+            var at = v.superview
+            while let cur = at {
+                if let sv = cur as? UIScrollView, sv.clipsToBounds, !sv.isHidden {
+                    let box = sv.convert(sv.bounds, to: nil)
+                    if sv.isScrollEnabled && sv.allowsHorizontalScroll && movesWith(v, sv) {
+                        let i = sv.adjustedContentInset
+                        let start = -i.left, end = max(start, sv.contentSize.width + i.right - sv.bounds.width)
+                        if end - start > 1 {
+                            lo -= max(0, end - sv.contentOffset.x)
+                            hi += max(0, sv.contentOffset.x - start)
+                        }
+                    }
+                    if !clip(box) { return false }
+                } else if let sup = cur.superview, let owner = nodeByView[ObjectIdentifier(sup)], owner.clipBox === cur {
+                    if !owner.scrollDormant && (!owner.clipsOneAxis || owner.style["overflow_x"]?.string == "clip") &&
+                       (cur.clipsToBounds || cur.layer.masksToBounds) {
+                        if !clip(cur.convert(cur.bounds, to: nil)) { return false }
+                    }
+                } else if let n = nodeByView[ObjectIdentifier(cur)], n.scrollDormant, !n.isHidden {
+                    let box = n.convert(n.bounds, to: nil)
+                    if ["scroll", "auto"].contains(n.style["overflow_x"]?.string ?? ""), !pinned(v, upTo: n) {
+                        let leftRoom = max(0, -n.contentOrigin.x)
+                        let rightRoom = max(0, n.content.width - leftRoom - n.bounds.width)
+                        if leftRoom + rightRoom > 1 {
+                            lo -= rightRoom
+                            hi += leftRoom
+                        }
+                    }
+                    if !clip(box) { return false }
+                } else if cur.clipsToBounds || cur.layer.masksToBounds {
+                    let yOnly = nodeByView[ObjectIdentifier(cur)].map { $0.clipsOneAxis && $0.style["overflow_x"]?.string != "clip" } ?? false
+                    if !yOnly && !clip(cur.convert(cur.bounds, to: nil)) { return false }
+                }
+                at = cur.superview
+            }
+            return clipped
         }
         // The views that hold a safe area (a route's, a pane's, a sheet's, the session's own), each with its area in the
         // window; an item names its own by its place here.
@@ -128,8 +198,12 @@ extension Agent {
                 if let sv = cur as? UIScrollView, sv.isScrollEnabled, !sv.isHidden, movesWith(n, sv) {
                     if !(sv is Viewport) { item["scrolls"] = true }
                     let i = sv.adjustedContentInset, o = sv.contentOffset
-                    for (edge, by) in [("top", o.y + i.top), ("bottom", sv.contentSize.height + i.bottom - sv.bounds.height - o.y),
-                                       ("left", o.x + i.left), ("right", sv.contentSize.width + i.right - sv.bounds.width - o.x)] where by > 0.5 {
+                    for (edge, by, allowed) in [
+                        ("top", o.y + i.top, sv.allowsVerticalScroll),
+                        ("bottom", sv.contentSize.height + i.bottom - sv.bounds.height - o.y, sv.allowsVerticalScroll),
+                        ("left", o.x + i.left, sv.allowsHorizontalScroll),
+                        ("right", sv.contentSize.width + i.right - sv.bounds.width - o.x, sv.allowsHorizontalScroll),
+                    ] where allowed && by > 0.5 {
                         room[edge] = max(room[edge] ?? 0, Double(r2(by)))
                     }
                 }
@@ -148,11 +222,17 @@ extension Agent {
                     ["safe": rect(view.convert(view.bounds.inset(by: view.safeAreaInsets), to: nil))]) { x, _ in x }))
             }
         }
-        /// The part of the screen `v` can show in: each scroller holding it cuts its content at its edges.
-        func shown(_ v: UIView) -> CGRect {
-            var r = port
-            Self.scrollClips(of: v) { _, box in r = r.intersection(box) }
-            return r
+        /// The part of the screen `v` can show in: each scroller holding it cuts its content at its edges, with the
+        /// vertical span kept independent of horizontal clip disjointness so a nested scroller past an outer
+        /// horizontal scroller's edge still reaches `slides`.
+        func shown(_ v: UIView) -> (rect: CGRect, y: (min: CGFloat, max: CGFloat)?) {
+            var r = port, loY = port.minY, hiY = port.maxY
+            Self.scrollClips(of: v) { _, box in
+                r = r.intersection(box)
+                loY = max(loY, box.minY)
+                hiY = min(hiY, box.maxY)
+            }
+            return (r, loY < hiY ? (loY, hiY) : nil)
         }
         /// The part of box `b` (`v`'s, in the window) that is presented: each clipping view above it (a scroller, a list,
         /// a box that hides its overflow) cuts it at its edges (LLP 1116.006 D5), and a bar over the screen's edge cuts
@@ -239,14 +319,16 @@ extension Agent {
             // Past the screen's top or bottom, or its scroller's, where nothing scrolls it in: a column taller than
             // the screen, a row past a scroller's end. Whatever is over that point covers nothing the scroller cut
             // away: a row past a tab's scroller, under the tab bar the agent paints there, was one (LLP 1116.003).
-            let seen = shown(v)
-            if seen.isNull || b.midY >= seen.maxY || b.midY < seen.minY {
-                let up = seen.isNull ? b.midY < port.midY : b.midY < seen.minY
-                let screen = seen.isNull || b.midY >= port.maxY || b.midY < port.minY
+            let (seen, seenY) = shown(v)
+            let p = CGPoint(x: min(max(b.midX, port.minX + 1), port.maxX - 1), y: min(max(b.midY, port.minY + 1), port.maxY - 1))
+            // A card's row over keys its cover holds clear is over no keyboard (KeysCoverIOS.swift)
+            let overClearedKeys = KeysCover.takes(v, at: p)
+            if !overClearedKeys, seenY == nil || b.midY >= seenY!.max || b.midY < seenY!.min {
+                let up = seenY.map { b.midY < $0.min } ?? (b.midY < port.midY)
+                let screen = seenY == nil || b.midY >= port.maxY || b.midY < port.minY
                 return reachable(v, hit: nil, above: up) ? nil : ["kind": "offscreen", "name": "the \(up ? "top" : "bottom") of \(screen ? "the screen" : "its scroller")"]
             }
-            let p = CGPoint(x: min(max(b.midX, port.minX + 1), port.maxX - 1), y: min(max(b.midY, port.minY + 1), port.maxY - 1))
-            if let top = keyboard, p.y >= top {
+            if let top = keyboard, p.y >= top, !overClearedKeys {
                 return reachable(v, hit: nil, above: false) ? nil : ["kind": "keyboard", "name": "the software keyboard"]
             }
             guard let hit = win.hitTest(p, with: nil), hit !== v, !hit.isDescendant(of: v), !v.isDescendant(of: hit), !inPlatformMenu(hit) else { return nil }
@@ -285,8 +367,11 @@ extension Agent {
                 beneath = rect(top.convert(top.bounds, to: nil)).merging(["by": Int(top.id)]) { x, _ in x }
             }
             let cb = barBox ?? whole.convert(whole.bounds, to: nil), side = bar != nil && cb.height > cb.width
-            let above = side ? cb.midX < seen.midX : cb.midY < seen.midY
+            let midX = seen.isNull ? port.midX : seen.midX
+            let midY = seenY.map { ($0.min + $0.max) / 2 } ?? port.midY
+            let above = side ? cb.midX < midX : cb.midY < midY
             if reachable(v, hit: hit, above: above, by: side ? (above ? cb.maxX - p.x : p.x - cb.minX) : above ? cb.maxY - p.y : p.y - cb.minY, across: side) { return nil }
+            if slides(v, b.midX) { return nil }
             let sheet = presenter.surface(containing: hit).map { ($0.kind == .route || $0.kind == .dialog) && !v.isDescendant(of: $0.view) } ?? false
             let barName = bar.map { Agent.isFloatingBar($0) ? "UIKit's floating bar" : String(describing: Swift.type(of: $0)) }
             var c: [String: Any] = ["kind": barName != nil ? "bar" : sheet ? "sheet" : "node", "name": barName ?? String(describing: Swift.type(of: hit))]
@@ -453,6 +538,7 @@ extension Agent {
             if observing, let n = v as? NodeView {
                 guard !n.inert, !n.cssVisibilityHidden, !presenter.navigation.isInactiveRoute(containing: n), !unjudged.contains(ObjectIdentifier(n)) else { return }
                 let b = box
+                let start = items.count
                 observeScroll(n, b)
                 if b.width > 0, b.height > 0, b.intersects(port) || b.intersects(win.bounds) {
                     var item: [String: Any] = rect(b).merging(["id": Int(n.id)]) { x, _ in x }
@@ -487,12 +573,23 @@ extension Agent {
                     paragraph(n, b, alpha: a, into: &item)
                     if item["text"] != nil { item["squeezed"] = true; items.append(item) }
                 } else if b.width > 0, b.height > 0, b.maxX > port.minX, b.minX < port.maxX {
-                    // Off the screen: only a control out of reach (past its top or bottom, and nothing scrolls to it) is anything.
+                    // Past the screen's top or bottom where nothing scrolls to it: a control out of reach.
                     var item: [String: Any] = rect(b).merging(["id": Int(n.id)]) { x, _ in x }
                     if let layerBelow { item["layer"] = layerBelow }
                     control(n, b, into: &item)
                     var ignored: [String: Any]?
                     if item["control"] != nil, let c = cover(n, b, beneath: &ignored), c["kind"] as? String == "offscreen" { item["cover"] = c; items.append(item) }
+                }
+                // A control with nothing of its box in the window, whose slop may take a touch there
+                // (`tapAreaOnly`): `observeTargetReach` removes it where the hit test gives it none.
+                if b.isEmpty || !b.intersects(win.bounds), !items[start...].contains(where: { $0["control"] != nil }) {
+                    let tapBox = n.convert(n.hitBounds, to: win)
+                    if tapBox != b, !tapBox.isEmpty, tapBox.intersects(win.bounds) {
+                        var item = rect(b).merging(["id": Int(n.id)]) { x, _ in x }
+                        if let layerBelow { item["layer"] = layerBelow }
+                        control(n, b, withBacking: false, into: &item)
+                        if item["control"] != nil { item["tapAreaOnly"] = true; items.append(item) }
+                    }
                 }
                 // What scrolls sideways or clips keeps its children's overflow its own. A scroll view does so only where its
                 // author wrote its `overflow-x`: a vertical one's x is `auto` by CSS's rule, and UIKit neither pans nor shows
@@ -512,8 +609,154 @@ extension Agent {
             let text = spec.runs.filter { !$0.hidden }.map(\.text).joined().split(whereSeparator: \.isWhitespace).joined(separator: " ")
             guard !text.isEmpty else { return }
             item["text"] = text.count > 40 ? String(text.prefix(39)) + "…" : text
-            if var fg = rgba(spec.color) { fg[3] = Double(r2(CGFloat(fg[3]) * alpha)); item["fg"] = fg }
-            if let under = backing(n, b) {
+            let layout = n.paragraphLayout()
+            let box = n.paragraphBox()
+            // UTF-16 ranges of glyphs CoreText actually paints inside unclipped lines
+            // (excluding truncated/clamped text, the synthetic ellipsis token, and overflow-clipped lines).
+            let clipHeight: CGFloat? = (n.overflowClips || n.clipBox != nil) ? n.contentBox().height : nil
+            let paintedRanges: [Range<Int>]? = layout.map { p in
+                var ranges: [Range<Int>] = []
+                for i in p.lines.indices {
+                    if let limit = clipHeight, i < p.lineBottoms.count {
+                        let lineTop = i == 0 ? 0 : p.lineBottoms[i - 1]
+                        if p.lineBottoms[i] <= 0 || lineTop >= limit - 0.5 { continue }
+                    }
+                    let drawnLine = spec.ellipsis ? p.ellipsized(i, spec: spec, width: box.width) : p.lines[i]
+                    for case let ctRun as CTRun in (CTLineGetGlyphRuns(drawnLine) as [AnyObject]) {
+                        let attrs = CTRunGetAttributes(ctRun) as NSDictionary
+                        if attrs[NSAttributedString.Key.exactTruncation] != nil { continue }
+                        let r = CTRunGetStringRange(ctRun)
+                        if r.length > 0 { ranges.append(r.location..<(r.location + r.length)) }
+                    }
+                }
+                return ranges
+            }
+            let runEnds = layout?.shape?.identity.runEnds
+            let baseRole = n.systemColor("text_color")
+            let baseFg: [Double]? = rgba(spec.color).map { var c = $0; c[3] = Double(r2(CGFloat(c[3]) * alpha)); return c }
+            let paraSize = Double(n.number("font_size", PageFacts.defaultRootFontSize))
+            let paraWeight = Double(n.number("font_weight", 400))
+            let paintedInlines = (n.props["markup"] != "markdown" && n.props["text"] == nil) ? n.inlineText.filter(\.paints) : []
+            let under = backing(n, b)
+            func composite(_ over: [Double], onto under: [Double]?) -> [Double] {
+                let oa = over[3]
+                guard let under else { return over }
+                let ua = under[3], outA = oa + ua * (1 - oa)
+                guard outA > 0.0001 else { return [0, 0, 0, 0] }
+                let ch: (Int) -> Double = { i in Double(r2(CGFloat((over[i] * oa + under[i] * ua * (1 - oa)) / outA))) }
+                return [ch(0), ch(1), ch(2), Double(r2(CGFloat(outA)))]
+            }
+            func paintedRunText(_ raw: String, start: Int, end: Int) -> String {
+                guard let ranges = paintedRanges else { return raw }
+                guard !ranges.isEmpty else { return "" }
+                let ns = raw as NSString
+                let len = ns.length
+                var out = ""
+                for r in ranges {
+                    let lo = max(r.lowerBound, start), hi = min(r.upperBound, end)
+                    if hi > lo {
+                        let localLo = lo - start, localLen = min(hi - lo, len - localLo)
+                        if localLo >= 0, localLen > 0 {
+                            out += ns.substring(with: NSRange(location: localLo, length: localLen))
+                        }
+                    }
+                }
+                return out
+            }
+            // Collect only foregrounds painted by visible non-whitespace runs that survive
+            // layout/clamping, with each run's own role, fixed-ink flag, background, size, and weight.
+            var visibleRuns: [[String: Any]] = []
+            var seenRunKeys = Set<String>()
+            var utf16Cursor = 0
+            for (idx, run) in spec.runs.enumerated() {
+                let runStart = (runEnds != nil && idx < runEnds!.count) ? (idx == 0 ? 0 : runEnds![idx - 1]) : utf16Cursor
+                let runEnd = (runEnds != nil && idx < runEnds!.count) ? runEnds![idx] : (utf16Cursor + (run.box != nil ? 1 : run.text.utf16.count))
+                utf16Cursor = runEnd
+                guard !run.hidden else { continue }
+                let surviving = paintedRunText(run.text, start: runStart, end: runEnd)
+                let runText = surviving.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                guard !runText.isEmpty, var runFg = rgba(run.color ?? spec.color) else { continue }
+                let hasInlineBg = run.background != nil || !run.outerBackgrounds.isEmpty
+                // When a run shares an opacity group with its own fill, UIKit composites
+                // glyphs onto the fill inside that group and fades the combined group once.
+                let commonOpacityCount: Int = {
+                    guard hasInlineBg else { return 0 }
+                    let bgOpacity = run.background != nil ? run.backgroundOpacity : (run.outerBackgrounds.first?.opacity ?? [])
+                    return zip(run.opacity, bgOpacity).prefix(while: { $0.0 == $0.1 }).count
+                }()
+                let sharedGroupAlpha: CGFloat = hasInlineBg
+                    ? run.opacity.prefix(commonOpacityCount).reduce(alpha) { $0 * CGFloat($1.alpha) }
+                    : 1.0
+                let fgLocalAlpha: CGFloat = hasInlineBg
+                    ? run.opacity.dropFirst(commonOpacityCount).reduce(1.0) { $0 * CGFloat($1.alpha) }
+                    : run.opacity.reduce(alpha) { $0 * CGFloat($1.alpha) }
+                runFg[3] = Double(r2(CGFloat(runFg[3]) * fgLocalAlpha))
+                guard runFg[3] * Double(sharedGroupAlpha) > 0.005 else { continue }
+                let runRole: String? = {
+                    if n.props["markup"] == "markdown" {
+                        return (run.color == nil || run.color == spec.color) ? baseRole : nil
+                    }
+                    if n.props["text"] != nil {
+                        return baseRole
+                    }
+                    if idx < paintedInlines.count, !paintedInlines[idx].fixedInk,
+                       case .object(let o)? = paintedInlines[idx].colorRef {
+                        return o["sys"]?.string
+                    }
+                    return run.color == nil ? baseRole : nil
+                }()
+                let runFixed = runRole == nil && run.fixedInk
+                // Inline backgrounds (outer containers outermost-first, then the run's own pill).
+                var runBg: [Double]? = nil
+                for outer in run.outerBackgrounds.reversed() {
+                    if var bg = rgba(outer.color) {
+                        let outerAlpha: CGFloat = outer.opacity.count >= commonOpacityCount
+                            ? outer.opacity.dropFirst(commonOpacityCount).reduce(1.0) { $0 * CGFloat($1.alpha) }
+                            : outer.opacity.reduce(alpha) { $0 * CGFloat($1.alpha) } / max(sharedGroupAlpha, 0.0001)
+                        bg[3] = Double(r2(min(1.0, CGFloat(bg[3]) * outerAlpha)))
+                        if bg[3] > 0.005 { runBg = composite(bg, onto: runBg) }
+                    }
+                }
+                if let ownBg = run.background, var bg = rgba(ownBg) {
+                    let bgLocalAlpha = run.backgroundOpacity.dropFirst(commonOpacityCount).reduce(1.0) { $0 * CGFloat($1.alpha) }
+                    bg[3] = Double(r2(CGFloat(bg[3]) * bgLocalAlpha))
+                    if bg[3] > 0.005 { runBg = composite(bg, onto: runBg) }
+                }
+                let groupAlphaVal: Double? = (runBg != nil && sharedGroupAlpha < 0.999) ? Double(r2(sharedGroupAlpha)) : nil
+                if runBg == nil && hasInlineBg {
+                    runFg[3] = Double(r2(CGFloat(runFg[3]) * sharedGroupAlpha))
+                }
+                let runSize = Double(r2(run.size)), runWeight = Double(run.weight)
+                let runKey = "\(runFg)|\(runBg?.description ?? "")|\(groupAlphaVal?.description ?? "")|\(runSize)|\(runWeight)|\(runRole ?? "")|\(runFixed)"
+                guard seenRunKeys.insert(runKey).inserted else { continue }
+                var entry: [String: Any] = [
+                    "fg": runFg,
+                    "size": runSize,
+                    "weight": runWeight,
+                    "text": runText.count > 40 ? String(runText.prefix(39)) + "…" : runText,
+                ]
+                if let runRole { entry["role"] = runRole }
+                if runFixed { entry["fixed"] = true }
+                if let runBg { entry["bg"] = runBg }
+                if let groupAlphaVal { entry["groupAlpha"] = groupAlphaVal }
+                visibleRuns.append(entry)
+            }
+            if let first = visibleRuns.first, let firstFg = first["fg"] as? [Double] {
+                let firstSize = (first["size"] as? Double) ?? paraSize
+                let firstWeight = (first["weight"] as? Double) ?? paraWeight
+                item["fg"] = firstFg
+                item["size"] = firstSize
+                item["weight"] = firstWeight
+                if first["fixed"] as? Bool == true { item["fgFixed"] = true }
+                if visibleRuns.count > 1 || firstFg != baseFg || (first["role"] as? String) != baseRole
+                    || first["bg"] != nil || first["fixed"] != nil
+                    || abs(firstSize - paraSize) > 0.05 || firstWeight != paraWeight {
+                    item["fgRuns"] = visibleRuns
+                }
+            } else {
+                item["size"] = paraSize; item["weight"] = paraWeight
+            }
+            if let under {
                 item["bg"] = under.bg; item["on"] = under.by == Int(n.id) ? "own" : under.by.map { $0 as Any } ?? "page"
                 if under.solid { item["solid"] = true }
                 // On the accent's fill (LLP 1116.020 D7): the box that paints it follows the tint.
@@ -523,7 +766,6 @@ extension Agent {
                     at = cur.superview
                 }
             }
-            item["size"] = Double(n.number("font_size", PageFacts.defaultRootFontSize)); item["weight"] = Double(n.number("font_weight", 400))
             if let role = n.systemColor("text_color") { item["fgRole"] = role }
             if spec.lineClamp > 0 || spec.ellipsis { item["clamp"] = true }
             if spec.ellipsis { item["ellipsis"] = true }
@@ -543,8 +785,8 @@ extension Agent {
                 up = cur.superview
             }
             // Its text against its own box, and the first ancestor that clips part of it away (never one that scrolls).
-            if let p = n.paragraphLayout() {
-                let content = n.contentBox(), box = n.paragraphBox()
+            if let p = layout {
+                let content = n.contentBox()
                 let widths = p.lines.map { CGFloat(CTLineGetTypographicBounds($0, nil, nil, nil) - CTLineGetTrailingWhitespaceWidth($0)) }
                 let dx = (widths.max() ?? 0) - content.width, dy = p.height - content.height
                 if dx > 1 || dy > 1 { item["over"] = [Double(r2(max(0, dx))), Double(r2(max(0, dy)))]; if n.overflowClips || n.clipBox != nil { item["clips"] = true } }
@@ -578,7 +820,7 @@ extension Agent {
             }
         }
 
-        func control(_ n: NodeView, _ b: CGRect, into item: inout [String: Any]) {
+        func control(_ n: NodeView, _ b: CGRect, withBacking: Bool = true, into item: inout [String: Any]) {
             let native = n.subviews.first { $0 is UIControl && !($0 is UITextField) }
             guard n.takesPress || n.actsAsButton || n.field != nil || n.textArea != nil || native != nil else { return }
             item["control"] = n.field != nil || n.textArea != nil ? "field" : native.map { String(describing: Swift.type(of: $0)) } ?? (n.kind == "button" ? "button" : "press")
@@ -590,7 +832,7 @@ extension Agent {
             }
             item["sized"] = platform ? "platform" : "author"
             if n.disabled { item["disabled"] = true }
-            if item["on"] == nil, let under = backing(n, b) {
+            if withBacking, item["on"] == nil, let under = backing(n, b) {
                 item["on"] = under.by == Int(n.id) ? "own" : under.by.map { $0 as Any } ?? "page"
                 if under.solid { item["solid"] = true }
             }
@@ -842,13 +1084,15 @@ extension Agent {
                     return max(0, most - max(0, min(r, hi) - max(l, lo)))
                 }
                 if sx > 0 {
-                    let more = gain(revealable.minX, revealable.maxX, clip.minX, clip.maxX, sx * (offset.x + i.left),
-                                    sx * (sv.contentSize.width + i.right - sv.bounds.width - offset.x))
+                    let back = sv.allowsHorizontalScroll ? offset.x + i.left : 0
+                    let end = sv.allowsHorizontalScroll ? sv.contentSize.width + i.right - sv.bounds.width - offset.x : 0
+                    let more = gain(revealable.minX, revealable.maxX, clip.minX, clip.maxX, sx * back, sx * end)
                     if abs(seen.minX - clip.minX) < 0.01 || abs(seen.maxX - clip.maxX) < 0.01 { dx = max(dx, more) }
                 }
                 if sy > 0 {
-                    let more = gain(revealable.minY, revealable.maxY, clip.minY, clip.maxY, sy * (offset.y + i.top),
-                                    sy * (sv.contentSize.height + i.bottom - sv.bounds.height - offset.y))
+                    let back = sv.allowsVerticalScroll ? offset.y + i.top : 0
+                    let end = sv.allowsVerticalScroll ? sv.contentSize.height + i.bottom - sv.bounds.height - offset.y : 0
+                    let more = gain(revealable.minY, revealable.maxY, clip.minY, clip.maxY, sy * back, sy * end)
                     if abs(seen.minY - clip.minY) < 0.01 || abs(seen.maxY - clip.maxY) < 0.01 { dy = max(dy, more) }
                 }
             }
@@ -858,6 +1102,7 @@ extension Agent {
                 items[index]["reach"] = reach.map { [$0.minX, $0.minY, $0.maxX, $0.maxY].map(Agent.r2) }
             }
         }
+        items.removeAll { $0["tapAreaOnly"] != nil && ($0["reach"] as? [Any])?.isEmpty != false }
     }
 
     private static func hitStrips(in r: CGRect, edges: [CGRect], curved: [CGRect], takes: (CGPoint) -> Bool) -> [CGRect] {
@@ -905,6 +1150,23 @@ extension Agent {
         if let top = presenter.keyboardTop { return top }
         guard let container = presenter.keyboardContainer, let top = presenter.keyboardGuideTop(in: container) else { return nil }
         return container.convert(CGPoint(x: 0, y: top), to: nil).y
+    }
+}
+
+extension Agent {
+    /// `boxes` (the test runner's comparison with a fresh build, `rebuild`): each shown node's box in the content of
+    /// the nearest scroller around it, so how far a page or a list is scrolled does not count, else in the window.
+    /// The box is the view's whole bounds, a reach past its laid-out box included: a reach kept from before is
+    /// what the comparison is for.
+    func boxes() -> [String: Any] {
+        var boxes: [String: [Double]] = [:]
+        for (id, v) in presenter.views where v.window != nil {
+            let chain = sequence(first: v as UIView, next: { $0.superview })
+            guard !chain.contains(where: { $0.isHidden || $0.alpha == 0 }) else { continue }
+            let f = v.convert(v.bounds, to: chain.dropFirst().first { $0 is UIScrollView })
+            boxes[String(id)] = [f.minX, f.minY, f.width, f.height].map(Agent.r2)
+        }
+        return ["boxes": boxes]
     }
 }
 #endif

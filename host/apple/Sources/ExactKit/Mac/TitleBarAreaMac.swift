@@ -142,6 +142,49 @@ enum TitleBarAreaMac {
     }
 }
 
+#if EXACT_INSPECT
+extension TitleBarAreaMac {
+    /// The region AppKit last gave the window server to move `window` by. The rows hold x spans
+    /// from their y up to the next row's, in window points from the bottom left. It holds the title
+    /// bar, with or without the overlay's toolbar, less the window controls and the visible, enabled
+    /// controls that accept first responder. No public API reports it (LLP 1039 D8).
+    /// AppKit stores each row's y, length in words and span ends as 32-bit words. Rows run from
+    /// the least y to a sentinel of the greatest integer. Nil where the record does not read.
+    static func movingRegion(of window: NSWindow) -> [(y: CGFloat, spans: [Range<CGFloat>])]? {
+        let record = NSSelectorFromString("_lastDragRegionData")
+        guard window.responds(to: record), let data = window.perform(record)?.takeUnretainedValue() as? Data else { return nil }
+        let words = data.withUnsafeBytes { bytes in (0..<bytes.count / 4).map { bytes.loadUnaligned(fromByteOffset: $0 * 4, as: Int32.self) } }
+        var rows: [(y: CGFloat, spans: [Range<CGFloat>])] = []
+        var at = 0
+        while at + 1 < words.count, words[at] != .max {
+            let length = Int(words[at + 1])
+            guard length >= 2, length % 2 == 0, at + length <= words.count else { return nil }
+            let ends = words[(at + 2)..<(at + length)].map { CGFloat($0) }
+            var spans: [Range<CGFloat>] = []
+            for i in stride(from: 0, to: ends.count, by: 2) {
+                guard ends[i] <= ends[i + 1] else { return nil }
+                spans.append(ends[i]..<ends[i + 1])
+            }
+            rows.append((CGFloat(words[at]), spans))
+            at += length
+        }
+        return at < words.count && !rows.isEmpty ? rows : nil
+    }
+
+    /// Whether a person's drag from window point `p` moves the window: `movingRegion` holds it.
+    /// Real input on macOS 27.0.1 (LLP 1039 D8): a click on a box the page paints in the region
+    /// reaches it, and a press that moves moves the window from its second dragged event. A control
+    /// behind the page over the box takes it out of the region and the window stays; `isMovable =
+    /// false` from the mouse-down does not stop the move.
+    static func windowServerMoves(_ window: NSWindow, at p: NSPoint) -> Bool {
+        guard window.isMovable, window.styleMask.contains(.titled), window.styleMask.contains(.fullSizeContentView),
+              !window.styleMask.contains(.fullScreen), p.y > window.contentLayoutRect.maxY,
+              let rows = movingRegion(of: window) else { return false }
+        return rows.last { $0.y <= p.y }?.spans.contains { $0.contains(p.x) } ?? false
+    }
+}
+#endif
+
 extension ExactSession {
     /// The title-bar area (`TitleBarAreaMac`): x, y, width, height, or none.
     public func titlebarArea(_ rect: [CGFloat]?) {

@@ -194,6 +194,8 @@ pub struct GridTracks {
     finite: bool,
     #[cfg(target_arch = "wasm32")]
     valid: bool,
+    #[cfg(target_arch = "wasm32")]
+    several: bool,
 }
 
 impl Default for GridTracks {
@@ -208,6 +210,8 @@ impl Default for GridTracks {
             finite: true,
             #[cfg(target_arch = "wasm32")]
             valid: true,
+            #[cfg(target_arch = "wasm32")]
+            several: false,
         }
     }
 }
@@ -227,6 +231,8 @@ impl GridTracks {
         let finite = tracks.iter().cloned().all(track_finite);
         #[cfg(target_arch = "wasm32")]
         let valid = tracks.len() <= MAX_GRID_TRACKS && tracks.iter().cloned().all(track_valid);
+        #[cfg(target_arch = "wasm32")]
+        let several = tracks.len() > 1;
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             components: tracks.into_iter().map(GridTrackComponent::Single).collect(),
@@ -237,6 +243,8 @@ impl GridTracks {
             finite,
             #[cfg(target_arch = "wasm32")]
             valid,
+            #[cfg(target_arch = "wasm32")]
+            several,
         }
     }
 
@@ -275,6 +283,8 @@ impl GridTracks {
         #[cfg(target_arch = "wasm32")]
         let finite = components.iter().all(component_finite);
         let valid = tracks_valid(&components, &line_names, &css);
+        #[cfg(target_arch = "wasm32")]
+        let several = components_several(&components);
         let value = Self {
             #[cfg(not(target_arch = "wasm32"))]
             components,
@@ -285,6 +295,8 @@ impl GridTracks {
             finite,
             #[cfg(target_arch = "wasm32")]
             valid,
+            #[cfg(target_arch = "wasm32")]
+            several,
         };
         valid.then_some(value)
     }
@@ -363,6 +375,28 @@ impl GridTracks {
         })
     }
 
+    /// Whether a track's calculation holds a viewport unit (`vw`, `vh`, `vmin`, `vmax`, …).
+    pub(crate) fn reads_viewport(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return false;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.components.iter().any(|c| match c {
+            GridTrackComponent::Single(t) => track_reads_viewport(t.clone()),
+            GridTrackComponent::Repeat(r) => r.tracks.iter().cloned().any(track_reads_viewport),
+        })
+    }
+
+    /// Whether the template can make two or more tracks: it names two or
+    /// more, a fixed `repeat()` naming its tracks once for each repetition,
+    /// or it repeats automatically (`auto-fill`, `auto-fit`), where the
+    /// container's size decides the count.
+    pub fn several(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return self.several;
+        #[cfg(not(target_arch = "wasm32"))]
+        components_several(&self.components)
+    }
+
     /// `count` equal `1fr` tracks.
     pub fn equal(count: usize) -> Self {
         Self::from_tracks(vec![GridTrack::Fr(1.0); count.min(MAX_GRID_TRACKS)])
@@ -389,6 +423,24 @@ impl GridTracks {
         #[cfg(not(target_arch = "wasm32"))]
         self.line_names.clone()
     }
+}
+
+/// `GridTracks::several` of a template's components. A wasm kernel keeps no
+/// components, so it keeps this answer from the parse.
+fn components_several(components: &[GridTrackComponent]) -> bool {
+    let mut named = 0usize;
+    for component in components {
+        named = named.saturating_add(match component {
+            GridTrackComponent::Single(_) => 1,
+            GridTrackComponent::Repeat(GridRepeat {
+                count: GridRepeatCount::Count(count),
+                tracks,
+                ..
+            }) => usize::from(*count).saturating_mul(tracks.len()),
+            GridTrackComponent::Repeat(_) => return true,
+        });
+    }
+    named > 1
 }
 
 fn tracks_valid(components: &[GridTrackComponent], line_names: &[Vec<String>], css: &str) -> bool {
@@ -632,6 +684,17 @@ fn track_reads_rem(value: GridTrack) -> bool {
     let max = |m| matches!(m, GridTrackMax::Calc(c) if c.reads_rem());
     match value {
         GridTrack::Calc(c) => c.reads_rem(),
+        GridTrack::MinMax(lo, hi) => min(lo) || max(hi),
+        _ => false,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn track_reads_viewport(value: GridTrack) -> bool {
+    let min = |m| matches!(m, GridTrackMin::Calc(c) if c.reads_viewport());
+    let max = |m| matches!(m, GridTrackMax::Calc(c) if c.reads_viewport());
+    match value {
+        GridTrack::Calc(c) => c.reads_viewport(),
         GridTrack::MinMax(lo, hi) => min(lo) || max(hi),
         _ => false,
     }
@@ -1335,6 +1398,9 @@ mod tests {
             "repeat(auto-fit, minmax(min(100%, 200px), 1fr))",
             "repeat(2, minmax(calc(20% + 10px), max(30%, 120px)))",
             "clamp(20px, 25%, 80px) max(10px, 20%)",
+            "min(1vw, 20px)",
+            "clamp(160px, 20vw, 280px) 1fr",
+            "10vw minmax(15vh, 1fr)",
             "calc(10px - 20px)",
             "calc(NaN * 1px)",
             "min(1e100px, 20%)",
@@ -1345,7 +1411,7 @@ mod tests {
         }
         for value in [
             "var(--track)",
-            "min(1vw, 20px)",
+            "min(1cqw, 20px)",
             "min(1em, 20px)",
             "min(1cm, 20px)",
             "minmax(min(1fr, 2fr), 20px)",

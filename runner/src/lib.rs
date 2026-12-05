@@ -87,13 +87,17 @@ pub use host_work::HostWork;
 /// The data handler for a BiDi message from a named browser sandbox (LLP 1020.002 D9).
 pub const SCRIPT_MESSAGE: &str = "event:script.message";
 
+/// Owner-thread stack size (8 MiB), shared with Apple (`host/apple/Sources/ExactCore/Owner.swift`),
+/// Android (`host/android/canvas/src/main/java/dev/exact/canvas/Owner.kt`), and Windows (`host/windows/src/lib.rs`).
+pub const OWNER_STACK_BYTES: usize = 8 << 20;
+
 /// Whether a package calls this source as a handler with JSON arguments and a JSON result.
 pub fn is_package_handler(source: &str) -> bool {
     source.starts_with("tool:") || source == SCRIPT_MESSAGE
 }
 
 pub mod runner;
-pub use runner::QueuedSendReplacer;
+pub use runner::{names_app, QueuedSendReplacer};
 pub mod sandbox;
 pub mod save_file;
 /// The picker's helpers a host shares (LLP 1069.002): types by name,
@@ -108,8 +112,11 @@ pub mod native_geometry;
 pub mod rows;
 pub mod secrets;
 pub mod share;
+pub mod share_ack;
+pub mod show_file;
 pub mod sound;
 pub mod stdlib;
+pub mod storage;
 pub mod store;
 pub mod stream_timing;
 pub mod strings;
@@ -130,7 +137,7 @@ pub use exact_canvas;
 pub use exact_plan::{Items, Str, Value};
 pub use format::formatting;
 pub use head::Head;
-pub use instance::{DocNode, DocTree, DocTreeError, ListLinks, SurfaceUpdate, LISTS};
+pub use instance::{Anchors, DocNode, DocTree, DocTreeError, ListLinks, SurfaceUpdate, LISTS};
 pub use list_api::{set_bootstrap_extent, set_lead_scale};
 pub use list_api::{
     Align, AnchorCorrection, CollectionFeedback, CollectionFill, CollectionFixed, CollectionRow,
@@ -150,20 +157,20 @@ pub use request::{
 pub use runner::{
     canvas_engine, launch_matches, press_writes_router, routing, virtual_frame, Advanced, Announce,
     AuthLinks, BackgroundState, BlockPlacement, CallOrigin, CanvasEngine, CanvasLink, CanvasList,
-    Carried, Checkpoint, Command, Completion, CompletionCapability, CompletionReply,
+    Carried, Changed, Checkpoint, Command, Completion, CompletionCapability, CompletionReply,
     CompletionSubscription, Console, ControlValue, DataError, DataSource, DataSourceWrapper,
-    DeviceLinks, DrawReply, DrawRequest, Drawn, DropEffect, DropEvent, Event, FieldSelection,
-    FormatLink, Geometry, GeometryLink, Hold, HoldAnswer, InFlight, InputDetails, Interrupt,
-    Intersection, KeyModifiers, KeyboardEvent, Limits, ListTextPolicy, ListTextPosition,
-    MouseEvent, Native, NativeCall, NativeHandler, Overlaid, Picked, PickerLinks, PickerRequest,
-    PointerEvent, PreloadWake, Report, Reporter, ResizeRect, ResourceChange, RouteInspector,
-    RouterChange, RouterLink, Routing, Runner, RunnerError, RunnerLinks, ScrollEvent,
-    SelectionDirection, SnapshotModule, SocketReader, SocketState, StackSplit, StreamCount,
-    SurfaceAnswer, Target, Timed, UploadEnd, UploadMark, WheelEvent, Write, BACKGROUND,
-    JOURNAL_RING, MAX_CLOCK_MS, PICKED, QUEUE_BOUND, RESIZE_UNDELIVERED, TIMER_FIRE_LIMIT,
-    VIRTUAL_FRAME_MS,
+    DeviceLinks, DragDataItem, DrawReply, DrawRequest, Drawn, DropEffect, DropEvent, DueMode,
+    Event, FieldSelection, FormatLink, Geometry, GeometryLink, Hold, HoldAnswer, InFlight,
+    InputCommit, InputDetails, Interrupt, Intersection, KeyModifiers, KeyboardEvent, Limits,
+    ListTextPolicy, ListTextPosition, MouseEvent, Native, NativeCall, NativeHandler, Overlaid,
+    Picked, PickerLinks, PickerRequest, PointerEvent, PreloadWake, Report, Reporter, ResizeRect,
+    ResourceChange, RouteInspector, RouterChange, RouterLink, Routing, Runner, RunnerError,
+    RunnerLinks, ScrollEvent, SelectionDirection, SnapshotModule, SocketBuffer, SocketPublished,
+    SocketReader, SocketState, StackSplit, StreamCount, SurfaceAnswer, Target, Timed, UploadEnd,
+    UploadMark, WheelEvent, Write, BACKGROUND, JOURNAL_RING, MAX_CLOCK_MS, PICKED, QUEUE_BOUND,
+    RESIZE_UNDELIVERED, TIMER_FIRE_LIMIT, VIRTUAL_FRAME_MS,
 };
-pub use runner::{AppState, Forma, LiveApplied, LiveRefusal, Place};
+pub use runner::{AppState, Forma, GrantsData, LiveApplied, LiveRefusal, Place};
 pub use runner::{
     Audio, CallHow, Lists, ModuleLinks, Modules, PresenceSecrets, TextAxes, Tools, WakeHow,
 };

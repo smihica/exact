@@ -30,6 +30,138 @@ final class NavigationCollapseIOSTests: XCTestCase {
 
     private func spin(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
 
+    private func titleRoot() -> (Presenter, UINavigationController, RouteController) {
+        let presenter = Presenter()
+        let route = RouteController(NodeView(id: 1, kind: "view", presenter: presenter))
+        let nav = UINavigationController(rootViewController: route)
+        nav.navigationBar.prefersLargeTitles = true
+        presenter.navigationHost.registerStack(nav)
+        route.host = presenter.navigationHost
+        route.navigationItem.largeTitleDisplayMode = .always
+        return (presenter, nav, route)
+    }
+
+    func testTheFirstTitleLayoutUsesTheCurrentScrollerAndLetsAShownStackRebindOffscreen() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "a full-screen cover takes the first stack out of the window") }
+        let (presenter, nav, route) = titleRoot()
+        let stack = try XCTUnwrap(presenter.navigationHost.stacks[ObjectIdentifier(nav)])
+        let first = UIScrollView(), second = UIScrollView()
+        route.view.addSubview(first)
+        route.view.addSubview(second)
+        route.navigationItem.largeTitleDisplayMode = .never
+        route.collapseScrollView = first
+        XCTAssertTrue(route.projectTopScrollForInitialTitle(first))
+        XCTAssertTrue(route.contentScrollView(for: .top) === first)
+
+        route.navigationItem.largeTitleDisplayMode = .always
+        route.collapseScrollView = second
+        XCTAssertTrue(route.waitsForInitialTitleLayout(in: nav))
+        XCTAssertTrue(route.projectTopScrollForInitialTitle(second), "clear the scroller that left")
+        first.removeFromSuperview()
+        XCTAssertNil(route.contentScrollView(for: .top))
+        XCTAssertFalse(route.projectTopScrollForInitialTitle(second), "an unchanged wait needs no bar layout")
+        route.collapseScrollView = nil
+        XCTAssertFalse(route.projectTopScrollForInitialTitle(nil))
+        route.collapseScrollView = second
+        XCTAssertFalse(route.projectTopScrollForInitialTitle(second))
+
+        let window = UIWindow(windowScene: scene)
+        self.window = window
+        window.rootViewController = nav
+        window.makeKeyAndVisible()
+        if #available(iOS 27.0, *) {
+            waitFor("the route is in the window") { route.view.window === window }
+            route.finishInitialTitleLayout()
+        } else {
+            waitFor("the stack has laid out in the window") { stack.laidOutInWindow }
+        }
+        XCTAssertTrue(stack.laidOutInWindow)
+        XCTAssertTrue(route.contentScrollView(for: .top) === second)
+
+        let cover = UIViewController()
+        cover.modalPresentationStyle = .fullScreen
+        nav.present(cover, animated: false)
+        waitFor("the full-screen cover detaches the stack") { nav.view.window == nil }
+        XCTAssertFalse(route.waitsForInitialTitleLayout(in: nav))
+        route.collapseScrollView = nil
+        XCTAssertTrue(route.projectTopScrollForInitialTitle(nil))
+        XCTAssertNil(route.contentScrollView(for: .top))
+        route.view.addSubview(first)
+        route.collapseScrollView = first
+        XCTAssertTrue(route.projectTopScrollForInitialTitle(first))
+        second.removeFromSuperview()
+        cover.dismiss(animated: false)
+        waitFor("the stack returns to the window") { route.view.window === window }
+        XCTAssertTrue(route.contentScrollView(for: .top) === first)
+    }
+
+    func testAWaitingTopSelectionFollowsTheTitleModeStackPositionAndNativeOwner() {
+        let (presenter, nav, route) = titleRoot()
+        let scroll = UIScrollView(), native = UIScrollView()
+        route.view.addSubview(scroll)
+        route.view.addSubview(native)
+        route.collapseScrollView = scroll
+        XCTAssertFalse(route.projectTopScrollForInitialTitle(scroll))
+
+        route.navigationItem.largeTitleDisplayMode = .never
+        XCTAssertTrue(route.projectTopScrollForInitialTitle(scroll))
+        XCTAssertTrue(route.contentScrollView(for: .top) === scroll)
+        route.navigationItem.largeTitleDisplayMode = .always
+        XCTAssertTrue(route.projectTopScrollForInitialTitle(scroll))
+        XCTAssertNil(route.contentScrollView(for: .top))
+
+        nav.navigationBar.prefersLargeTitles = false
+        XCTAssertTrue(route.projectTopScrollForInitialTitle(scroll))
+        XCTAssertTrue(route.contentScrollView(for: .top) === scroll)
+        nav.navigationBar.prefersLargeTitles = true
+        XCTAssertTrue(route.projectTopScrollForInitialTitle(scroll))
+
+        route.pushed = true
+        XCTAssertTrue(route.projectTopScrollForInitialTitle(scroll))
+        XCTAssertTrue(route.contentScrollView(for: .top) === scroll)
+        route.pushed = false
+        XCTAssertTrue(route.projectTopScrollForInitialTitle(scroll))
+        XCTAssertNil(route.contentScrollView(for: .top))
+
+        route.setContentScrollView(native, for: .top)
+        XCTAssertFalse(route.projectTopScrollForInitialTitle(scroll))
+        XCTAssertTrue(route.contentScrollView(for: .top) === native)
+        route.setContentScrollView(nil, for: .top)
+        XCTAssertFalse(route.projectTopScrollForInitialTitle(scroll))
+        XCTAssertNil(route.contentScrollView(for: .top))
+        withExtendedLifetime((presenter, nav)) {}
+    }
+
+    /// A stack first shown with a route pushed over its root: the pushed route's layout selects nothing for the root,
+    /// which takes its scroller when it is laid out in the window itself.
+    func testARootUnderAPushedRouteTakesItsScrollerAtItsOwnLayoutInTheWindow() throws {
+        let (presenter, nav, root) = titleRoot()
+        let stack = try XCTUnwrap(presenter.navigationHost.stacks[ObjectIdentifier(nav)])
+        let scroll = UIScrollView()
+        root.view.addSubview(scroll)
+        root.collapseScrollView = scroll
+        XCTAssertFalse(root.projectTopScrollForInitialTitle(scroll))
+        XCTAssertTrue(root.topSelectionWaits)
+        let detail = RouteController(NodeView(id: 2, kind: "view", presenter: presenter))
+        detail.host = presenter.navigationHost
+        detail.pushed = true
+        nav.pushViewController(detail, animated: false)
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        self.window = window
+        window.rootViewController = nav
+        window.makeKeyAndVisible()
+        waitFor("the pushed route is in the window") { detail.viewIfLoaded?.window === window }
+        if #available(iOS 27.0, *) { detail.finishInitialTitleLayout() } else { waitFor("the stack has laid out in the window") { stack.laidOutInWindow } }
+        XCTAssertTrue(stack.laidOutInWindow)
+        XCTAssertFalse(root.projectTopScrollForInitialTitle(scroll), "a batch leaves the covered root waiting")
+        XCTAssertNil(root.contentScrollView(for: .top))
+        nav.popViewController(animated: false)
+        waitFor("the root is in the window") { root.view.window === window }
+        if #available(iOS 27.0, *) { root.finishInitialTitleLayout() } else { waitFor("the root takes its scroller") { !root.topSelectionWaits } }
+        XCTAssertTrue(root.contentScrollView(for: .top) === scroll)
+    }
+
     private func until(_ what: String, _ seconds: Double = 5, _ done: () -> Bool) {
         let deadline = Date().addingTimeInterval(seconds)
         while !done(), Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
@@ -37,15 +169,14 @@ final class NavigationCollapseIOSTests: XCTestCase {
     }
 
     /// The fixture booted in a window with its Second tab selected.
-    private func second(_ label: String) throws -> (ExactSession, UINavigationController) {
+    private func second(_ label: String, in scene: UIWindowScene) throws -> (ExactSession, UINavigationController) {
         let env = ProcessInfo.processInfo.environment
         let plan = try Data(contentsOf: URL(fileURLWithPath: try XCTUnwrap(env["EXACT_FIXTURE_PLAN"])))
         let session = ExactApp.shared.makeSession(label: label)
         sessions.append(session)
         let view = ExactView(session: session)
         let host = UIViewController()
-        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
-        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
         window.rootViewController = host
         window.makeKeyAndVisible()
@@ -61,6 +192,10 @@ final class NavigationCollapseIOSTests: XCTestCase {
         XCTAssertEqual(tabs.selectedIndex, 1, "Second selected")
         return (session, try XCTUnwrap(tabs.selectedViewController as? UINavigationController))
     }
+
+    /// Whether `nav` shows a large title, which collapses with its scroller. UIKit shows none where it places a
+    /// vertical bar (an iPhone Duo upright or closed), whose bar keeps its height.
+    private func hasLargeTitle(_ nav: UINavigationController) -> Bool { !nav.traitCollection.placesVerticalBar }
 
     private func node(_ session: ExactSession, _ testId: String) throws -> NodeView {
         try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == testId }, "no \(testId)")
@@ -934,6 +1069,21 @@ final class NavigationCollapseIOSTests: XCTestCase {
         XCTAssertGreaterThan(sv.adjustedContentInset.top, 0, "inset under the bar")
     }
 
+    /// A route's `head`, its last child, takes no space: the scroller above it is still the route's last in flow, which
+    /// runs under the bottom band with UIKit's inset (the kernel's chain and the host's `bottomScroller` alike), as
+    /// Landscapes' sidebar list does under its floating search
+    func testARoutesHeadIsNoBoxForItsBottomScroller() throws {
+        let session = try booted("EXACT_COVER_SCROLL_PLAN", label: "cover-head")
+        let route = try node(session, "route-home"), scroll = try node(session, "home-scroll")
+        XCTAssertTrue(route.childNodes.contains { $0.kind == "head" }, "the route ends with its head")
+        let window = try XCTUnwrap(self.window), host = try XCTUnwrap(window.rootViewController)
+        host.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 34, right: 0)
+        host.view.layoutIfNeeded()
+        let sv = try XCTUnwrap(scroll.scroll)
+        until("the scroller runs under the foot") { sv.convert(sv.bounds, to: window).maxY >= window.bounds.maxY - 0.5 }
+        XCTAssertGreaterThan(sv.adjustedContentInset.bottom, 0, "UIKit insets its content above the foot")
+    }
+
     func testAPoppingRouteKeepsItsSideClearanceUntilItLeavesTheWindow() throws {
         for left in [false, true] {
             let (session, nav, route) = try pushed("tall")
@@ -1023,7 +1173,10 @@ final class NavigationCollapseIOSTests: XCTestCase {
     }
 
     func testAnAuthoredScrollTopLandsAsTheBrowsersWhileTheTitleCollapses() throws {
-        let (session, nav) = try second("collapse")
+        guard let scene = hostedWindowScene() else {
+            throw missing("scene", "UIKit on iOS 26.5 leaves a tab selected in code out of a window that has no scene")
+        }
+        let (session, nav) = try second("collapse", in: scene)
         let node = try self.node(session, "list-second")
         let sv = try XCTUnwrap(node.scroll)
         spin(0.3)
@@ -1044,7 +1197,7 @@ final class NavigationCollapseIOSTests: XCTestCase {
         }
         assign(80)
         XCTAssertEqual(css(), 80, accuracy: 0.5, "80 lands at 80")
-        XCTAssertLessThan(nav.navigationBar.frame.height, expanded, "and the title collapsed")
+        if hasLargeTitle(nav) { XCTAssertLessThan(nav.navigationBar.frame.height, expanded, "and the title collapsed") }
         assign(300)
         XCTAssertEqual(css(), 300, accuracy: 0.5, "the middle lands")
         assign(0)
@@ -1060,6 +1213,35 @@ final class NavigationCollapseIOSTests: XCTestCase {
         XCTAssertEqual(row?["sy"] as? Double ?? -1, 30, accuracy: 0.5)
     }
 
+    /// A smooth `scrollTop` write (`scroll-behavior: smooth`) scrolls the list to the written position. From the top
+    /// under the open large title, the scroll collapses the title in flight and narrows the inset the write was aimed
+    /// under: UIKit's animation lands short by what collapsed, and the write applied again as it lands arrives
+    /// (`writeScrollPosition`). From down the list the title stays collapsed, and the first animation arrives.
+    func testASmoothScrollTopArrivesUnderAnOpenAndUnderACollapsedLargeTitle() throws {
+        guard let scene = hostedWindowScene() else {
+            throw missing("scene", "UIKit on iOS 26.5 leaves a tab selected in code out of a window that has no scene")
+        }
+        guard #available(iOS 17.4, *) else { throw XCTSkip("`isScrollAnimating` tells the write's flight") }
+        let (session, nav) = try second("collapse-smooth", in: scene)
+        let node = try self.node(session, "list-second"), sv = try XCTUnwrap(node.scroll)
+        let route = try XCTUnwrap(nav.topViewController as? RouteController)
+        let css = { sv.contentOffset.y + sv.adjustedContentInset.top }
+        let still = { !sv.isDecelerating && !sv.isScrollAnimating && !Agent(session: session).nativeInFlight() }
+        waitFor("the list rests at its top under the title") { route.collapseScroll === node && node.scrollOrigin > 0 && abs(css()) < 0.5 && still() }
+        let large = hasLargeTitle(nav), bar = nav.navigationBar, expanded = bar.frame.height
+        var smooth = node.style
+        smooth["scroll_behavior"] = .string("smooth")
+        node.applyStyle(smooth)
+        for (top, title) in [(300.0, "the open title"), (600.0, "the collapsed title")] {
+            node.applyProps(set: ["scrollTop": "\(Int(top))"], clear: [])
+            node.applyPendingScroll()
+            XCTAssertTrue(sv.isScrollAnimating, "the write under \(title) animates")
+            waitFor("the list rests at \(Int(top)) under the collapsed title, written under \(title)") {
+                abs(css() - top) < 0.5 && still() && (!large || bar.frame.height < expanded)
+            }
+        }
+    }
+
     /// A scroller replaced in place by a taller one, then a shorter one, as
     /// a quiz's results replace its question (bake-off round 3: the results
     /// opened scrolled by the bar, their score and Play Again under it).
@@ -1069,7 +1251,10 @@ final class NavigationCollapseIOSTests: XCTestCase {
     /// collapsed, as UIKit keeps the bar of a hand-built screen whose scroll
     /// view is replaced in place (measured on iOS 27); a pull opens it.
     func testAScrollerReplacedInPlaceOpensAtItsTopBelowTheBarAsItWasLeft() throws {
-        let (session, nav) = try second("collapse-replaced")
+        guard let scene = hostedWindowScene() else {
+            throw missing("scene", "UIKit on iOS 26.5 leaves a tab selected in code out of a window that has no scene")
+        }
+        let (session, nav) = try second("collapse-replaced", in: scene)
         let list = try node(session, "list-second")
         spin(0.3)
         let expanded = nav.navigationBar.frame.height
@@ -1077,10 +1262,10 @@ final class NavigationCollapseIOSTests: XCTestCase {
         list.applyPendingScroll()
         spin(0.3)
         let collapsed = nav.navigationBar.frame.height
-        XCTAssertLessThan(collapsed, expanded, "the title collapsed over the first page's end")
+        if hasLargeTitle(nav) { XCTAssertLessThan(collapsed, expanded, "the title collapsed over the first page's end") }
         for (press, page) in [("second-taller", "taller"), ("second-shorter", "shorter")] {
             _ = Agent(session: session).tap(["id": Int(try node(session, press).id)])
-            until("the \(page) scroller in place") { (try? self.node(session, "list-second-\(page)")) != nil }
+            until("the \(page) scroller in place") { session.presenter.views.values.contains { $0.props["testId"] == "list-second-\(page)" } }
             spin(0.3)
             let sv = try XCTUnwrap(try node(session, "list-second-\(page)").scroll)
             let top = try node(session, "second-\(page)-top"), bar = nav.navigationBar

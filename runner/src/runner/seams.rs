@@ -732,14 +732,14 @@ impl<D: DataSource> Runner<D> {
             .to_owned()
     }
 
-    /// A Rust source's answer that read a locked name with `get` fails, as
-    /// data code's `store.get` throws (D5): its value is `unlock`'s alone.
+    /// A Rust source's answer that read a locked or unreadable secret with
+    /// `get` or `has` fails, as data code's `store.get`/`store.has` throw.
     pub(in crate::runner) fn refuse_locked<T>(
         &self,
         answer: Result<T, super::DataError>,
     ) -> Result<T, super::DataError> {
-        match self.store.take_locked_read() {
-            Some(name) => Err(crate::StoreError::Locked(name).into()),
+        match self.store.take_failed_read() {
+            Some(err) => Err(err.into()),
             None => answer,
         }
     }
@@ -877,6 +877,48 @@ mod tests {
         let (_, error) = r.step_calls();
         assert!(error.is_none());
         assert!(r.call_answer(id).unwrap().contains("\"outcome\":\"ok\""));
+    }
+
+    #[test]
+    fn calls_wait_for_modules_even_with_a_ready_source() {
+        let mut plan = contract::compile(
+            r#"component App
+  state n = 0
+  tool bump writes "Count up." = bump
+  action bump
+    n = n + 1
+  view
+    text "Count"
+"#,
+        )
+        .unwrap();
+        plan.add_view("words", ("words", "@fixture/words"), false, &[], "{}");
+        let mut r = Runner::boot(
+            plan,
+            Empty,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        assert!(r.data_source_ready());
+        r.hold_modules();
+        let agent = CallHow {
+            door: "agent".into(),
+            ..CallHow::default()
+        };
+        let id = r.call_tool("bump", "{}", agent).unwrap();
+        r.advance(r.now_ms()).unwrap();
+        assert!(r.call_answer(id).unwrap().contains("\"state\":\"waiting\""));
+        assert_eq!(r.slot("n"), Some(&Value::Number(0.)));
+        assert!(r.call_due().is_some_and(|due| due > r.now_ms()));
+
+        r.bind_extensions(&["words"], &[]);
+        r.data_ready().unwrap();
+        assert_eq!(r.call_due(), Some(r.now_ms()));
+        assert!(r.apply_announced().1.is_none());
+        assert!(r.call_answer(id).unwrap().contains("\"outcome\":\"ok\""));
+        assert_eq!(r.slot("n"), Some(&Value::Number(1.)));
     }
 
     #[test]

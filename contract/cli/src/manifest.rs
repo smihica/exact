@@ -43,6 +43,19 @@ impl Manifest {
             .pointer("/variant/base")
             .and_then(serde_json::Value::as_str)
     }
+
+    /// The app's declared BCP 47 language (`app.json`'s `lang`), validated
+    /// against `scripts/app.schema.json`'s pattern.
+    pub fn lang(&self) -> Result<Option<&str>, String> {
+        let Some(value) = self.json.get("lang") else {
+            return Ok(None);
+        };
+        value
+            .as_str()
+            .filter(|tag| exact_plan::strings::is_manifest_lang(tag))
+            .map(Some)
+            .ok_or_else(|| "`lang` is a BCP 47 tag, as in \"en\" or \"pt-BR\"".into())
+    }
     /// Resolve the replacement executor baked into a platform/environment.
     /// Matches `scripts/app.mjs::rustPolicy` (LLP 1029.000 §2): global,
     /// environment, platform, then platform environment; true means auto.
@@ -138,6 +151,27 @@ impl Manifest {
         Ok(placement)
     }
 
+    /// Path to `app_dir`'s declared manifest: a game's resolved
+    /// `.shells/app.json` when present, else `app.json`, or `None` when
+    /// `app_dir` declares neither.
+    pub fn file_in(app_dir: &Path) -> Option<std::path::PathBuf> {
+        let resolved = app_dir.join(".shells/app.json");
+        if resolved.is_file() {
+            return Some(resolved);
+        }
+        let direct = app_dir.join("app.json");
+        direct.is_file().then_some(direct)
+    }
+
+    /// Read `app_dir`'s declared manifest (`.shells/app.json` or `app.json`),
+    /// returning `Ok(None)` when `app_dir` declares neither.
+    pub fn find(app_dir: &Path) -> Result<Option<Manifest>, String> {
+        if Self::file_in(app_dir).is_none() {
+            return Ok(None);
+        }
+        Self::read(app_dir).map(Some)
+    }
+
     /// `app.json` in `app_dir`, or the derived defaults: `com.exact.<name>`
     /// and the directory's name capitalized.
     pub fn read(app_dir: &Path) -> Result<Manifest, String> {
@@ -164,13 +198,7 @@ impl Manifest {
             }
         };
         // Game bakes resolve authored defaults once; the compiler reads that same dialect.
-        let resolved = app_dir.join(".shells/app.json");
-        let path = if resolved.is_file() {
-            resolved
-        } else {
-            app_dir.join("app.json")
-        };
-        if !path.exists() {
+        let Some(path) = Self::file_in(app_dir) else {
             if let Some(name) = selected {
                 variant::resolve(&mut serde_json::json!({}), name)?;
             }
@@ -180,7 +208,7 @@ impl Manifest {
                 name: display,
                 declared: false,
             });
-        }
+        };
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut json: serde_json::Value =
@@ -213,6 +241,7 @@ impl Manifest {
         };
         manifest.widgets()?;
         manifest.live_activities()?;
+        manifest.share_target_on("")?;
         Ok(manifest)
     }
 
@@ -432,6 +461,20 @@ impl Manifest {
         }
     }
 
+    /// `share_target` when it registers on `platform` (LLP 1133.024 D1); always
+    /// validates `share_target.hosts` when present.
+    pub fn share_target_on(&self, platform: &str) -> Result<Option<&serde_json::Value>, String> {
+        let Some(target) = self.json.get("share_target").filter(|t| !t.is_null()) else {
+            return Ok(None);
+        };
+        let Some(hosts) = target.get("hosts") else {
+            return Ok(Some(target));
+        };
+        let allowed = &["ios", "macos", "android", "web"];
+        let list = host_list(hosts, allowed, true, true, "share_target.hosts")?;
+        Ok(list.contains(&platform).then_some(target))
+    }
+
     /// `deploy.store.<platform>`: `"A"` (an update store) or `"0"` (none);
     /// Native defaults to `"A"`; the web host links no updater (LLP 1030 D4).
     pub fn store(&self, platform: &str) -> String {
@@ -455,16 +498,20 @@ pub struct RustData {
     pub ty: String,
     /// The constructor: `source`, or `<type>::default()` when the manifest names none.
     pub source: String,
+    /// Native module packages the Rust data crate calls directly (`@exact/clipboard`, …).
+    pub packages: Vec<String>,
 }
 
 impl RustData {
-    fn from_json(value: &serde_json::Value) -> Result<RustData, String> {
+    pub(crate) fn from_json(value: &serde_json::Value) -> Result<RustData, String> {
         let object = value.as_object().ok_or("rust.data must be an object")?;
         if let Some(key) = object
             .keys()
-            .find(|k| !matches!(k.as_str(), "crate" | "type" | "source"))
+            .find(|k| !matches!(k.as_str(), "crate" | "type" | "source" | "packages"))
         {
-            return Err(format!("rust.data takes crate, type and source, not {key}"));
+            return Err(format!(
+                "rust.data takes crate, type, source and packages, not {key}"
+            ));
         }
         let text = |key: &str| {
             object.get(key).map(|v| {
@@ -499,11 +546,78 @@ impl RustData {
                 ))
             }
         };
+        let packages = match object.get("packages") {
+            None => Vec::new(),
+            Some(value) => {
+                let items = value
+                    .as_array()
+                    .ok_or("rust.data.packages must be an array of package names")?;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let name = item
+                        .as_str()
+                        .ok_or("rust.data.packages entries must be strings")?;
+                    if !valid_package_name(name) {
+                        return Err(format!(
+                            "rust.data.packages entry is not a package name: {name}"
+                        ));
+                    }
+                    out.push(name.to_string());
+                }
+                out
+            }
+        };
         Ok(RustData {
             krate: krate.to_string(),
             ty: ty.to_string(),
             source,
+            packages,
         })
+    }
+}
+
+/// Validate a manifest host/platform allowlist (`modules[].hosts`, `hatches`,
+/// `share_target.hosts`).
+pub(crate) fn host_list<'a>(
+    value: &'a serde_json::Value,
+    allowed: &[&str],
+    non_empty: bool,
+    unique: bool,
+    label: &str,
+) -> Result<Vec<&'a str>, String> {
+    let kind = if non_empty { " non-empty" } else { "" };
+    let items = value
+        .as_array()
+        .filter(|l| !non_empty || !l.is_empty())
+        .ok_or_else(|| format!("{label} names its platforms as a{kind} list"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(host) = item.as_str().filter(|p| allowed.contains(p)) else {
+            return Err(format!(
+                "{label} names {item}, which is not a platform ({})",
+                allowed.join(", ")
+            ));
+        };
+        if unique && out.contains(&host) {
+            return Err(format!("{label} lists `{host}` twice"));
+        }
+        out.push(host);
+    }
+    Ok(out)
+}
+
+fn valid_package_name(name: &str) -> bool {
+    let seg = |s: &str| {
+        !s.is_empty()
+            && !matches!(s, "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if let Some(rest) = name.strip_prefix('@') {
+        let mut parts = rest.split('/');
+        matches!((parts.next(), parts.next(), parts.next()), (Some(scope), Some(pkg), None) if seg(scope) && seg(pkg))
+    } else {
+        !name.starts_with('.') && seg(name)
     }
 }
 
@@ -1034,7 +1148,19 @@ mod rust_data_tests {
                 krate: "pins-data".into(),
                 ty: "pins_data::Pins".into(),
                 source: "pins_data::Pins::default()".into(),
+                packages: Vec::new(),
             })
+        );
+        assert_eq!(
+            data(serde_json::json!({
+                "crate": "pins-data",
+                "type": "pins_data::Pins",
+                "packages": ["@exact/clipboard", "local-mod"]
+            }))
+            .unwrap()
+            .unwrap()
+            .packages,
+            vec!["@exact/clipboard", "local-mod"]
         );
         for source in [
             "pins_data::Pins",
@@ -1064,6 +1190,18 @@ mod rust_data_tests {
                 serde_json::json!({"crate": "pins-data", "type": "pins_data::Pins", "mode": "off"}),
                 "not mode",
             ),
+            (
+                serde_json::json!({"crate": "pins-data", "type": "pins_data::Pins", "packages": "@exact/clipboard"}),
+                "rust.data.packages",
+            ),
+            (
+                serde_json::json!({"crate": "pins-data", "type": "pins_data::Pins", "packages": ["./local"]}),
+                "rust.data.packages",
+            ),
+            (
+                serde_json::json!({"crate": "pins-data", "type": "pins_data::Pins", "packages": ["@exact/a/b"]}),
+                "rust.data.packages",
+            ),
         ] {
             let refused = data(json).unwrap_err();
             assert!(refused.contains(said), "{refused}");
@@ -1078,5 +1216,54 @@ mod rust_data_tests {
                 .unwrap(),
             "off"
         );
+    }
+}
+
+#[cfg(test)]
+mod share_target_tests {
+    use super::Manifest;
+    use serde_json::json;
+
+    fn manifest(hosts: Option<serde_json::Value>) -> Manifest {
+        let mut target = json!({"action": "/share", "params": {"text": "text"}});
+        if let Some(hosts) = hosts {
+            target["hosts"] = hosts;
+        }
+        Manifest {
+            json: json!({"share_target": target}),
+            id: "test.app".into(),
+            name: "Test".into(),
+            declared: true,
+        }
+    }
+
+    #[test]
+    fn share_target_on_validates_and_filters_supported_unique_host_lists() {
+        assert!(manifest(None).share_target_on("ios").unwrap().is_some());
+        let all = manifest(Some(json!(["ios", "macos", "android", "web"])));
+        for host in ["ios", "macos", "android", "web"] {
+            assert!(all.share_target_on(host).unwrap().is_some(), "{host}");
+        }
+        assert!(all.share_target_on("tvos").unwrap().is_none());
+        let ios_only = manifest(Some(json!(["ios"])));
+        assert!(ios_only.share_target_on("ios").unwrap().is_some());
+        assert!(ios_only.share_target_on("macos").unwrap().is_none());
+        for (bad, needle) in [
+            (json!("ios"), "non-empty list"),
+            (serde_json::Value::Null, "non-empty list"),
+            (json!([]), "non-empty list"),
+            (json!(["windows"]), "\"windows\""),
+            (json!(["tvos"]), "\"tvos\""),
+            (json!(["ios", "ios"]), "lists `ios` twice"),
+            (json!([1]), "is not a platform"),
+        ] {
+            let err = manifest(Some(bad.clone()))
+                .share_target_on("ios")
+                .unwrap_err();
+            assert!(
+                err.contains("share_target.hosts") && err.contains(needle),
+                "{bad}: {err}"
+            );
+        }
     }
 }

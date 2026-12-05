@@ -26,7 +26,9 @@
 //! **Asked or found.** The answer says whether the root route asked
 //! (`StackSplit::asked`), and each host admits a stack by its own platform
 //! (LLP 1127 D22): the Mac and the painted hosts split one that asks or that
-//! this rule finds.
+//! this rule finds. An iPad outside a tab splits one that asks, or one this
+//! rule finds whose list is not written as a grid of columns
+//! (`StackSplit::grid`, D19).
 //!
 //! **Whose row a route is.** A route above the root whose location a row of
 //! the list links to is that row's detail: the row is the selected one while
@@ -37,13 +39,13 @@
 //!
 //! When a window is wide enough for two columns, and what the columns look
 //! like, are each host's: the Mac splits at every width (LLP 1115.002 D4),
-//! the web at 900 px.
+//! the web at 840 px.
 
 use super::{DataSource, Runner, RunnerError};
 use crate::instance::InstanceError;
 use exact_kernel::{
-    CommitReceipt, Display, FlexDirection, NodeType, Op, PropId, PropValue, StyleId, StyleProps,
-    ViewId,
+    CommitReceipt, Display, FlexDirection, GridAutoFlow, NodeType, Op, PropId, PropValue, StyleId,
+    StyleProps, ViewId,
 };
 use exact_plan::{EventKind, NodesId, Plan, Value};
 
@@ -90,6 +92,10 @@ pub struct StackSplit {
     /// The list whose row pushes; `None` where only the root route's ask (its
     /// `navigationSplit` or its placeholder box) splits the stack.
     pub list: Option<ViewId>,
+    /// Whether the list is written as a grid of columns (`grid_of_columns`),
+    /// which an iPad outside a tab leaves pushed unless the root route asks
+    /// (LLP 1127 D19). `false` with no list.
+    pub grid: bool,
     /// The first visible row whose outer press owner has a non-false `aria-current`.
     pub current: Option<ViewId>,
     /// The list column's width as `navigationSplit` names it, in CSS px.
@@ -201,6 +207,16 @@ impl<D: DataSource> Runner<D> {
     /// retain a previously split list while it has no actionable rows (static
     /// placeholders are allowed); its current eligibility is still this rule's.
     pub fn stack_split(&self, route: ViewId, retained: Option<ViewId>) -> Option<StackSplit> {
+        self.stack_split_excluding(route, retained, None)
+    }
+
+    /// On iOS a header's results list does not qualify its sidebar as a split.
+    pub fn stack_split_excluding(
+        &self,
+        route: ViewId,
+        retained: Option<ViewId>,
+        results: Option<ViewId>,
+    ) -> Option<StackSplit> {
         let node = self.kernel.node(route)?;
         node.props.str(PropId::NavigationKey)?;
         if node.props.presentation().is_some() {
@@ -213,7 +229,7 @@ impl<D: DataSource> Runner<D> {
         let width = said.and_then(exact_kernel::props::split_width);
         let placeholder = self.split_placeholder(route);
         let asked = said == Some("split") || width.is_some() || placeholder.is_some();
-        let found = self.pushing_list(route, retained);
+        let found = self.pushing_list(route, retained, results);
         if found.is_none() && !asked {
             return None;
         }
@@ -221,6 +237,9 @@ impl<D: DataSource> Runner<D> {
             Some((list, rows)) => (Some(list), rows),
             None => (None, ListRows::default()),
         };
+        let grid = list
+            .and_then(|list| self.kernel.node(list))
+            .is_some_and(|list| grid_of_columns(&list));
         let locations = self.pane_locations(route);
         // A route whose location a row's link names is that row's detail.
         let rows = locations
@@ -234,6 +253,7 @@ impl<D: DataSource> Runner<D> {
             asked,
             placeholder,
             list,
+            grid,
             current: found_rows.current,
             width,
             rows,
@@ -337,7 +357,12 @@ impl<D: DataSource> Runner<D> {
 
     /// The first list under `route`, in tree order, with a row that pushes,
     /// and that list's rows that are links to the app's routes.
-    fn pushing_list(&self, route: ViewId, retained: Option<ViewId>) -> Option<(ViewId, ListRows)> {
+    fn pushing_list(
+        &self,
+        route: ViewId,
+        retained: Option<ViewId>,
+        results: Option<ViewId>,
+    ) -> Option<(ViewId, ListRows)> {
         let mut empty = None;
         let mut stack: Vec<ViewId> = self.kernel.node(route)?.children();
         stack.reverse();
@@ -347,7 +372,8 @@ impl<D: DataSource> Runner<D> {
             };
             // Another route's, a popover's, a hidden box's and the split's own
             // placeholder's (shown or not) are not this route's rows.
-            if node.props.str(PropId::NavigationKey).is_some()
+            if results == Some(id)
+                || node.props.str(PropId::NavigationKey).is_some()
                 || node.props.str(PropId::Popover).is_some()
                 || node.props.str(PropId::NavigationSplit) == Some("placeholder")
                 || node.style.display == Display::None
@@ -511,4 +537,24 @@ fn sideways(list: &exact_kernel::NodeRef<'_>) -> bool {
         list.props.get(PropId::EstimatedItemWidth),
         Some(PropValue::Float(w)) if *w > 0.0
     )
+}
+
+/// Whether a list is written as a grid of columns: its `display` is `grid`,
+/// and its `grid-template-columns` can make two or more tracks
+/// (`GridTracks::several`) or its `grid-auto-flow` fills by column. It is
+/// read from what the author wrote, as `sideways` is, so it is known before
+/// any layout and is the same at every width: an `auto-fill` grid is one
+/// even where it is narrow enough to hold a single column, and a grid with
+/// one column or none (written for its `gap`) is not. A grouped list
+/// (`listStyle`) is its platform's own list whatever its `display` says. A
+/// row placed in a column of its own (`grid-column`) under a list that names
+/// none is not read.
+fn grid_of_columns(list: &exact_kernel::NodeRef<'_>) -> bool {
+    list.style.display == Display::Grid
+        && list.props.str(PropId::ListStyle).is_none()
+        && (list.style.rare.grid_template_columns.several()
+            || matches!(
+                list.style.grid_auto_flow,
+                GridAutoFlow::Column | GridAutoFlow::ColumnDense
+            ))
 }

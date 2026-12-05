@@ -63,7 +63,7 @@ test("the web service sends wire.json's bodies", async () => {
   crypto.randomUUID = () => fixture.session;
   try {
     const { start } = await import('../web/service.js');
-    const service = start({ 'app.CFBundleIdentifier': fixture.app.id, 'app.CFBundleName': fixture.app.name, environment: fixture.environment, projectId: 'p', endpoint: 'https://example.com' });
+    const service = start({ 'app.CFBundleIdentifier': fixture.app.id, 'app.CFBundleName': fixture.app.name, 'app.CFBundleShortVersionString': fixture.app.version, environment: fixture.environment, projectId: 'p', endpoint: 'https://example.com' });
     for (const e of fixture.events) service.event({ ...e, wall: e.wall * 1000 });
     service.background();
     await new Promise(r => saved.setTimeout.value(r, 0));
@@ -362,6 +362,8 @@ test.skipIf(process.platform !== 'darwin')('the Apple service sends wire.json\'s
     expect(out.refused.metrics.every(metric => metric.sent === false)).toBe(true);
     expect(out.acknowledged.metrics.filter(metric => metric.sent === true).length).toBe(1);
     // Out of the sample, only feedback is sent and acknowledged, and every row is processed.
+    // An EAS build id is sent only as a UUID Observe's ingest accepts (service.rs `rules::uuid`).
+    expect(out.buildIds).toEqual([true, true, false, false]);
     expect(out.outOfSample).toEqual({ requests: ['logs'], names: Array(3).fill('expo.feedback'), delivered: Array(3).fill('expo.feedback'), processed: true });
     // A crash record whose row the store refused stays for the next launch, which stores it once.
     expect(out.crash).toEqual({ refusedRows: 0, keptAfterRefusal: true, storedRows: 1, keptAfterStore: false });

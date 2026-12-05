@@ -7,7 +7,8 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { admit, admitEntries, admitUrl, decodeEntries, install, nameRefusal, offeredName, shipped } from './drag.js';
 import { createDocument } from './dom.js';
-import { listOwner, viewChildren } from '../web/navigation/lists.js';
+import { adoptVirtualRowPosition, listOwner, viewChildren } from '../web/navigation/lists.js';
+import { linkHref } from '../web/navigation/urls.js';
 import { glueDeclarations } from '../web/tests/glue-fixture.mjs';
 import { dragExpectation } from '../../scripts/agent-drag-out.mjs';
 
@@ -130,6 +131,35 @@ test('the entries hook admits each file with its name, a refused file taking its
   expect(journal.length).toBe(2);
 });
 
+// LLP 1094.000 D19: the formatted text is read against the admitted files and pictures, again when they change.
+test('the markup hook writes the formatted text and reads it again as the files change', () => {
+  const PropHooks = {}, journal = [];
+  install({ PropHooks, say: (line) => journal.push(line), document: null });
+  const attrs = new Map(), el = { setAttribute: (k, v) => attrs.set(k, v), removeAttribute: (k) => attrs.delete(k) };
+  const entries = (files) => files.map((f) => `${encodeURIComponent(f)}\n`).join('');
+  PropHooks['data-datatransferentries'](el, entries(['assets/fuji.jpg']));
+  PropHooks['data-datatransfermarkup'](el, '<p>Fuji &amp; co</p><img src="assets/fuji.jpg">');
+  expect(attrs.get('data-datatransferhtml')).toBe('<p>Fuji &amp; co</p><div><img src="assets/fuji.jpg"></div>');
+  expect(attrs.has('data-datatransfermarkup')).toBe(false);
+  // With no files the picture shows none of the drag's, journaled once; a picture of `pictures` counts then
+  PropHooks['data-datatransferentries'](el, null);
+  expect(attrs.get('data-datatransferhtml')).toBe('<p>Fuji &amp; co</p>');
+  expect(journal).toEqual(['drag: refused: html: the picture "assets/fuji.jpg" is none of the drag\'s files or pictures, so it is left out']);
+  PropHooks['data-datatransferpictures'](el, entries(['assets/fuji.jpg', 'app:/data/card.jpg']));
+  expect([attrs.get('data-datatransferhtml'), attrs.get('data-datatransferpictures')]).toEqual(['<p>Fuji &amp; co</p><div><img src="assets/fuji.jpg"></div>', 'assets/fuji.jpg']);
+  PropHooks['data-datatransfermarkup'](el, null);
+  expect(attrs.has('data-datatransferhtml')).toBe(false);
+});
+
+test("the markup hook reads the app's colour roles the build gives it", () => {
+  const PropHooks = {}, journal = [];
+  install({ PropHooks, say: (line) => journal.push(line), document: null, roles: { label: 'var(--exact-label, #000000)' } });
+  const attrs = new Map(), el = { setAttribute: (k, v) => attrs.set(k, v), removeAttribute: (k) => attrs.delete(k) };
+  PropHooks['data-datatransfermarkup'](el, '<p style="color: -exact-label; background-color: -exact-labl">a</p>');
+  expect(attrs.get('data-datatransferhtml')).toBe('<p style="color: -exact-label;">a</p>');
+  expect(journal).toEqual(["drag: refused: html: `background-color: -exact-labl` names none of Exact's colour roles, so it is left out"]);
+});
+
 test('a render on the server admits the data and hears no drag', () => {
   const PropHooks = {}, journal = [];
   install({ PropHooks, say: (line) => journal.push(line), document: null });
@@ -179,8 +209,8 @@ test.each(['created', 'adopted'])('a literal draggable node goes through the pro
     serverNode.setAttribute('draggable', 'true');
     root.append(serverNode);
   }
-  const ctx = vm.createContext({ document, Adopt, listOwner, Paint: null, Links: null, rel: (_, value) => value });
-  vm.runInContext(declarations('./tree.js', ['h', 'at', 'adopt', 'NOT_DOM', 'PropHooks']) + '\nthis.PropHooks = PropHooks;', ctx);
+  const ctx = vm.createContext({ document, Adopt, adoptVirtualRowPosition, listOwner, Paint: null, Links: null, rel: (_, value) => value, linkHref, assetUrl: (_, __, value) => value });
+  vm.runInContext(declarations('./tree.js', ['LINK_HREFS', 'propURL', 'h', 'at', 'adopt', 'NOT_DOM', 'PropHooks']) + '\nthis.PropHooks = PropHooks;', ctx);
   installOn(document, ctx.PropHooks);
   const card = ctx.h(root, 'div', 0, attrs, 0);
   expect(card).toBe(root.firstChild);
@@ -229,4 +259,40 @@ test("an app's own data-datatransfer words are not written as attributes", () =>
   };
   ctx.ds(element, JSON.stringify({ datatransferurl: 'https://:443/', datatransferfiles: 'app:/data/x.pdf', datatransfertext: 'x', 'datatransfer-label': 'Card' }));
   expect([...attributes]).toEqual([['data-datatransfer-label', 'Card']]);
+});
+
+test('custom (type=, data=) hooks retain raw pairs and atomically recover when only one side changes', () => {
+  const PropHooks = {}, journal = [];
+  install({ PropHooks, say: (line) => journal.push(line), document: null });
+  const attrs = new Map(), el = { setAttribute: (k, v) => attrs.set(k, v), removeAttribute: (k) => attrs.delete(k) };
+  const setType = PropHooks['data-datatransfertype'], setData = PropHooks['data-datatransferdata'];
+
+  // Invalid type with valid data refuses both and retains raw pair.
+  setType(el, 'x-exact/BAD');
+  setData(el, '1001');
+  expect([attrs.has('data-datatransfertype'), attrs.has('data-datatransferdata')]).toEqual([false, false]);
+  expect(journal.length).toBe(1);
+
+  // Changing ONLY type to valid immediately restores both admitted attributes using retained data.
+  setType(el, 'x-exact/landmark');
+  expect([attrs.get('data-datatransfertype'), attrs.get('data-datatransferdata')]).toEqual(['x-exact/landmark', '1001']);
+
+  // Oversized data (> 64 KiB) clears both and journals once; changing ONLY data to "" restores both with data="".
+  setData(el, 'a'.repeat(65_537));
+  expect([attrs.has('data-datatransfertype'), attrs.has('data-datatransferdata')]).toEqual([false, false]);
+  expect(journal.length).toBe(2);
+  setData(el, '');
+  expect([attrs.get('data-datatransfertype'), attrs.get('data-datatransferdata')]).toEqual(['x-exact/landmark', '']);
+
+  // Malformed Unicode (lone UTF-16 surrogate) is refused at outbound admission and recovers when replaced.
+  setData(el, 'bad\ud800value');
+  expect([attrs.has('data-datatransfertype'), attrs.has('data-datatransferdata')]).toEqual([false, false]);
+  expect(journal.at(-1)).toContain('not valid Unicode');
+  setData(el, 'clean');
+  expect([attrs.get('data-datatransfertype'), attrs.get('data-datatransferdata')]).toEqual(['x-exact/landmark', 'clean']);
+
+  // A separate element does not inherit the first element's retained raw pair.
+  const otherAttrs = new Map(), other = { setAttribute: (k, v) => otherAttrs.set(k, v), removeAttribute: (k) => otherAttrs.delete(k) };
+  setType(other, 'x-exact/landmark');
+  expect([otherAttrs.has('data-datatransfertype'), otherAttrs.has('data-datatransferdata')]).toEqual([false, false]);
 });

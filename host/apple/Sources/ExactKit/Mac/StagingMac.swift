@@ -49,10 +49,10 @@ extension Presenter {
                 plan.made[id] = v
                 plan.madeOrder.append(id)
                 elements.created(v)
-                if let parent = plan.tops[id], let container = views[parent]?.container {
+                if let parent = plan.tops[id], let above = views[parent] {
                     v.holdOffstage()
-                    v.prepareToMount()
-                    mountTop(v, in: container, parent: parent, plan: plan)
+                    v.prepareToMount(under: above)
+                    mountTop(v, in: above.container, parent: parent, plan: plan)
                     regrid(v)
                 }
             case .paragraph: applyParagraph(id, op.runs)
@@ -74,6 +74,7 @@ extension Presenter {
             case .content:
                 guard let v = views[id] else { continue }
                 v.content = CGSize(width: op.w, height: op.h)
+                v.contentOrigin = CGPoint(x: op.x, y: op.y)
                 v.fitScroll()
             case .rank: if let rank = op.rank { views[id]?.setRank(rank) }
             default: break
@@ -95,7 +96,7 @@ extension Presenter {
                     let child = views[op.ids[plan.attachedChildren]]
                     plan.attachedChildren += 1
                     guard let child, child.superview !== container else { continue }
-                    child.prepareToMount()
+                    child.prepareToMount(under: parent)
                     container.addSubview(child)
                     regrid(child)
                 }
@@ -244,7 +245,7 @@ extension Presenter {
     func destroyOne(_ id: UInt32, stage: StagePlan?, retired: inout Set<UInt32>) {
         elements.destroyed(id)
         blocks.destroyed(id)
-        stickies.forget(id)
+        stickies.forget(id); fixedOverlay.forget(id)
         tableGrid.forget(id)
         flightHost.forget(id)
         views[id]?.holdGone()
@@ -270,6 +271,10 @@ extension Presenter {
         // What a box lays out from its committed children (a form row's bezel) counts the new ones.
         for parent in Set(plan.tops.values) where views[parent]?.style["appearance"] != nil { views[parent]?.needsLayout = true }
     }
+
+    /// Removes now the views a reveal took down: under the agent's clock with
+    /// the reveal, and before a carrier's request reads a live run.
+    func finishTeardown() { teardown.finish() }
 
     /// Ends a stage before its reveal (`ExactSession.cancelStage`): what it
     /// made leaves the window, and the views a reveal took down go at once.
@@ -330,7 +335,7 @@ final class Teardown {
         schedule()
     }
 
-    /// Takes every waiting view down now: the presenter's tree is being replaced.
+    /// Takes every waiting view down now: the presenter's tree is being replaced, or an agent reads the window.
     func finish() {
         while hasWork { advance() }
     }
@@ -419,7 +424,11 @@ extension NodeView {
         alphaValue = alpha
     }
 
-    func prepareToMount() {
+    /// About to be added to `parent`'s container: the parent it mounts under
+    /// (`inKeptRow`), and a paragraph's layer state.
+    func prepareToMount(under parent: NodeView? = nil) {
+        mountParent = parent
+        NodeView.mountEpoch &+= 1
         guard kind == "text" else { return }
         wantsLayer = true
         applyShadow()

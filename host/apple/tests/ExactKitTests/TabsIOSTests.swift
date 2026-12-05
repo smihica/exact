@@ -3,13 +3,17 @@ import UIKit
 import XCTest
 @testable import ExactKit
 @testable import ExactNavigation
+@testable import ExactNativeViews
 
 /// Exact's tab container built from `UITab`s (TabsIOS.swift) over
 /// `scripts/fixtures/search-tabs.contract`: the search tab a `UISearchTab`
 /// (LLP 1141.002 D1–D3) and, on an iPad, the unsaid root tab bar UIKit's
-/// sidebar-adaptable one (LLP 1116.004 D1.1). And over
+/// sidebar-adaptable one (LLP 1116.004 D1.1). Over
 /// `scripts/fixtures/beside-routes.contract`, a box beside the routes the
-/// native container does not cover (LLP 1083.000 D4).
+/// native container does not cover (LLP 1083.000 D4). And over
+/// `host/apple/tests/fixtures/sidebar-footer-scroll.contract`, the
+/// sidebar's footer under a root that scrolls. Over the native fixture and
+/// its module, a settle while a tab controller of the app's replaces its list.
 final class TabsIOSTests: XCTestCase {
     private var window: UIWindow?
     private var sessions: [ExactSession] = []
@@ -25,7 +29,7 @@ final class TabsIOSTests: XCTestCase {
     override func tearDown() {
         for session in sessions { session.destroy() }
         sessions = []
-        if turned { turn(.portrait) }
+        if turned { XCTAssertNoThrow(try turn(landscape: false)) }
         window?.isHidden = true
         window = nil
         UIView.setAnimationsEnabled(animationsWereEnabled)
@@ -77,10 +81,24 @@ final class TabsIOSTests: XCTestCase {
         return (stack?.stackRoutes.last as? RouteController)?.node.props["testId"]
     }
 
-    private func turn(_ orientation: UIInterfaceOrientationMask) {
-        guard let scene = window?.windowScene ?? UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientation))
-        spin(1)
+    /// Turns the device through the XCTest touch runner, as a person turns it, and waits for the scene to follow.
+    /// The scene cannot ask for the turn itself: an iPad's windows resize, and there UIKit refuses
+    /// `requestGeometryUpdate` ("The current windowing mode does not allow for programmatic changes to interface
+    /// orientation"). The touch run's tests share the simulator, so `tearDown` turns it upright again, also after
+    /// a turn that failed part of the way.
+    private func turn(landscape: Bool) throws {
+        let touch = try TouchRunner(self)
+        defer { touch.connection.cancel() }
+        // The device's landscapeLeft is the interface's landscapeRight
+        let (device, interface): (String, UIInterfaceOrientation) = landscape ? ("landscapeLeft", .landscapeRight) : ("portrait", .portrait)
+        turned = true
+        let reply = try touch.ask(["op": "orientation", "to": device])
+        XCTAssertEqual(reply["device"] as? String, device, "the device's orientation")
+        let scene = try XCTUnwrap(hostedWindowScene(), "no scene to turn")
+        let now = { scene.effectiveGeometry.interfaceOrientation }
+        waitFor("the scene turns with the device", facts: { "its orientation \(now().rawValue), asked \(interface.rawValue)" }) { now() == interface }
+        guard now() == interface else { throw XCTestError(.timeoutWhileWaiting) }
+        turned = landscape
     }
 
     /// LLP 1141.002 D1, D2: the tab that says `rel="search"` is a
@@ -187,11 +205,10 @@ final class TabsIOSTests: XCTestCase {
     func testAnIPadShowsTheUnsaidTabBarAsASidebar() throws {
         guard #available(iOS 18.0, *) else { throw XCTSkip("UITab is iOS 18") }
         guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("the sidebar is an iPad's") }
-        guard UIApplication.shared.connectedScenes.contains(where: { $0 is UIWindowScene }) else {
-            throw missing("scene", "the iPad sidebar needs a window with the scene's regular width")
+        guard ProcessInfo.processInfo.environment["EXACT_TOUCH_PORT"] != nil else {
+            throw missing("touch", "the iPad turned to landscape, where the sidebar lies beside the route")
         }
-        turned = true
-        turn(.landscapeRight)
+        try turn(landscape: true)
         let session = try fixture("EXACT_SEARCH_TABS_PLAN")
         let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
         XCTAssertEqual(tabs.mode, .tabSidebar)
@@ -214,6 +231,7 @@ final class TabsIOSTests: XCTestCase {
         XCTAssertEqual(tabs.barInsets(beside: farColumn), .zero)
         farColumn.removeFromSuperview()
         until("its content is laid out beside the sidebar") { text.convert(text.bounds, to: nil).minX >= sidebar }
+        waitFor("the sidebar beside the route is at rest") { !agent.nativeInFlight() }
         XCTAssertTrue(try node(session, "tabs").isHidden, "the sidebar takes the authored tablist's place")
         let footer = try node(session, "sidebar-footer"), account = try node(session, "account")
         let accessory = try XCTUnwrap(tabs.sidebar.bottomBarView, "the native sidebar holds the authored footer")
@@ -237,10 +255,167 @@ final class TabsIOSTests: XCTestCase {
         until("Account selects Saved from the page") { self.topRoute(session) == "route-saved" }
     }
 
+    /// `clock settle`, again until it answers settled, as a driver settles: while UIKit replaces an iPad's tab
+    /// list, a settle answers unsettled when a loaded machine outlasts its two-second bound on native work.
+    private func settle(_ agent: Agent, _ what: String) {
+        var reply = agent.clock(["settle": true])
+        let deadline = Date().addingTimeInterval(30)
+        while reply["settled"] as? Bool != true, Date() < deadline { reply = agent.clock(["settle": true]) }
+        XCTAssertEqual(reply["settled"] as? Bool, true, "\(what): \(reply)")
+    }
+
+    /// `clock settle` waits while UIKit replaces an iPad's top tab bar with its sidebar, and the sidebar with
+    /// the bar: the list it replaced has left the window, and `layout` reads a tab at the row or the item
+    /// UIKit shows. With the sidebar's editor open, where UIKit shows both bars, one settle answers.
+    func testClockSettleWaitsForTheIPadTabListToBeReplaced() throws {
+        guard #available(iOS 26.0, *), UIDevice.current.userInterfaceIdiom == .pad else {
+            throw XCTSkip("UIKit replaces an iPad's tab list this way from iPadOS 26")
+        }
+        guard let scene = hostedWindowScene() else {
+            throw missing("scene", "the iPad sidebar needs a window with the scene's regular width")
+        }
+        guard scene.traitCollection.horizontalSizeClass == .regular else {
+            throw XCTSkip("UIKit shows no sidebar in an iPad scene of compact width")
+        }
+        UIView.setAnimationsEnabled(true)
+        let session = try fixture("EXACT_SEARCH_TABS_PLAN"), agent = Agent(session: session)
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
+        XCTAssertEqual(tabs.mode, .tabSidebar)
+        let home = try node(session, "tab-home")
+        func homeSize() -> CGSize {
+            let item = (agent.layout()["nodes"] as? [[String: Any]])?.first { $0["id"] as? Int == Int(home.id) }
+            return CGSize(width: item?["w"] as? Double ?? 0, height: item?["h"] as? Double ?? 0)
+        }
+        // At rest one settle answers
+        func rests(_ what: String) { XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true, what) }
+        // A window wider than it is tall starts with the sidebar shown
+        tabs.sidebar.isHidden = true
+        settle(agent, "starting from the top bar")
+        waitFor("UIKit shows the top bar's items") { homeSize().width > 0 }
+        let topBar = try XCTUnwrap(tabs.shownTabBar), topItem = homeSize()
+        XCTAssertGreaterThan(topBar.bounds.width, topBar.bounds.height, "the top bar is the list UIKit shows")
+
+        tabs.sidebar.isHidden = false
+        settle(agent, "showing the sidebar")
+        XCTAssertNil(topBar.window, "UIKit has taken the top bar's list away")
+        let sidebar = try XCTUnwrap(tabs.shownTabBar, "UIKit shows the sidebar's list")
+        let row = try XCTUnwrap(tabs.tabs.first?.frame(in: tabs.view))
+        XCTAssertGreaterThan(row.width, topItem.width, "a sidebar's row is wider than the top bar's item")
+        XCTAssertEqual(homeSize().width, row.width, accuracy: 0.5)
+        XCTAssertEqual(homeSize().height, row.height, accuracy: 0.5)
+        rests("the sidebar is at rest")
+
+        tabs.sidebar.isHidden = true
+        settle(agent, "hiding the sidebar")
+        XCTAssertNil(sidebar.window, "UIKit has taken the sidebar's list away")
+        XCTAssertEqual(homeSize().width, topItem.width, accuracy: 0.5)
+        XCTAssertEqual(homeSize().height, topItem.height, accuracy: 0.5)
+        rests("the top bar is at rest")
+
+        tabs.setEditing(true, animated: true)
+        rests("the sidebar's editor is at rest with both bars shown")
+        tabs.setEditing(false, animated: true)
+        settle(agent, "leaving the sidebar's editor")
+        XCTAssertEqual(homeSize().width, topItem.width, accuracy: 0.5)
+        rests("the top bar is at rest after the editor")
+
+        tabs.mode = .tabBar
+        rests("a tab bar that adapts to no sidebar is at rest")
+        XCTAssertEqual(tabs.mode, .tabBar)
+    }
+
+    /// The same wait in each tab controller of the app's that holds a tab's stack: the one its `tabContainer`
+    /// hatch returns, and the two inside a container the hatch returns. A settle answers once UIKit holds
+    /// one list again.
+    func testClockSettleWaitsForATabListReplacedInTheAppsContainer() throws {
+        guard #available(iOS 26.0, *), UIDevice.current.userInterfaceIdiom == .pad else {
+            throw XCTSkip("UIKit replaces an iPad's tab list this way from iPadOS 26")
+        }
+        guard let scene = hostedWindowScene() else {
+            throw missing("scene", "the iPad sidebar needs a window with the scene's regular width")
+        }
+        guard scene.traitCollection.horizontalSizeClass == .regular else {
+            throw XCTSkip("UIKit shows no sidebar in an iPad scene of compact width")
+        }
+        UIView.setAnimationsEnabled(true)
+        defer { unsetenv("EXACT_FIXTURE_CONTAINER") }
+        let module = try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_FIXTURE_MODULE"], "build.mjs --test --ios builds the fixture's module")
+        for container in ["tab-bar", "tab-bars"] {
+            setenv("EXACT_FIXTURE_CONTAINER", container, 1)
+            let session = try fixture("EXACT_FIXTURE_PLAN"), agent = Agent(session: session)
+            // The session ends first: the module's instance is destroyed through the process's table
+            defer {
+                session.destroy()
+                sessions.removeAll { $0 === session }
+                NativeViews.uninstallTable()
+            }
+            session.nativeViews!.installArtifact(module)
+            let navigation = session.presenter.navigationHost
+            waitFor("the app's \(container) holds the tabs") { navigation.tabController == nil && navigation.tabOwner?.viewIfLoaded?.window != nil }
+            let owner = try XCTUnwrap(navigation.tabOwner)
+            let bars = (owner as? UITabBarController).map { [$0] } ?? owner.children.compactMap { $0 as? UITabBarController }
+            XCTAssertEqual(bars.count, container == "tab-bar" ? 1 : 2, "the hatch returns the tab controller, or the container around two")
+            for tabs in bars {
+                tabs.mode = .tabSidebar
+                // A tab controller wider than it is tall starts with the sidebar shown
+                tabs.sidebar.isHidden = true
+            }
+            settle(agent, "starting from the top bars of the app's \(container)")
+            XCTAssertTrue(bars.allSatisfy(\.sidebar.isHidden), "each tab controller starts from its top bar")
+            // The lower one first, which holds the second tab's stack, while the upper is at rest
+            for (index, tabs) in bars.enumerated().reversed() {
+                tabs.sidebar.isHidden = false
+                XCTAssertTrue(tabs.replacingTabList, "UIKit holds both lists of tab controller \(index) from the moment it shows the sidebar")
+                settle(agent, "showing the sidebar of tab controller \(index) of the app's \(container)")
+                XCTAssertFalse(bars.contains(where: \.replacingTabList), "UIKit holds one list in each once the settle answers")
+            }
+        }
+    }
+
+    /// A navigation root that scrolls moves the tab container with its content, the sidebar and its footer with it:
+    /// the runner's `frame` and `elementFromPoint` find the footer's button where UIKit shows it (LLP 1123 D2),
+    /// and a tap there presses it.
+    func testTheRunnerFindsTheSidebarFooterAfterItsRootScrolls() throws {
+        guard #available(iOS 18.0, *) else { throw XCTSkip("UITab is iOS 18") }
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("the sidebar is an iPad's") }
+        guard UIApplication.shared.connectedScenes.contains(where: { $0 is UIWindowScene }) else {
+            throw missing("scene", "the iPad sidebar needs a window with the scene's regular width")
+        }
+        let session = try fixture("EXACT_SIDEBAR_FOOTER_SCROLL_PLAN"), p = session.presenter
+        let tabs = try XCTUnwrap(p.navigationHost.tabController)
+        XCTAssertEqual(tabs.mode, .tabSidebar)
+        tabs.sidebar.isHidden = false
+        let root = try node(session, "app"), footer = try node(session, "sidebar-footer"), account = try node(session, "account")
+        let placed = { p.owners.told[footer.id]?.placement?.rect }
+        waitFor("the runner is told where the sidebar shows the footer") { account.bounds.height > 0 && placed()?.isEmpty == false }
+        let scroll = try XCTUnwrap(root.scroll, "the root scrolls")
+        let shown = { p.viewportPoints(account.convert(account.bounds, to: p.viewport)) }
+        let rested = shown(), restedPlace = try XCTUnwrap(placed())
+        scroll.setContentOffset(CGPoint(x: 0, y: 120), animated: false)
+        XCTAssertEqual(shown().minY, rested.minY - 120, accuracy: 0.5, "the sidebar moves with the root's content")
+        waitFor("the footer's placement in the root follows the scroll", facts: { "rested \(restedPlace), now \(String(describing: placed()))" }) {
+            placed().map { abs($0.minY - (restedPlace.minY - 120)) < 0.5 } == true
+        }
+        // A pointer at the button's middle on screen, which the fixture's root reads
+        let at = shown(), sample = PointerSample(x: 0, y: 0, buttons: 0, pressure: 0, type: "mouse", id: 1, clientX: Double(at.midX), clientY: Double(at.midY))
+        session.apply(session.runtime.pointer(root.id, .move, sample, now: session.now()))
+        let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(session.runtime.agent(#"{"op":"state"}"#).utf8)) as? [String: Any])
+        let slots = try XCTUnwrap(reply["slots"] as? [String: Any])
+        let frame = (slots["rect"] as? String ?? "").split(separator: ",").compactMap { Double($0) }
+        XCTAssertEqual(scroll.contentOffset.y, 120, "the root is still scrolled")
+        XCTAssertEqual(frame.count, 4, "\(slots)")
+        for (read, seen) in zip(frame, [at.minX, at.minY, at.width, at.height]) { XCTAssertEqual(read, Double(seen), accuracy: 0.5, "frame \(frame), shown \(at)") }
+        XCTAssertEqual(slots["hit"] as? String, "account", "elementFromPoint finds the button at its middle")
+        try tapNode(session, "account")
+        waitFor("Account selects Saved from the scrolled sidebar") { self.topRoute(session) == "route-saved" }
+    }
+
     func testAnIndependentSafeAreaCanBeWiderThanTheIPadSidebar() throws {
         guard #available(iOS 18.0, *), UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("the iPad tab sidebar needs iOS 18") }
-        turned = true
-        turn(.landscapeRight)
+        guard ProcessInfo.processInfo.environment["EXACT_TOUCH_PORT"] != nil else {
+            throw missing("touch", "the iPad turned to landscape, where the sidebar lies beside the route")
+        }
+        try turn(landscape: true)
         let session = try fixture("EXACT_SEARCH_TABS_PLAN")
         let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
         tabs.sidebar.isHidden = false
@@ -331,6 +506,37 @@ final class TabsIOSTests: XCTestCase {
                     && abs(end.bounds.width - (right && index == visible.count - 1 ? rail.width : 0)) < 1
             }
         }
+    }
+
+    /// The system Back of a pushed route is named wherever UIKit draws it:
+    /// on an iPhone by the route beneath's title, and in the iPhone Duo's
+    /// vertical bar (iOS 27.1), whose Back had no label at all, the same.
+    /// Its accessibility elements exist only with UIKit's accessibility
+    /// runtime, so this runs hosted.
+    func testAPushedRoutesSystemBackIsNamedWhereverTheBarIs() throws {
+        // Vertical bar fills `backButtonTitle` from the route's heading when unauthored;
+        // horizontal bars leave it nil so UIKit uses its own default.
+        XCTAssertEqual(BackHistory(authored: nil, heading: "Home", head: nil, fillFromHeading: true).title, "Home")
+        XCTAssertNil(BackHistory(authored: nil, heading: "Home", head: nil, fillFromHeading: false).title)
+        XCTAssertNil(BackHistory(authored: "", heading: "Home", head: nil, fillFromHeading: true).title)
+        guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit's bar items are elements only with its accessibility runtime") }
+        let session = try fixture("EXACT_SEARCH_TABS_PLAN")
+        try tapNode(session, "open-plain-detail")
+        until("the detail route is visible") { self.topRoute(session) == "route-detail" }
+        spin(1)
+        var backs: [NSObject] = []
+        func collect(_ object: NSObject) {
+            if let view = object as? UIView, view.isHidden || view.alpha < 0.01 || view.accessibilityElementsHidden { return }
+            // UIKit's back-button trait (not public), which its Back carries in either bar.
+            if object.isAccessibilityElement { if object.accessibilityTraits.rawValue & (1 << 27) != 0 { backs.append(object) }; return }
+            if let elements = object.accessibilityElements as? [NSObject] { elements.forEach(collect); return }
+            let count = object.accessibilityElementCount()
+            if count != NSNotFound, count > 0 { for i in 0..<count { if let e = object.accessibilityElement(at: i) as? NSObject { collect(e) } }; return }
+            (object as? UIView)?.subviews.forEach(collect)
+        }
+        collect(try XCTUnwrap(window))
+        let vertical = try XCTUnwrap(session.presenter.navigationHost.tabController).tabBar.traitCollection.placesVerticalBar
+        XCTAssertEqual(backs.map { $0.accessibilityLabel ?? "" }, ["Home"], "one Back, named by the route beneath (vertical bar: \(vertical))")
     }
 
     func testThePhonesTabBarHidesTheSidebarFooterAndReturnsItsControls() throws {
@@ -706,6 +912,51 @@ final class FloatingTabIOSTests: XCTestCase {
                     XCTAssertTrue(visited.insert(ObjectIdentifier(view)).inserted)
                 }
             }
+        }
+    }
+
+    /// UIKit replacing an iPad's tab list is told by the lists the controller itself holds, whatever their cells
+    /// draw: tabs with no title and no image are in flight like any others, and neither a collection the app
+    /// adds beside the bar nor the bar of a tab controller nested beside the page is a second list.
+    func testAReplacedTabListIsToldByTheListsTheControllerHolds() throws {
+        guard #available(iOS 26.0, *), UIDevice.current.userInterfaceIdiom == .pad else {
+            throw XCTSkip("UIKit replaces an iPad's tab list this way from iPadOS 26")
+        }
+        guard let scene = hostedWindowScene() else {
+            throw missing("scene", "UIKit lays out its tab cells in a regular-width window")
+        }
+        guard scene.traitCollection.horizontalSizeClass == .regular else {
+            throw XCTSkip("UIKit shows no sidebar in an iPad scene of compact width")
+        }
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        let animations = UIView.areAnimationsEnabled
+        defer { UIView.setAnimationsEnabled(animations) }
+        UIView.setAnimationsEnabled(false)
+        let controller = UITabBarController(), nested = UITabBarController()
+        controller.mode = .tabSidebar
+        controller.tabs = (0..<3).map { index in UITab(title: "", image: nil, identifier: "panel-\(index)") { _ in UIViewController() } }
+        nested.tabs = [UITab(title: "Nested", image: nil, identifier: "nested") { _ in UIViewController() }]
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        let bounds = controller.view.bounds
+        let own = UICollectionView(frame: CGRect(x: 0, y: bounds.midY - 100, width: 100, height: 100), collectionViewLayout: UICollectionViewFlowLayout())
+        controller.view.addSubview(own)
+        controller.addChild(nested)
+        nested.view.frame = CGRect(x: 0, y: bounds.midY, width: bounds.width, height: bounds.height / 2)
+        controller.view.addSubview(nested.view)
+        nested.didMove(toParent: controller)
+        // A window wider than it is tall starts with the sidebar shown
+        controller.sidebar.isHidden = true
+        window.layoutIfNeeded()
+        waitFor("UIKit presents the nested controller's bar") { nested.shownTabBar is UICollectionView }
+        // A count that took in the app's collection or the nested controller's bar would never fall to one
+        waitFor("the app's collection and the nested controller's bar are not its lists") { !controller.replacingTabList }
+        UIView.setAnimationsEnabled(true)
+        for hidden in [false, true] {
+            controller.sidebar.isHidden = hidden
+            XCTAssertTrue(controller.replacingTabList, "UIKit holds both lists from the moment it \(hidden ? "hides" : "shows") the sidebar")
+            waitFor("UIKit has \(hidden ? "hidden" : "shown") the sidebar") { !controller.replacingTabList }
         }
     }
 }

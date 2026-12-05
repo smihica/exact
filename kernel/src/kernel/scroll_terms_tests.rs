@@ -215,6 +215,178 @@ fn a_scroller_clear_of_the_band_does_not_reach_it() {
 }
 
 #[test]
+fn a_scrollers_band_is_how_deep_its_owners_band_lies_over_its_reached_frame() {
+    // On the band it reaches the whole band on both edges; 100 below it, the band lies over none of its top
+    let band = |k: &Kernel, id: ViewId| k.scroll_band(k.arena.key(slot(k, id))).unwrap();
+    assert_eq!(
+        band(&holding(&[(4, scroller(&[]))], None), 4),
+        [47.0, 0.0, 34.0, 0.0]
+    );
+    let clear = holding(
+        &[(3, vec![(StyleId::Height, "100")]), (4, scroller(&[]))],
+        None,
+    );
+    assert_eq!(band(&clear, 4), [0.0, 0.0, 34.0, 0.0]);
+}
+
+#[test]
+fn a_scrollers_band_clamps_to_the_spaces_band_when_the_scroller_overflows_it() {
+    let band = |k: &Kernel, id: ViewId| k.scroll_band(k.arena.key(slot(k, id))).unwrap();
+    // A scroller extending 30 points past its space's bottom takes 0 under a zero band and at most
+    // the band's 34 under a 34-point band (never 30 or 64), matching D9/D14 band overlap.
+    let overflow = [
+        (
+            3,
+            vec![(StyleId::Height, "774"), (StyleId::FlexShrink, "0")],
+        ),
+        (
+            4,
+            scroller(&[
+                (StyleId::FlexGrow, "0"),
+                (StyleId::FlexShrink, "0"),
+                (StyleId::Height, "100"),
+            ]),
+        ),
+    ];
+    let zero = owner_with(Some([0.0; 4]), &[], &overflow, &[], &[], None);
+    assert_eq!(frame(&zero, 4), (0.0, 774.0, 390.0, 100.0));
+    assert_eq!(band(&zero, 4), [0.0; 4]);
+    let barred = owner_with(
+        Some(BAND),
+        &[(StyleId::SafeAreaIgnore, "container")],
+        &overflow,
+        &[],
+        &[],
+        None,
+    );
+    assert_eq!(frame(&barred, 4), (0.0, 774.0, 390.0, 100.0));
+    assert_eq!(band(&barred, 4), [0.0, 0.0, 34.0, 0.0]);
+    // Ending 10 points above the bottom edge (24 points inside the 34-point bottom band) with reach
+    // off reports the 24-point partial overlap.
+    let partial = owner_with(
+        Some(BAND),
+        &[(StyleId::SafeAreaIgnore, "container")],
+        &[(
+            4,
+            scroller(&[
+                (StyleId::FlexGrow, "0"),
+                (StyleId::PositionType, "absolute"),
+                (StyleId::Left, "0"),
+                (StyleId::Top, "734"),
+                (StyleId::Width, "390"),
+                (StyleId::Height, "100"),
+                reach("none")[0],
+                reach("none")[1],
+            ]),
+        )],
+        &[],
+        &[],
+        None,
+    );
+    assert_eq!(frame(&partial, 4), (0.0, 734.0, 390.0, 100.0));
+    assert_eq!(terms(&partial, 4).reach, [0.0; 4]);
+    assert_eq!(band(&partial, 4), [0.0, 0.0, 24.0, 0.0]);
+    // Reaching into session margins with a zero band leaves scroll_band at 0 while reserved carries the margins.
+    let fit = page(MARGINS, &[], &[(2, scroller(&[]))]);
+    assert_eq!(band(&fit, 2), [0.0; 4]);
+    assert_eq!(
+        terms(&fit, 2).reserved,
+        [None, Some(84.0), Some(34.0), None]
+    );
+}
+
+#[test]
+fn an_overflowing_scroller_takes_no_phantom_reserved_inset_under_margins_or_reservations() {
+    // On a fitted page with bottom margin 34, a scroller overflowing 30 points past the bottom does
+    // not reach into the margin and takes no phantom 30-point reserved inset.
+    let overflow_page = page(
+        MARGINS,
+        &[],
+        &[
+            (
+                2,
+                vec![(StyleId::Height, "574"), (StyleId::FlexShrink, "0")],
+            ),
+            (
+                3,
+                scroller(&[
+                    (StyleId::FlexGrow, "0"),
+                    (StyleId::FlexShrink, "0"),
+                    (StyleId::Height, "100"),
+                ]),
+            ),
+        ],
+    );
+    assert_eq!(frame(&overflow_page, 3), (0.0, 574.0, 382.0, 100.0));
+    let t = terms(&overflow_page, 3);
+    assert_eq!(t.reach[2], 0.0);
+    assert_eq!(t.reserved[2], None);
+
+    // Reaching through both an ancestor's 16-point safe-area padding and the 34-point session
+    // margin carries their 50-point sum.
+    let stacked_page = page(
+        MARGINS,
+        &[
+            (StyleId::BoxSizing, "border-box"),
+            (StyleId::SafeAreaPaddingBottom, "16"),
+        ],
+        &[(2, scroller(&[]))],
+    );
+    assert_eq!(frame(&stacked_page, 2), (0.0, 0.0, 382.0, 628.0));
+    let t = terms(&stacked_page, 2);
+    assert_eq!(t.reach[2], 50.0);
+    assert_eq!(t.reserved[2], Some(50.0));
+
+    // Under an ancestor reservation that cancels a 34-point bottom band to 0, or adds 20 over a
+    // zero band, a scroller overflowing 30 points past the bottom clamps to 0 and 20 (never 30 or 50).
+    let holder = |extra: &'static str| {
+        vec![
+            (StyleId::AdditionalSafeAreaBottom, extra),
+            (StyleId::Display, "flex"),
+            (StyleId::FlexDirection, "column"),
+            (StyleId::Height, "100%"),
+        ]
+    };
+    let inside = [
+        (
+            6,
+            3,
+            vec![(StyleId::Height, "774"), (StyleId::FlexShrink, "0")],
+        ),
+        (
+            6,
+            4,
+            scroller(&[
+                (StyleId::FlexGrow, "0"),
+                (StyleId::FlexShrink, "0"),
+                (StyleId::Height, "100"),
+            ]),
+        ),
+    ];
+    let canceled = owner_with(
+        Some(BAND),
+        &[(StyleId::SafeAreaIgnore, "container")],
+        &[(6, holder("-34"))],
+        &inside,
+        &[],
+        None,
+    );
+    assert_eq!(frame(&canceled, 4), (0.0, 774.0, 390.0, 100.0));
+    assert_eq!(terms(&canceled, 4).reserved[2], Some(0.0));
+
+    let added = owner_with(
+        Some([0.0; 4]),
+        &[],
+        &[(6, holder("20"))],
+        &inside,
+        &[],
+        None,
+    );
+    assert_eq!(frame(&added, 4), (0.0, 774.0, 390.0, 100.0));
+    assert_eq!(terms(&added, 4).reserved[2], Some(20.0));
+}
+
+#[test]
 fn reach_goes_to_a_reserving_ancestors_padding_edge_clear_of_the_band() {
     // 6, 200 below the band, adds 20 on its top: 4, laid out clear of it at 267, reaches 6's
     // padding edge, 20 up, not the allocation's edge, and reserves the 20
@@ -439,9 +611,20 @@ fn a_scroller_passes_the_band_on_an_edge_it_ignores_where_it_reaches_the_area() 
 }
 
 #[test]
-fn under_resizes_content_reach_stops_at_the_keyboards_top() {
-    // The content root ends at the keyboard's top, 516: the bottom bar rests on it, 476 to
-    // 516, and 4 reaches under the bar alone, holding none of the keyboard, nor taking it
+fn under_resizes_content_a_scroller_reaches_under_the_keys_and_takes_them() {
+    // The content root ends at the keyboard's top, 516, and 4, filling it, reaches the allocation's
+    // bottom through the keyboard and takes its 328, as a `UITableViewController`'s table does
+    let alone = holding(
+        &[(4, scroller(&[]))],
+        Some((KeyboardPolicy::ResizesContent, UP)),
+    );
+    let t = terms(&alone, 4);
+    assert_eq!(
+        (t.reach[2], t.reserved[2], t.keyboard[2]),
+        (328.0, None, 328.0)
+    );
+    // A bottom bar rests on the keyboard's top, 476 to 516, and 4 reaches under the bar and the
+    // keyboard, reserving to the bar's top and taking the keyboard
     let k = holding(
         &[(4, scroller(&[])), (5, bar("bottom", "40"))],
         Some((KeyboardPolicy::ResizesContent, UP)),
@@ -450,8 +633,63 @@ fn under_resizes_content_reach_stops_at_the_keyboards_top() {
     let t = terms(&k, 4);
     assert_eq!(
         (t.reach[2], t.reserved[2], t.keyboard[2]),
-        (40.0, Some(40.0), 0.0)
+        (368.0, Some(368.0), 328.0)
     );
+    // One that scrolls only sideways reaches under the bar alone and takes no keyboard
+    let sideways = scroller(&[
+        (StyleId::OverflowY, "hidden"),
+        (StyleId::OverflowX, "scroll"),
+    ]);
+    let k = holding(
+        &[(4, sideways), (5, bar("bottom", "40"))],
+        Some((KeyboardPolicy::ResizesContent, UP)),
+    );
+    let t = terms(&k, 4);
+    assert_eq!((t.reach[2], t.keyboard[2]), (40.0, 0.0));
+}
+
+#[test]
+fn under_a_root_that_takes_the_keyboard_region_a_vertical_scroller_in_the_layer_takes_it() {
+    // The root ignores the keyboard region, so its content root runs under the keys to the band's
+    // inner side, and 4, laid out there, takes the keyboard's overlap with its reached box, as each
+    // UIKit scroll view has its own guide; one that scrolls only sideways takes none
+    let at = |rows: &[(StyleId, &'static str)]| {
+        let k = owner_with(
+            Some(BAND),
+            &[(StyleId::SafeAreaIgnore, "keyboard")],
+            &[(4, scroller(rows))],
+            &[],
+            &[],
+            Some((KeyboardPolicy::ResizesContent, UP)),
+        );
+        let t = terms(&k, 4);
+        (t.reach[2], t.keyboard[2])
+    };
+    assert_eq!(at(&[]), (34.0, 328.0));
+    let sideways = [
+        (StyleId::OverflowY, "hidden"),
+        (StyleId::OverflowX, "scroll"),
+    ];
+    assert_eq!(at(&sideways), (34.0, 0.0));
+}
+
+#[test]
+fn under_resizes_content_a_plain_fill_and_a_scroller_clear_of_the_keys_stop_at_their_top() {
+    // 5, a 50-point composer with a plain fill, rests on the keyboard and reaches none of it, as
+    // SwiftUI's `background(_:ignoresSafeAreaEdges:)` stops at the keyboard's top; 4 above it
+    // touches no edge there, so it reaches nothing and takes no keyboard
+    let composer = vec![
+        (StyleId::Height, "50"),
+        (StyleId::BackgroundColor, "#336699"),
+    ];
+    let k = holding(
+        &[(4, scroller(&[])), (5, composer)],
+        Some((KeyboardPolicy::ResizesContent, UP)),
+    );
+    assert_eq!(frame(&k, 5).1 + 50.0, UP);
+    assert_eq!(box_reach(&k, 5).unwrap()[2], 0.0);
+    let t = terms(&k, 4);
+    assert_eq!((t.reach[2], t.keyboard[2]), (0.0, 0.0));
 }
 
 #[test]
@@ -493,9 +731,154 @@ fn only_a_laid_out_scroller_has_terms() {
 }
 
 #[test]
-fn an_owners_root_that_scrolls_holds_its_padding_on_the_keyboard() {
+fn the_scrollers_and_the_boxes_that_can_reach_follow_their_type_and_style() {
+    // 4 scrolls by its style and 6, a scroll view by its type, unstyled and unattached, by its
+    // type; 3 paints a plain fill, 5 nothing, and 7 to 9 are unstyled
+    let fill = (StyleId::BackgroundColor, "#336699");
+    let held = [
+        (3, vec![fill]),
+        (4, scroller(&[])),
+        (5, vec![(StyleId::Height, "10")]),
+    ];
+    let mut k = owner_with(Some(BAND), &[], &held, &[], &[6], None);
+    let ids = |k: &Kernel, keys: Vec<crate::NodeKey>| {
+        let mut ids: Vec<ViewId> = keys
+            .into_iter()
+            .map(|key| k.arena.local_id(k.arena.resolve(key).unwrap()))
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(&k, k.scrollers()), [4, 6]);
+    assert_eq!(ids(&k, k.reaching_boxes()), [3]);
+    assert!(k.extending_boxes().is_empty());
+    // A rotation draws 3 through a transform, 5 names an edge and extends, 4 stops scrolling and 6 goes
+    let [r0, r1] = reach("top");
+    let ops = [
+        style(3, vec![], &[(StyleId::Rotate, "10deg")]),
+        style(5, vec![], &[r0, r1, (StyleId::SafeAreaExtend, "top")]),
+        style(4, vec![], &[(StyleId::OverflowY, "visible")]),
+        Op::DestroyView { id: 6 },
+    ];
+    k.apply(0, 2, &ops).unwrap();
+    assert_eq!(ids(&k, k.scrollers()), Vec::<ViewId>::new());
+    assert_eq!(ids(&k, k.reaching_boxes()), [5]);
+    assert_eq!(ids(&k, k.extending_boxes()), [5]);
+    k.apply(
+        0,
+        3,
+        &[style(5, vec![], &[(StyleId::SafeAreaExtend, "none")])],
+    )
+    .unwrap();
+    assert!(k.extending_boxes().is_empty());
+    k.apply(
+        0,
+        4,
+        &[style(5, vec![], &[(StyleId::SafeAreaExtend, "bottom")])],
+    )
+    .unwrap();
+    assert_eq!(ids(&k, k.extending_boxes()), [5]);
+    k.apply(0, 5, &[Op::DestroyView { id: 5 }]).unwrap();
+    assert!(k.extending_boxes().is_empty());
+}
+
+#[test]
+fn a_holder_reaches_only_the_edges_it_touches() {
+    let band = [47.0, 18.0, 34.0, 12.0];
+    let mut k = owner_with(
+        Some(band),
+        &[],
+        &[(3, vec![(StyleId::Height, "0")]), (4, column(&[]))],
+        &[],
+        &[],
+        None,
+    );
+    let holder = k.arena.key(slot(&k, 4));
+    assert_eq!(k.holder_reach(holder), Some(band));
+    assert_eq!(frame(&k, 4), (12.0, 47.0, 360.0, 763.0));
+
+    k.apply(0, 2, &[style(3, vec![], &[(StyleId::Height, "10")])])
+        .unwrap();
+    lay_out(&mut k);
+    assert_eq!(
+        k.holder_reach(holder),
+        Some([0.0, band[1], band[2], band[3]])
+    );
+}
+
+#[test]
+fn a_holder_obeys_named_edges_and_clipping() {
+    for (rows, reach) in [
+        (reach("none").to_vec(), [0.0; 4]),
+        (reach("bottom").to_vec(), [0.0, 0.0, BAND[2], 0.0]),
+        (
+            vec![(StyleId::OverflowX, "clip"), (StyleId::OverflowY, "clip")],
+            [0.0; 4],
+        ),
+    ] {
+        let k = holding(&[(4, column(&rows))], None);
+        assert_eq!(k.holder_reach(k.arena.key(slot(&k, 4))), Some(reach));
+    }
+}
+
+#[test]
+fn a_holder_stays_inside_ancestor_padding_on_the_reserved_edge() {
+    let band = [47.0, 18.0, 34.0, 12.0];
+    let mut k = owner_with(
+        Some(band),
+        &[],
+        &[(3, column(&[(StyleId::SafeAreaPaddingTop, "12")]))],
+        &[(3, 4, column(&[]))],
+        &[],
+        None,
+    );
+    assert_eq!(frame(&k, 4), (12.0, 59.0, 360.0, 751.0));
+    let holder = k.arena.key(slot(&k, 4));
+    assert_eq!(
+        k.holder_reach(holder),
+        Some([0.0, band[1], band[2], band[3]])
+    );
+
+    k.apply(0, 2, &[style(4, vec![], &reach("top"))]).unwrap();
+    lay_out(&mut k);
+    assert_eq!(k.holder_reach(holder), Some([59.0, 0.0, 0.0, 0.0]));
+    assert_eq!(k.holder_reach(holder), k.box_reach(holder));
+}
+
+#[test]
+fn a_holder_with_a_fill_stays_inside_a_reserved_bar_slot() {
+    let k = holding(
+        &[
+            (3, bar("top", "50")),
+            (4, column(&[(StyleId::BackgroundColor, "#336699")])),
+        ],
+        None,
+    );
+    let holder = k.arena.key(slot(&k, 4));
+    assert_eq!(frame(&k, 4), (0.0, 97.0, 390.0, 713.0));
+    assert_eq!(k.box_reach(holder), Some([97.0, 0.0, BAND[2], 0.0]));
+    assert_eq!(k.holder_reach(holder), Some([0.0, 0.0, BAND[2], 0.0]));
+}
+
+#[test]
+fn an_owners_root_that_scrolls_reaches_under_the_keys_with_its_padding_on_them() {
+    // Unpadded, it reaches through the keyboard and takes it
+    let k = owner_with(
+        Some(BAND),
+        &[(StyleId::OverflowY, "scroll")],
+        &[],
+        &[],
+        &[],
+        Some((KeyboardPolicy::ResizesContent, UP)),
+    );
+    let t = terms(&k, 2);
+    assert_eq!(
+        (t.reach[2], t.reserved[2], t.keyboard[2]),
+        (328.0, None, 328.0)
+    );
     // Under `resizes-content` the root's 10 of safe-area padding rides on the keyboard's top: the
-    // root reaches and reserves that 10 alone, and takes no keyboard
+    // root reaches the allocation's bottom through the padding and the keyboard, reserves both,
+    // and takes the keyboard's 328, as a `UITableViewController`'s table does
     let rows = [
         (StyleId::OverflowY, "scroll"),
         (StyleId::SafeAreaPaddingBottom, "10"),
@@ -511,7 +894,7 @@ fn an_owners_root_that_scrolls_holds_its_padding_on_the_keyboard() {
     let t = terms(&k, 2);
     assert_eq!(
         (t.reach[2], t.reserved[2], t.keyboard[2]),
-        (10.0, Some(10.0), 0.0)
+        (338.0, Some(338.0), 328.0)
     );
 }
 
@@ -860,6 +1243,10 @@ fn a_scrollers_scrolling_bar_takes_what_is_reserved_outside_that_scroller() {
 #[path = "edge_bar_tests.rs"]
 mod edge_bar;
 
+// The scroller each owner registers on its top and bottom (the insets model's rule 4)
+#[path = "edge_scrollers_tests.rs"]
+mod edge_scrollers;
+
 fn box_reach(k: &Kernel, id: ViewId) -> Option<[f32; 4]> {
     k.box_reach(k.arena.key(slot(k, id)))
 }
@@ -961,4 +1348,148 @@ fn a_boxs_reach_stops_where_a_scrollers_does_and_a_scroller_has_none_of_its_own(
     );
     assert_eq!(box_reach(&k, 4), None);
     assert_eq!(terms(&k, 4).reach[0], 47.0);
+}
+
+/// The closed iPhone Duo's session margins: its 84-point right and 34-point bottom bands, past a
+/// page fitted inside them (D13, "The session's margins").
+const MARGINS: [f32; 4] = [0.0, 84.0, 34.0, 0.0];
+
+/// A page outside every owner: its root 1 a 382 by 644 flex column with `root`'s rows, fitted
+/// inside the session view's safe area with the session's margins `margins`, holding `held`, each
+/// `(id, rows)`. Frames are in the page's area.
+fn page(margins: [f32; 4], root: &[(StyleId, &'static str)], held: &[(ViewId, Rows)]) -> Kernel {
+    let mut k = Kernel::with_monospace();
+    let ids: Vec<ViewId> = held.iter().map(|(id, _)| *id).collect();
+    let mut ops = create(1..=1);
+    ops.extend(ids.iter().flat_map(|&id| create(id..=id)));
+    let mut own = vec![
+        (StyleId::Display, "flex"),
+        (StyleId::FlexDirection, "column"),
+        (StyleId::Height, "644"),
+    ];
+    own.extend_from_slice(root);
+    ops.push(style(1, vec![], &own));
+    for (id, rows) in held {
+        ops.push(style(*id, vec![], rows));
+    }
+    ops.push(children(1, &ids));
+    ops.push(Op::AttachRoot { id: 1 });
+    k.apply(0, 1, &ops).unwrap();
+    k.set_owner_layout(true);
+    let update = crate::kernel::SessionUpdate {
+        margins,
+        ..Default::default()
+    };
+    k.update_session(update).unwrap();
+    k.compute_layout(1, Offer::definite(382.0, 644.0)).unwrap();
+    k
+}
+
+#[test]
+fn a_pages_edge_scroller_reaches_through_the_sessions_margins_and_carries_them() {
+    // The full-height list 2 fills the page's area and reaches 84 and 34 past it, to the view's
+    // edges, carrying both as its depth there, so its content keeps inside the page's area
+    let k = page(MARGINS, &[], &[(2, scroller(&[]))]);
+    assert_eq!(frame(&k, 2), (0.0, 0.0, 382.0, 644.0));
+    let t = terms(&k, 2);
+    assert_eq!(t.reach, MARGINS);
+    assert_eq!(t.reserved, [None, Some(84.0), Some(34.0), None]);
+    assert_eq!(t.container, [true; 4]);
+    // One that ignores the container region at the bottom reaches there too, carrying nothing
+    let k = page(
+        MARGINS,
+        &[],
+        &[(
+            2,
+            scroller(&[(StyleId::SafeAreaIgnore, "container bottom")]),
+        )],
+    );
+    let t = terms(&k, 2);
+    assert_eq!((t.reach, t.reserved[2]), (MARGINS, None));
+    // A document that covers the view has none: the band, 0 here, is all that reaches
+    assert_eq!(
+        terms(&page([0.0; 4], &[], &[(2, scroller(&[]))]), 2).reach,
+        [0.0; 4]
+    );
+}
+
+#[test]
+fn reach_into_the_sessions_margins_stops_where_reach_stops() {
+    // A root that clips stops it on every edge; one with a bottom border, on the bottom
+    let clips = [
+        (StyleId::OverflowX, "hidden"),
+        (StyleId::OverflowY, "hidden"),
+    ];
+    assert_eq!(
+        terms(&page(MARGINS, &clips, &[(2, scroller(&[]))]), 2).reach,
+        [0.0; 4]
+    );
+    let border = [
+        (StyleId::BorderWidthBottom, "1"),
+        (StyleId::BorderStyleBottom, "solid"),
+    ];
+    assert_eq!(
+        terms(&page(MARGINS, &border, &[(2, scroller(&[]))]), 2).reach,
+        [0.0, 84.0, 0.0, 0.0]
+    );
+    // A list short of the page's foot does not meet the edge there
+    let short = scroller(&[(StyleId::FlexGrow, "0"), (StyleId::Height, "300")]);
+    assert_eq!(
+        terms(&page(MARGINS, &[], &[(2, short)]), 2).reach,
+        [0.0, 84.0, 0.0, 0.0]
+    );
+}
+
+#[test]
+fn a_box_the_page_scrolls_reaches_a_far_margin_only_while_the_document_fits() {
+    // The page overflows by 300: the box 2 ending at the fold meets the page's area's bottom at
+    // the page's offset zero, but the document runs on past it, so only its side reaches; the
+    // fixed bar 4 and the popover 5 filling the viewport, a document top-layer box as a modal
+    // dialog's backdrop is, which the page does not scroll, reach every margin where they are drawn
+    let fill = (StyleId::BackgroundColor, "#336699");
+    let fold = vec![fill, (StyleId::Height, "644"), (StyleId::FlexShrink, "0")];
+    let below = vec![(StyleId::Height, "300"), (StyleId::FlexShrink, "0")];
+    let bar = vec![
+        fill,
+        (StyleId::PositionType, "fixed"),
+        (StyleId::Left, "0"),
+        (StyleId::Right, "0"),
+        (StyleId::Bottom, "0"),
+        (StyleId::Height, "50"),
+    ];
+    let layer = vec![fill, (StyleId::Width, "100%"), (StyleId::Height, "100%")];
+    let mut k = page(
+        MARGINS,
+        &[],
+        &[(2, fold.clone()), (3, below), (4, bar), (5, layer)],
+    );
+    let popover = Op::SetProp {
+        id: 5,
+        prop: crate::PropId::Popover,
+        value: "auto".into(),
+    };
+    k.apply(0, 2, &[popover]).unwrap();
+    k.compute_layout(1, Offer::definite(382.0, 644.0)).unwrap();
+    assert_eq!(frame(&k, 5), (0.0, 0.0, 382.0, 644.0));
+    assert_eq!(box_reach(&k, 2), Some([0.0, 84.0, 0.0, 0.0]));
+    assert_eq!(box_reach(&k, 4), Some(MARGINS));
+    assert_eq!(box_reach(&k, 5), Some(MARGINS));
+    // With nothing below it the document fits, and the box at its foot reaches the bottom too
+    let k = page(MARGINS, &[], &[(2, fold)]);
+    assert_eq!(box_reach(&k, 2), Some(MARGINS));
+}
+
+#[test]
+fn the_first_root_takes_no_reach_for_its_colour_where_the_sessions_canvas_paints_it() {
+    // The session's canvas paints the root's ground over the whole view, so the root's own plain
+    // fill reaches nothing; edges it names it still reaches, and a document that covers the view
+    // has no canvas of the session's
+    let fill = (StyleId::BackgroundColor, "#336699");
+    let held = [(2, vec![(StyleId::FlexGrow, "1")])];
+    assert_eq!(box_reach(&page(MARGINS, &[fill], &held), 1), Some([0.0; 4]));
+    let named = [fill, reach("bottom")[0], reach("bottom")[1]];
+    assert_eq!(
+        box_reach(&page(MARGINS, &named, &held), 1),
+        Some([0.0, 0.0, 34.0, 0.0])
+    );
 }

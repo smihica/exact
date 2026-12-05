@@ -29,6 +29,11 @@ struct Identity {
 }
 struct Witness {
     epoch: u64,
+    /// `Host::presented_generation` when this picture was painted.
+    #[cfg(any(target_os = "android", test))]
+    presented: u64,
+    /// The presenter's `boxes_serial` this picture was rendered at.
+    serial: u64,
     origin: Rc<()>,
     /// Each painted node's key, parent and (a box's) scroll bounds: one
     /// table, sized once per paint.
@@ -39,6 +44,18 @@ struct Witness {
     scale: u32,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
     model_scroll: BTreeMap<ViewId, collection::ModelScroll>,
+    menu: Option<WitnessMenu>,
+}
+/// The painted select menu shown in one frame: its select identity, panel geometry,
+/// scroll offset, and each painted row's option identity in row order.
+#[derive(Clone, PartialEq)]
+pub(super) struct WitnessMenu {
+    pub select: ViewId,
+    pub key: NodeKey,
+    pub rect: crate::paint::Rect4,
+    pub row: f32,
+    pub offset: f32,
+    pub rows: Vec<(ViewId, NodeKey)>,
 }
 /// What a picture showed of one node.
 struct Seen {
@@ -156,6 +173,11 @@ impl State {
             .as_ref()
             .filter(|a| Rc::ptr_eq(&a.origin, &self.origin))
     }
+    /// The presented-value generation the acknowledged picture painted.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn presented(&self) -> Option<u64> {
+        self.witness().map(|w| w.presented)
+    }
     pub(super) fn allows(&self, kernel: &Kernel, id: ViewId) -> bool {
         if !self.active {
             return true;
@@ -234,6 +256,9 @@ impl State {
         self.active
             .then(|| self.witness().map_or((0., 0.), |a| a.viewport))
     }
+    pub(super) fn menu_witness(&self) -> Option<&WitnessMenu> {
+        self.witness().and_then(|a| a.menu.as_ref())
+    }
     pub(super) fn contains(&self, x: f32, y: f32) -> bool {
         self.viewport().is_none_or(|(w, h)| {
             x.is_finite() && y.is_finite() && x >= 0. && y >= 0. && x < w && y < h
@@ -262,6 +287,23 @@ impl<D: DataSource> Presenter<D> {
             self.display.witness().map(|w| w.epoch)
         } else {
             self.brush.paint_epoch
+        }
+    }
+
+    /// Whether the picture a hit test reads was rendered after `serial` (a
+    /// `boxes_serial`): with no display attached, the hit test paints a fresh
+    /// picture when one is stale, so any is.
+    pub(super) fn hit_after(&self, serial: u64) -> bool {
+        !self.display.attached() || self.display.witness().is_some_and(|w| w.serial > serial)
+    }
+
+    /// The `boxes_serial` of the picture a hit test reads: the acknowledged
+    /// one with a display attached, else the latest painted.
+    pub(super) fn hit_serial(&self) -> u64 {
+        if self.display.attached() {
+            self.display.witness().map_or(0, |w| w.serial)
+        } else {
+            self.boxes_serial
         }
     }
 
@@ -328,6 +370,7 @@ impl<D: DataSource> Presenter<D> {
             && next.viewport == shown.viewport
             && next.scale == shown.scale
             && next.model_scroll.is_empty()
+            && next.menu == shown.menu
             && self
                 .scroll
                 .keys()
@@ -414,7 +457,9 @@ impl<D: DataSource> Presenter<D> {
         // Keep A's owners alive for replay/failure during B's paint; swapping
         // afterward moves B into its receipt, without deep-copying any payload.
         let old_paint = self.brush.presentation();
-        self.display.menu = self.menu_paint();
+        let menu_snapshot = self.menu_geometry();
+        self.display.menu = menu_snapshot.as_ref().map(|(paint, _)| paint.clone());
+        let menu_witness = menu_snapshot.map(|(_, witness)| witness);
         let old_boxes = std::mem::take(&mut self.boxes);
         let old_page = self.boxes_page;
         let old_shown = self.ranges.shown.get();
@@ -431,35 +476,67 @@ impl<D: DataSource> Presenter<D> {
         }
         let pixels = render(self);
         self.display.rendering = false;
+        self.display.menu = None;
         let limits = self.collection_scroll_limits();
         let kernel = self.host.kernel();
         let mut witness = Witness {
             epoch: kernel.epoch(),
+            #[cfg(any(target_os = "android", test))]
+            presented: self.host.presented_generation,
+            serial: self.boxes_serial,
             origin: self.display.origin.clone(),
             nodes: IdMap::default(),
             document: self.live_document(),
             viewport: self.viewport,
             scale: self.brush.scale.to_bits(),
             model_scroll: self.painted_collection_scroll(&self.boxes),
+            menu: if self.last_frame_succeeded {
+                menu_witness
+            } else {
+                None
+            },
         };
         if self.last_frame_succeeded {
+            let split_active = self.host.navigation.split.active.as_ref();
+            let content_region = self.host.content_region();
+            let scaled_presented = self.host.scaled_presented();
             witness.nodes.reserve(self.boxes.len());
             for b in &self.boxes {
                 if let Some(n) = kernel.node(b.id) {
-                    let scroll = Some(self.brush.scroll_bounds(
-                        kernel,
-                        self.host.content_region(),
-                        &n,
-                        limits.get(&b.id).copied(),
-                        &|id| self.host.presented(id),
-                        self.host.scaled_presented(),
-                    ));
+                    let scroll = Some(
+                        if content_region.is_none()
+                            && limits.is_empty()
+                            && n.node_type == NodeType::View
+                            && n.props.is_empty()
+                            && n.style.overflow_x == Overflow::Visible
+                            && n.style.overflow_y == Overflow::Visible
+                        {
+                            ScrollBounds {
+                                axes: (Overflow::Visible, Overflow::Visible),
+                                min: (0., 0.),
+                                max: (0., 0.),
+                            }
+                        } else {
+                            self.brush.scroll_bounds(
+                                kernel,
+                                content_region,
+                                &n,
+                                limits.get(&b.id).copied(),
+                                &|id| self.host.presented(id),
+                                scaled_presented,
+                            )
+                        },
+                    );
+                    let scroll_parent = match split_active {
+                        Some(s) if s.block(n.id) => Some(s.within),
+                        _ => n.parent,
+                    };
                     witness.nodes.insert(
                         b.id,
                         Seen {
                             key: n.key,
                             parent: n.parent,
-                            scroll_parent: self.geometry_parent(n.id),
+                            scroll_parent,
                             scroll,
                         },
                     );
@@ -656,6 +733,14 @@ impl<D: DataSource> Presenter<D> {
                 self.ranges.shown.set(picture.session);
                 self.publish_ranges();
                 self.display.acknowledged = Some(picture.witness);
+                // A menu opened before its select's first box existed needs one
+                // more frame once that box is acknowledged.
+                if self.menu.is_some()
+                    && self.acknowledged_painted_menu().is_none()
+                    && self.menu_paint().is_some()
+                {
+                    self.dirty = true;
+                }
                 self.scrollbars_shown();
                 self.retire_acknowledged_pointer();
                 self.retire_pointer();
@@ -711,6 +796,7 @@ impl<D: DataSource> Presenter<D> {
             log_alert(&line);
         }
         self.activation_failed = Some(error);
+        self.land_launch_documents();
     }
 
     pub(super) fn activate_first_pixel(&mut self) {
@@ -718,19 +804,25 @@ impl<D: DataSource> Presenter<D> {
         self.open_android_module();
         self.painted = true;
         let activating = self.host.data_pending();
-        match self.host.activate_data() {
+        let refusal = match self.host.activate_data() {
             Ok(true) => {
-                if let Some(error) = self.after_commit() {
-                    self.activation_refused(error);
-                    return;
-                }
+                self.reader_drew_after_paint = false;
+                self.after_commit()
             }
-            Err(error) => {
-                self.activation_refused(error);
-                return;
-            }
+            Err(error) => Some(error),
             Ok(false) if self.host.data_pending() => return,
-            Ok(false) => {}
+            Ok(false) => None,
+        };
+        let refused = refusal.is_some();
+        if let Some(error) = refusal {
+            self.activation_refused(error);
+        }
+        // A replacement held for a waiting send has no reply to wake it.
+        if (activating || refused) && self.waiting.is_some() {
+            self.executor.notify();
+        }
+        if refused {
+            return;
         }
         if activating && !self.host.data_pending() {
             self.collection.data_ready();
@@ -738,7 +830,9 @@ impl<D: DataSource> Presenter<D> {
         }
         self.land_cold_share();
         self.land_launch_share();
-        if !self.reader_blesses {
+        self.land_launch_documents();
+        if (!self.reader_blesses || self.reader_drew_after_paint) && !self.blessed {
+            self.blessed = true;
             if let Some(u) = self.updates.as_mut() {
                 u.boot_succeeded();
             }

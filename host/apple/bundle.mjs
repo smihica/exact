@@ -3,7 +3,7 @@ import { writePrivacyManifest } from './privacy.mjs';
 // @ref LLP 1126 D2/D8 — an extension is packaged inside its app's cohort.
 import { packageActivityArm, assertActivityRefusals } from './activities.mjs';
 import { packageWidgets, packageAlarmExtension, widgetId, entryProfiles, activityEntries, platformWidgetEntries, macWidgetGroup, macWidgetEntitlements, widgetGroup, widgetAppKeys } from './widgets.mjs';
-import { packageNotificationService, packageShareExtension, notificationServiceEntitlements, notificationServiceProfile, shareInfo, shareId, macShareEntitlements } from './extensions.mjs';
+import { packageNotificationService, packageShareExtension, notificationServiceEntitlements, notificationServiceProfile, shareInfo, shareId, shareTargetOn, macShareEntitlements } from './extensions.mjs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from './toolchain.mjs';
 import { repackBase } from './native-extras.mjs';
@@ -14,7 +14,7 @@ import { unclaimedNote } from '../../scripts/links.mjs';
 import { webRefusal, browserEntitlements } from './documents.mjs';
 import { memoryEntitlements, alarmKeys } from './plist.mjs';
 import { listAssets } from '../web/serve.mjs';
-import { appIcon, buildInfo, iosAssets, appleAssets, appleAssetsKey, bakedAssetInputs, copyNativeResources, IOS_RESOURCE_ROOT, iosBundleGrants, iosExecutableRefusal, shareIosResources, iconFiles, signingOrder, helperEntitlements, wrapFramework, assertArchiveFrameworks, plistFile } from './assets.mjs';
+import { appIcon, buildInfo, iosAssets, appleAssets, appleAssetsKey, bakedAssetInputs, copyNativeResources, IOS_RESOURCE_ROOT, iosBundleGrants, iosExecutableRefusal, shareIosResources, iconFiles, launchImageFiles, signingOrder, helperEntitlements, wrapFramework, assertArchiveFrameworks, plistFile } from './assets.mjs';
 import { allows, profile, identity, embeddedProfile, installedProfiles } from './devices.mjs';
 import { grantEntitlements, grantEntitlementValues, macHostIdentity, namedClip } from './presence.mjs';
 import { stripForDistribution, stripProductionExecutable } from './link.mjs';
@@ -22,7 +22,7 @@ import { assertLibraryNames, placeLibrary } from '../../scripts/package-librarie
 import { embedWatch, watchProfiles, watchSyncKeys, watchSyncSelected } from './watch.mjs';
 import { fileURLToPath } from 'node:url';
 // The App Intents module the bundle places, built before the executable links it (LLP 1133.023 D8).
-export { buildIntents, shortcutKeys } from './intents.mjs';
+export { buildIntents, shortcutKeys, searchKeys } from './intents.mjs';
 import { offeredControls } from './controls.mjs';
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 
@@ -57,9 +57,10 @@ export function assembleMac({intents, shared, library, moduleLibraries = [], pac
     const { team: widgetTeam = null, profiles = null } = macWidgets ?? {};
     // The share extension's group is the team's, as the widgets' is (LLP 1133.024 D4): ad hoc, the app has no inbox.
     const team = widgetTeam ?? shareTeam;
-    if (app.manifest.share_target && !team) console.log('Mac share extension: this build is signed ad hoc (EXACT_IDENTITY=-); building without it (LLP 1133.024 D4).');
-    const shareGroup = app.manifest.share_target && team ? macWidgetGroup(app, team) : null;
-    const widgetKeys = { ...shareInfo(app, shareGroup), ...(shared ? widgetAppKeys(app, 'macos', {
+    const macShare = shareTargetOn(app.manifest.share_target, 'macos');
+    if (macShare && !team) console.log('Mac share extension: this build is signed ad hoc (EXACT_IDENTITY=-); building without it (LLP 1133.024 D4).');
+    const shareGroup = macShare && team ? macWidgetGroup(app, team) : null;
+    const widgetKeys = { ...shareInfo(app, shareGroup, 'macos'), ...(shared ? widgetAppKeys(app, 'macos', {
       group: macWidgetGroup(app, team), keychain: profiles?.keychain,
       generation: createHash('sha256').update(JSON.stringify([bakedCompat.id, buildReceipt.graph.artifacts])).digest('hex'),
     }) : {}) };
@@ -304,8 +305,8 @@ export function assembleIOS({intents, shared, library, moduleLibraries = [], pac
   if (clip) {
     const clipBundle = resolve(bundle, 'AppClips', `${clip.executable}.app`);
     sibling(clipBundle, [device ? bin : clipBin, clip.executable], infoPlist(app, device, { distributed: distribution, executable: clip.executable, id: clip.id, name: clip.name, clip: true, reach: appleReach, icon: assetKeys, distribution: stamp }));
-    // The clip's plist names the app's icon files, so it holds them too, not only Assets.car (expo/exact-build#7).
-    for (const file of iconFiles(assetKeys, bundle)) copyFileSync(resolve(bundle, file), resolve(clipBundle, file));
+    // The clip's plist names the app's icon files and launch image, so it holds them too, not only Assets.car (expo/exact-build#7).
+    for (const file of [...iconFiles(assetKeys, bundle), ...launchImageFiles(assetKeys, bundle)]) copyFileSync(resolve(bundle, file), resolve(clipBundle, file));
     bundles.unshift([clipBundle, 'clip']);
   }
   if (args.includes('--host')) {
@@ -319,7 +320,8 @@ export function assembleIOS({intents, shared, library, moduleLibraries = [], pac
   const required = appleReach?.entitlements ?? [], appRequired = [...required, ...browserEntitlements({ ...app, widgetTV: tv }, distribution), ...memoryEntitlements({ ...app, widgetTV: tv })];
   const values = grantEntitlementValues(app, appleReach);
   // With entries, the app's and the extension's profiles together, each granting the shared groups (LLP 1126.001 WP13).
-  const provisioned = device && !unsigned && (shared || (!tv && app.manifest.share_target)) ? entryProfiles({ app, udid: ph?.udid, required: appRequired, values }) : null;
+  const iosShare = !tv && shareTargetOn(app.manifest.share_target, 'ios');
+  const provisioned = device && !unsigned && (shared || iosShare) ? entryProfiles({ app, udid: ph?.udid, required: appRequired, values }) : null;
   const appProfile = device && !unsigned ? provisioned?.app ?? (allows(prof, appRequired, values) ? prof : profile(ph?.udid, app.id, appRequired, { values })) : null;
   if (distribution && clip && appProfile && !namedClip(app, appProfile)) console.error(`host/apple: the app's profile "${appProfile.name}" does not let the app name its App Clip ${clip.id}, as App Store Connect asks (ITMS-90876). A profile made before the clip's App ID was registered cannot: make it again.`);
   // The clip's profile is for its own App ID, of the app's profile's team, prefix and method, as the extension's is.
@@ -375,10 +377,10 @@ export function assembleIOS({intents, shared, library, moduleLibraries = [], pac
       // an extension of controls alone shares neither.
       entitlements: entitlements(shared ? { ...app, id: widgetId(app), widgetAppId: app.id } : { id: widgetId(app), manifest: {} }, signingProfile?.team, signingProfile?.dev ?? !unsigned, null, { simulator: !device, prefix: provisioned?.extension?.prefix ?? signingProfile?.prefix }),
       sign: (extension, ent) => run('codesign', ['--force', '--sign', signingIdentity, '--timestamp=none', ...(device ? ['--entitlements', ent] : []), extension], { stdio: 'ignore' }) });
-    if (kind === 'app' && tv && app.manifest.share_target) console.log('Share extension: not built for tvOS, which has no share sheet (LLP 1133.024 D4).');
-    if (kind === 'app' && !tv && app.manifest.share_target) {
+    if (kind === 'app' && tv && app.manifest.share_target && app.manifest.share_target.hosts === undefined) console.log('Share extension: not built for tvOS, which has no share sheet (LLP 1133.024 D4).');
+    if (kind === 'app' && iosShare) {
       const group = widgetGroup(app), share = provisioned?.share;
-      for (const [key, value] of Object.entries(shareInfo(app, group))) runApple('plutil', ['-replace', key, '-string', value, resolve(assembled, 'Info.plist')]);
+      for (const [key, value] of Object.entries(shareInfo(app, group, 'ios'))) runApple('plutil', ['-replace', key, '-string', value, resolve(assembled, 'Info.plist')]);
       // The extension writes the inbox. Only the app and its widgets use the app's Keychain group.
       const owner = { id: shareId(app), manifest: {} };
       packageShareExtension({ app, bundle: assembled, directory: linkRoot, sdk, triple, device, group, runApple, production: production || distribution, symbols: keptSymbols ?? linkRoot, profile: share,

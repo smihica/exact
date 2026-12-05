@@ -4,6 +4,16 @@
 //! the web).
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PaintHit {
+    Published,
+    /// Front-to-back painted hit test including the page behind an open modal
+    /// box, for validating an addressed outside tap over a painted select list.
+    PublishedAll,
+    Current,
+    ScrollbarCover,
+}
+
 impl<D: DataSource> Presenter<D> {
     /// The agent's `tap`: a press at the node's center through the same
     /// path a pointer takes.
@@ -20,17 +30,63 @@ impl<D: DataSource> Presenter<D> {
     pub fn tap_at(&mut self, id: ViewId, at: Option<(f32, f32)>) -> Result<String, String> {
         self.boxes();
         self.touched();
-        // An open surface of the top layer takes the tap: its own row is
-        // chosen, and the page under it is inert.
-        if let Some(result) = self.surface_tap(id) {
-            return result;
+        // A painted select list takes the tap before its holder can; visible
+        // options resolve against the acknowledged frame's row identities and
+        // geometry, then verify the option is still live and enabled.
+        let live_menu = self.live_painted_menu();
+        let shown_menu = live_menu.and_then(|_| self.shown_painted_menu());
+        if let Some(menu) = &shown_menu {
+            if at.is_none() {
+                if let Some((row, &(opt_view, opt_key))) = menu
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, &(view, _))| view == id)
+                {
+                    let Some((px, py)) = self.painted_menu_row_point(menu, row) else {
+                        return Err(format!(
+                            "view {id} is outside the open select list (view {})",
+                            menu.select
+                        ));
+                    };
+                    let Some(choice) = self.live_menu_choice(menu.select, opt_view, opt_key) else {
+                        return Err(format!("no view {id} on screen"));
+                    };
+                    if choice.disabled {
+                        return Err(format!(
+                            "view {id} is disabled in the open select list (view {})",
+                            menu.select
+                        ));
+                    }
+                    debug_assert_eq!(
+                        Self::witness_menu_row_at(menu, px, py),
+                        Some((opt_view, opt_key))
+                    );
+                    self.set_control_value(menu.select, &choice.value)?;
+                    return Ok(format!(
+                        "{{\"tapped\":{id},\"at\":[{},{}]}}",
+                        num(r2(px)),
+                        num(r2(py))
+                    ));
+                }
+            }
+        }
+        if live_menu.is_none() {
+            // An open surface of the top layer takes the tap: its own row is
+            // chosen, and the page under it is inert.
+            if let Some(result) = self.surface_tap(id) {
+                return result;
+            }
         }
         // What a shell's bar stands for is chosen in the bar: the page
         // holds no box for it.
         if let Some(result) = self.bar_tap(id) {
             return result;
         }
-        if !self.alert_allows(id) || self.host.route_visibility(id).1 || self.placement_hidden(id) {
+        if (live_menu.is_none() && !self.alert_allows(id))
+            || self.host.route_visibility(id).1
+            || self.placement_hidden(id)
+        {
             return Err(format!("view {id} is hidden or inert"));
         }
         if !self.has_windows()
@@ -42,28 +98,27 @@ impl<D: DataSource> Presenter<D> {
         let b = self
             .box_of(id)
             .ok_or_else(|| format!("no view {id} on screen"))?;
-        let (mut x, mut y) = match at {
-            Some((ax, ay)) => {
-                if !(ax.is_finite()
-                    && ay.is_finite()
-                    && ax >= 0.
-                    && ay >= 0.
-                    && ax < b.rect.2
-                    && ay < b.rect.3)
-                {
-                    return Err(format!(
-                        "tap #{id} at: ({}, {}) is outside its {}x{} box",
-                        num(r2(ax)),
-                        num(r2(ay)),
-                        num(r2(b.rect.2)),
-                        num(r2(b.rect.3))
-                    ));
-                }
-                (b.rect.0 + ax, b.rect.1 + ay)
-            }
-            None => crate::paint::tap_point(self.host.kernel(), &b).unwrap_or_else(|| b.center()),
+        let mode = if live_menu.is_some() && !self.alert_allows(id) {
+            PaintHit::PublishedAll
+        } else {
+            PaintHit::Published
         };
-        if !self.lands_in(id, x, y) {
+        // The painted select panel covers the page beneath it. An explicit
+        // point inside an ancestor of the select still reaches the panel.
+        let menu_cover = shown_menu
+            .as_ref()
+            .filter(|menu| at.is_none() || !(id == menu.select || self.is_inside(menu.select, id)))
+            .map(|menu| menu.rect);
+        let inline_frags = if at.is_none() {
+            self.inline_fragment_boxes(id)
+        } else {
+            Vec::new()
+        };
+        let (mut x, mut y) = match at {
+            Some(at) => tap_point_in_box(id, at, b.rect)?,
+            None => self.default_target_point(id, &b, &inline_frags, mode, menu_cover),
+        };
+        if !self.lands_in(id, x, y, mode, menu_cover) {
             return Err(format!(
                 "view {id} is covered or not hit at its projected center"
             ));
@@ -73,19 +128,28 @@ impl<D: DataSource> Presenter<D> {
             return Err("this module tap needs a supported Android reader touch".into());
         }
         let now = self.host.now();
-        let actual = self.hit(x, y).and_then(|hit| {
-            self.control_target(hit)
-                .or_else(|| self.handler_target(hit, EventKind::Press))
-        });
         let mut avoided = None;
         if at.is_none() {
-            let middle = self.press_reach(id, x, y);
+            let middle = self.press_reach(id, x, y, mode, menu_cover);
             if self.takes_press(id) {
                 if !middle.is_some_and(|m| m.is_own(id)) {
-                    let found = aim_points(b.rect, (x, y)).into_iter().find(|&(px, py)| {
-                        b.contains(px, py)
-                            && self.press_reach(id, px, py).is_some_and(|r| r.is_own(id))
-                    });
+                    let found = if inline_frags.is_empty() {
+                        aim_points(b.rect, (x, y)).into_iter().find(|&(px, py)| {
+                            b.contains(px, py)
+                                && self
+                                    .press_reach(id, px, py, mode, menu_cover)
+                                    .is_some_and(|r| r.is_own(id))
+                        })
+                    } else {
+                        inline_frags.iter().find_map(|(frag, aim)| {
+                            aim_points(frag.rect, *aim).into_iter().find(|&(px, py)| {
+                                frag.contains(px, py)
+                                    && self
+                                        .press_reach(id, px, py, mode, menu_cover)
+                                        .is_some_and(|r| r.is_own(id))
+                            })
+                        })
+                    };
                     let Some((px, py)) = found else {
                         return Err(addressed_refusal(id, middle, true));
                     };
@@ -102,30 +166,41 @@ impl<D: DataSource> Presenter<D> {
                 return Err(addressed_refusal(id, Some(inner), false));
             }
         }
-        let actual = if avoided.is_some() {
-            self.hit(x, y).and_then(|hit| {
-                self.control_target(hit)
-                    .or_else(|| self.handler_target(hit, EventKind::Press))
-            })
-        } else {
-            actual
-        };
+        let actual = self
+            .hit_with_visibility(x, y, mode)
+            .and_then(|hit| self.addressed_press_target(hit, (x, y)));
         if let Some(actual) = actual.filter(|actual| {
             at.is_none()
                 && *actual != id
                 && !self.drawn_in(*actual, id)
-                && self
-                    .control_target(id)
-                    .or_else(|| self.handler_target(id, EventKind::Press))
-                    != Some(*actual)
+                && self.addressed_press_target(id, (x, y)) != Some(*actual)
         }) {
             return Err(format!(
                 "view {id} activates view {actual} at its projected center"
             ));
         }
+        if let Some(select) = live_menu {
+            let tapped = if at.is_some() {
+                let choice = shown_menu
+                    .as_ref()
+                    .and_then(|menu| self.menu_choice_in(menu, x, y));
+                self.menu_press(choice).unwrap_or(select)
+            } else {
+                debug_assert!(shown_menu
+                    .as_ref()
+                    .is_none_or(|menu| !inside(menu.rect, x, y)));
+                self.close_menu();
+                id
+            };
+            return Ok(format!(
+                "{{\"tapped\":{tapped},\"at\":[{},{}]}}",
+                num(r2(x)),
+                num(r2(y))
+            ));
+        }
         // Landing outside an open popover dismisses it first, as a person's
         // press there does (HTML's light dismiss); the press goes on.
-        if self.alert.is_some() && !self.alert_inert() {
+        if !self.alerts.is_empty() && !self.alert_inert() {
             self.alert_pointer(x, y, now);
         }
         let mark = self.hatch_pointer_mark(crate::hatches::Phase::Down, x, y);
@@ -136,10 +211,7 @@ impl<D: DataSource> Presenter<D> {
         // it, and a tap whose target they took away or replaced presses nothing.
         let target = |p: &mut Self| {
             let hit = p.hit(x, y)?;
-            let pressed = p
-                .control_target(hit)
-                .or_else(|| p.handler_target(hit, EventKind::Press))
-                .unwrap_or(hit);
+            let pressed = p.addressed_press_target(hit, (x, y)).unwrap_or(hit);
             p.host.kernel().node(pressed).map(|n| n.key)
         };
         let before = target(self);
@@ -181,10 +253,70 @@ impl<D: DataSource> Presenter<D> {
         ))
     }
 
+    fn addressed_press_target(&self, hit: ViewId, point: (f32, f32)) -> Option<ViewId> {
+        self.control_target(hit).or_else(|| {
+            let (target, link) = self.press_targets(hit, Some(point));
+            target.or_else(|| {
+                link.filter(|link| link.href.is_some())
+                    .map(|link| link.owner)
+            })
+        })
+    }
+
+    /// Default viewport point for an addressed tap, contextmenu, hover or mouse
+    /// click: aims at a live line fragment when an inline run wraps across lines
+    /// (#2692, #2712), a multi-column fragment when present, else `b.center()`.
+    pub(super) fn default_target_point(
+        &mut self,
+        id: ViewId,
+        b: &crate::paint::PaintedBox,
+        inline_frags: &[(crate::paint::PaintedBox, (f32, f32))],
+        mode: PaintHit,
+        cover: Option<crate::paint::Rect4>,
+    ) -> (f32, f32) {
+        if !inline_frags.is_empty() {
+            let (vw, vh) = self.viewport;
+            let in_vp = |x: f32, y: f32| x >= 0. && y >= 0. && x < vw && y < vh;
+            let (cx, cy) = b.center();
+            if in_vp(cx, cy) && self.lands_in(id, cx, cy, mode, cover) {
+                return (cx, cy);
+            }
+            for (frag, aim) in inline_frags {
+                for (px, py) in [*aim, frag.center()] {
+                    if in_vp(px, py) && self.lands_in(id, px, py, mode, cover) {
+                        return (px, py);
+                    }
+                }
+            }
+            for (frag, aim) in inline_frags {
+                for (px, py) in aim_points(frag.rect, *aim) {
+                    if in_vp(px, py)
+                        && frag.contains(px, py)
+                        && self.lands_in(id, px, py, mode, cover)
+                    {
+                        return (px, py);
+                    }
+                }
+            }
+            return inline_frags[0].1;
+        }
+        crate::paint::tap_point(self.host.kernel(), b).unwrap_or_else(|| b.center())
+    }
+
     /// Whether a press at (`x`, `y`) lands on `id`: the hit, or a node it
-    /// is in, is `id`.
-    fn lands_in(&mut self, id: ViewId, x: f32, y: f32) -> bool {
-        let mut hit = self.hit(x, y);
+    /// is in, is `id`, and not covered by `cover` (such as an open painted menu).
+    fn lands_in(
+        &mut self,
+        id: ViewId,
+        x: f32,
+        y: f32,
+        mode: PaintHit,
+        cover: Option<crate::paint::Rect4>,
+    ) -> bool {
+        if cover.is_some_and(|rect| inside(rect, x, y)) {
+            return false;
+        }
+        let mut hit = self.hit_with_visibility(x, y, mode);
         while hit.is_some() && hit != Some(id) {
             hit = hit.and_then(|n| self.host.kernel().node(n).and_then(|n| n.parent));
         }
@@ -363,11 +495,18 @@ impl<D: DataSource> Presenter<D> {
     /// under it (a Markdown link, an inline run's `href`), else the first
     /// node from the hit one up that takes the press (`takes_press`), or a
     /// disabled one, which stops it.
-    fn press_reach(&mut self, id: ViewId, x: f32, y: f32) -> Option<Reach> {
-        if !self.lands_in(id, x, y) {
+    fn press_reach(
+        &mut self,
+        id: ViewId,
+        x: f32,
+        y: f32,
+        mode: PaintHit,
+        cover: Option<crate::paint::Rect4>,
+    ) -> Option<Reach> {
+        if !self.lands_in(id, x, y, mode, cover) {
             return None;
         }
-        let hit = self.hit(x, y)?;
+        let hit = self.hit_with_visibility(x, y, mode)?;
         let text = self
             .host
             .kernel()
@@ -482,6 +621,23 @@ fn aim_points(rect: (f32, f32, f32, f32), mid: (f32, f32)) -> Vec<(f32, f32)> {
     let mut points = near(grid(12., 32));
     points.extend(near(fine));
     points
+}
+
+fn tap_point_in_box(
+    id: ViewId,
+    (x, y): (f32, f32),
+    (left, top, width, height): (f32, f32, f32, f32),
+) -> Result<(f32, f32), String> {
+    if x.is_finite() && y.is_finite() && x >= 0. && y >= 0. && x < width && y < height {
+        return Ok((left + x, top + y));
+    }
+    Err(format!(
+        "tap #{id} at: ({}, {}) is outside its {}x{} box",
+        num(r2(x)),
+        num(r2(y)),
+        num(r2(width)),
+        num(r2(height))
+    ))
 }
 
 /// A plain tap's refusal (LLP 1012 §1): what it names would not be pressed,

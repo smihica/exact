@@ -95,7 +95,7 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
         }
         RowValue::LineHeight(v) => match v {
             exact_kernel::LineHeight::Number(n) => {
-                let _ = write!(out, "{}", num(n as f64));
+                let _ = write!(out, "{}", num(n));
             }
             _ => quote(&v.css(), out),
         },
@@ -132,6 +132,7 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
             let _ = write!(out, "[{},{}]", num(v.x as f64), num(v.y as f64));
         }
         RowValue::ClipPath(p) => quote(&p.css(), out),
+        RowValue::LiftShape(s) => quote(&s.css(), out),
         RowValue::AspectRatio(r) => quote(&r.css(), out),
         RowValue::AspectFit(r) => quote(&r.css(), out),
         RowValue::DragTimeline(d) => quote(&d.css(), out),
@@ -142,8 +143,10 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
         RowValue::TimelineName(n) => quote(&n.css(), out),
         RowValue::ViewTimelineInset(i) => quote(&i.css(), out),
         RowValue::PositionTryFallbacks(s) => quote(&s.css(), out),
+        RowValue::AnchorInset(s) => quote(s.css(), out),
         RowValue::BackgroundImage(g) | RowValue::MaskImage(g) => quote(&g.css(), out),
         RowValue::TextShadow(s) => quote(&s.css(), out),
+        RowValue::TextDecorationThickness(t) => quote(&t.css(), out),
         RowValue::FontVariations(v) => quote(&v.css(), out),
         RowValue::FontFeatures(f) => quote(&f.css(), out),
         RowValue::BoxShadow(s) => quote(&s.css(), out),

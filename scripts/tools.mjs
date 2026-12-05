@@ -16,17 +16,17 @@
  *
  * @ref LLP 1174 D1 D3 D4 D5
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { accessSync, chmodSync, constants, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compilerPaths, cargoInputPaths, crateDir, depInfoOf, freshCompiler } from './cargo-dep-info.mjs';
+import { compilerPaths, cargoInputPaths, depInfoOf, freshCompiler } from './cargo-dep-info.mjs';
 export { freshCompiler } from './cargo-dep-info.mjs';
 import { cargoEnvironment, cargoOnPath } from './cargo-check.mjs';
-import { builtFilesystemHelper, filesystemLock, offlineMiss } from './filesystem.mjs';
+import { builtFilesystemHelper, cacheLockRoot, filesystemLock, offlineMiss } from './filesystem.mjs';
 import { digest, lockClosure, seen, workspaceManifest } from './kept.mjs';
 import { EXE, within } from './paths.mjs';
 import { canonicalBytes } from './deploy-signing.mjs';
@@ -189,9 +189,10 @@ export class RustMissing extends Error {
     super(`error [rust-missing]: ${name} builds with Rust, which this machine does not have (cargo, with the pinned toolchain ${pin()}), and ${why}${commit}. Install Rust with rustup (https://rustup.rs), then run bun ${resolve(ROOT, 'scripts/exact.mjs')} setup`);
     this.rustMissing = true;
   }
-  /** Says it on stderr, or, for `contract build --json`, as that reply's one diagnostic, at `file`. */
-  say(json = false, file = '') {
-    if (!json) console.error(this.message);
+  /** Fails the command and reports the diagnostic in the caller's output format. */
+  say(json = false, file = '', write = console.error) {
+    process.exitCode = 1;
+    if (!json) write(this.message);
     else process.stdout.write(`${JSON.stringify([{ id: 'rust-missing', severity: 'error', message: this.message.replace(/^error \[rust-missing\]: /, ''), file, line: 0, col: 0, end_col: 0, related: [] }])}\n`);
   }
 }
@@ -227,6 +228,31 @@ export function compilerCargo(verb, env = process.env, targetDir) {
   return { ...launch('cargo', args, undefined, clean), pin: channel };
 }
 
+/** Start `cargo <pre>` in the background so it outlives the caller without opening a console window on Windows.
+ * On Windows, a detached console child opens a window for each `rustc` it spawns, while an attached child ends
+ * with Bun's kill-on-close job; `cmd /d /s /c "start "" /b ..."` hands cargo off to a hidden console outside
+ * the job and exits immediately. When the checkout path contains `%` on a non-UNC drive, `cwd: root` with a
+ * relative `Cargo.toml` keeps it out of cmd's `%VAR%` expansion. Returns null if cmd cannot safely pass the args. */
+export function prebuildCompilerSpawn(pre, env, { platform = process.platform, root = ROOT, comspec = process.env.ComSpec ?? 'cmd.exe', spawnTool = spawn } = {}) {
+  if (platform !== 'win32') {
+    const child = spawnTool('cargo', pre, { detached: true, stdio: 'ignore', env });
+    child.on?.('error', () => {});
+    child.unref?.();
+    return child;
+  }
+  const unsafe = /["%\r\n]/;
+  const manifest = resolve(root, 'Cargo.toml');
+  const useRelative = unsafe.test(manifest) && !/^\\\\/.test(root);
+  const winArgs = useRelative ? pre.map((arg) => (arg === manifest ? 'Cargo.toml' : arg)) : pre;
+  if (winArgs.some((arg) => unsafe.test(arg))) return null;
+  const command = `"start "" /b ${['cargo', ...winArgs].map((arg) => `"${arg}"`).join(' ')}"`;
+  const child = spawnTool(comspec, ['/d', '/s', '/c', command], {
+    ...(useRelative ? { cwd: root } : {}), stdio: 'ignore', env, windowsHide: true, windowsVerbatimArguments: true,
+  });
+  child.on?.('error', () => {});
+  return child;
+}
+
 /** Cargo resolves its output directories from the caller's environment and configuration. */
 export function sweepCompilerTarget({ pin, env }) {
   if (process.platform === 'win32') return;
@@ -245,11 +271,11 @@ export function sweepCompilerTarget({ pin, env }) {
 
 /** Select a fresh Contract compiler, building with the pinned Cargo when needed (D5).
  * A Rust-less machine receives the diagnostic in the form requested by the caller. */
-export function contractTool({ env = process.env, json = false, file = '', preferDebug = false, targetDir,
+export function contractTool({ env = process.env, json = false, file = '', onMissing = error => error.say(json, file), preferDebug = false, targetDir,
   debug = targetDir ? resolve(ROOT, targetDir, 'debug', `contract${EXE}`) : CONTRACT } = {}) {
   const built = builtContract(env, { preferDebug, debug });
   if (built) return built;
-  if (rustMissing(env)) { new RustMissing('contract', env).say(json, file); return null; }
+  if (rustMissing(env)) { onMissing(new RustMissing('contract', env)); return null; }
   if (!existsSync(debug)) console.error('exact contract: building the Contract compiler once (about a minute on a cold checkout; `exact new` starts it in the background)…');
   // Built before and stale, as after a pull: Cargo runs quietly, so say why the wait (LLP 1156.006.000 D11).
   else console.error('exact contract: rebuilding the Contract compiler, since its sources changed (about a minute)…');
@@ -322,16 +348,14 @@ function inputsOf({ depInfo, buildDirs, skip, recipe }) {
     const script = manifest.package?.build ?? (existsSync(resolve(crate, 'build.rs')) ? 'build.rs' : null);
     if (!script) continue;
     take(resolve(crate, script));
-    const name = manifest.package.name, list = (dir) => { try { return readdirSync(dir); } catch { return []; } };
-    // A unit is `<package>-<hash>` (stable Cargo's build directory) or `<package>/<hash>` (the web nightly's).
-    const units = buildDirs.flatMap(builds => list(builds).flatMap(dir => dir === name ? list(resolve(builds, dir)).map(hash => resolve(builds, dir, hash))
-      : dir.replace(/-[0-9a-f]+$/, '') === name ? [resolve(builds, dir)] : []));
-    for (const unit of units) {
-      for (const dir of [unit, resolve(unit, 'out')]) for (const file of list(dir).filter(f => /^build_script_build(-[0-9a-f]+)?\.d$/.test(f))) {
-        for (const path of compilerPaths(readFileSync(resolve(dir, file), 'utf8'), ROOT)) take(path);
-      }
-      for (const output of [resolve(unit, 'output'), resolve(unit, 'run/stdout')].filter(existsSync)) {
-        for (const path of cargoInputPaths(readFileSync(output, 'utf8'), crate)) take(path);
+    const list = dir => { try { return readdirSync(dir); } catch { return []; } };
+    for (const build of buildDirs) {
+      const pkg = resolve(build, manifest.package.name);
+      for (const hash of list(pkg).filter(name => /^[0-9a-f]{16}$/.test(name))) {
+        const unit = resolve(pkg, hash), dep = resolve(unit, 'out/build_script_build.d'), stdout = resolve(unit, 'run/stdout');
+        // A script's run keeps its own files in `out/`; the compiled script's unit has no `run/`.
+        if (existsSync(stdout)) for (const path of cargoInputPaths(readFileSync(stdout, 'utf8'), crate)) take(path);
+        else if (existsSync(dep)) for (const path of compilerPaths(readFileSync(dep, 'utf8'), ROOT)) take(path);
       }
     }
   }
@@ -787,7 +811,7 @@ async function openToolsOrigin(spec) {
 /** Every publisher holds the producer key, so all run on the producer's Mac (D4.2). There they and the pruner of one
  * origin take turns through this lock, so a pruning pass never sees a set half-published. */
 export async function withPublication(origin, fn, env = process.env) {
-  const root = resolve(home(env), '.cache/exact/tools/.publish'), name = sha(origin.describe()).slice(0, 32);
+  const root = cacheLockRoot(resolve(home(env), '.cache/exact/tools/.publish')), name = sha(origin.describe()).slice(0, 32);
   mkdirSync(resolve(root, name), { recursive: true });
   for (let waited = 0; ; waited += 1000) {
     let started = false;

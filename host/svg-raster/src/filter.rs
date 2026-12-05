@@ -13,7 +13,6 @@ mod light;
 mod noise;
 
 /// A working image.
-#[derive(Clone)]
 pub(crate) struct Img {
     pub(crate) w: usize,
     pub(crate) h: usize,
@@ -23,11 +22,68 @@ pub(crate) struct Img {
     pub(crate) linear: bool,
 }
 
+#[cfg(test)]
+mod track {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset() {
+        LIVE.with(|c| c.set(0));
+        PEAK.with(|c| c.set(0));
+    }
+
+    pub(super) fn peak() -> usize {
+        PEAK.with(|c| c.get())
+    }
+
+    pub(super) fn alloc() {
+        LIVE.with(|l| {
+            let n = l.get() + 1;
+            l.set(n);
+            PEAK.with(|p| {
+                if n > p.get() {
+                    p.set(n);
+                }
+            });
+        });
+    }
+
+    pub(super) fn free() {
+        LIVE.with(|l| l.set(l.get().saturating_sub(1)));
+    }
+}
+
+impl Clone for Img {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        track::alloc();
+        Img {
+            w: self.w,
+            h: self.h,
+            px: self.px.clone(),
+            linear: self.linear,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for Img {
+    fn drop(&mut self) {
+        track::free();
+    }
+}
+
 /// A pixel rectangle: x0, y0, x1, y1 (exclusive).
 pub(crate) type Rect = (usize, usize, usize, usize);
 
 impl Img {
     pub(crate) fn clear(w: usize, h: usize, linear: bool) -> Img {
+        #[cfg(test)]
+        track::alloc();
         Img {
             w,
             h,
@@ -36,14 +92,13 @@ impl Img {
         }
     }
 
-    /// The image in the other colour space, when it is not already there.
-    fn to_space(&self, linear: bool) -> Img {
+    /// Convert in place to the other colour space, when it is not already there.
+    fn into_space(mut self, linear: bool) -> Img {
         if self.linear == linear {
-            return self.clone();
+            return self;
         }
-        let mut out = self.clone();
-        out.linear = linear;
-        for p in out.px.as_chunks_mut::<4>().0 {
+        self.linear = linear;
+        for p in self.px.as_chunks_mut::<4>().0 {
             let a = p[3];
             if a <= 0.0 {
                 continue;
@@ -53,7 +108,12 @@ impl Img {
                 *c = if linear { to_linear(v) } else { to_srgb(v) } * a;
             }
         }
-        out
+        self
+    }
+
+    /// The image in the other colour space, when it is not already there.
+    fn to_space(&self, linear: bool) -> Img {
+        self.clone().into_space(linear)
     }
 
     /// Transparent outside `r`.
@@ -97,6 +157,63 @@ pub struct Space {
     pub scale: (f32, f32),
 }
 
+/// The last primitive index that reads each primitive's result, if any.
+fn last_uses(primitives: &[Primitive]) -> Vec<Option<usize>> {
+    let mut last = vec![None; primitives.len()];
+    let mut mark = |i: usize, input: Input| {
+        if let Input::Result(n) = input {
+            let j = n as usize;
+            if j < i {
+                last[j] = Some(i);
+            }
+        }
+    };
+    for (i, p) in primitives.iter().enumerate() {
+        mark(i, p.inputs[0]);
+        mark(i, p.inputs[1]);
+        if let Op::Merge(inputs) = &p.op {
+            for &in_i in inputs {
+                mark(i, in_i);
+            }
+        }
+    }
+    last
+}
+
+/// Peak simultaneous `Img` buffers (`16` bytes/px each) held by [`run`],
+/// matching the liveness release order in [`run`].
+pub fn peak_working_images(filter: &Filter) -> usize {
+    let last_use = last_uses(&filter.primitives);
+    let mut peak = 1usize; // `source`
+    for (i, p) in filter.primitives.iter().enumerate() {
+        let live_results = (0..i)
+            .filter(|&j| last_use[j].is_some_and(|end| end >= i))
+            .count();
+        let scratch = match &p.op {
+            Op::DropShadow(..)
+            | Op::Composite(..)
+            | Op::Blend(_)
+            | Op::Displacement(..)
+            | Op::Merge(_) => 3,
+            Op::Offset(..) | Op::Tile | Op::Convolve(_) | Op::Lighting(_) | Op::Morphology(..) => 2,
+            Op::Blur(..)
+            | Op::ColorMatrix(_)
+            | Op::ComponentTransfer(_)
+            | Op::Flood(_)
+            | Op::Turbulence(..) => 1,
+        };
+        peak = peak.max(1 + live_results + scratch);
+    }
+    peak
+}
+
+/// Peak bytes per island pixel needed to execute `filter` through [`run`]:
+/// the caller's RGBA8 island and upload copy (8 bytes/px) plus every
+/// simultaneously live `f32` RGBA working image (16 bytes/px each).
+pub fn working_bytes_per_pixel(filter: &Filter) -> usize {
+    8usize.saturating_add(16usize.saturating_mul(peak_working_images(filter)))
+}
+
 /// Run `filter` over `pixels` (premultiplied sRGB RGBA8, `w × h`, covering
 /// the filter region), in place: the element as drawn in, the filtered
 /// element out.
@@ -108,14 +225,24 @@ pub fn run(filter: &Filter, pixels: &mut [u8], w: usize, h: usize, space: Space)
     for (d, s) in source.px.iter_mut().zip(pixels.iter()) {
         *d = *s as f32 / 255.0;
     }
-    let mut results: Vec<(Img, Rect)> = Vec::with_capacity(filter.primitives.len());
-    for p in &filter.primitives {
+    let last_use = last_uses(&filter.primitives);
+    let mut results: Vec<(Option<Img>, Rect)> = Vec::with_capacity(filter.primitives.len());
+    for (i, p) in filter.primitives.iter().enumerate() {
         let rect = subregion(p, space, w, h);
         let mut out = primitive(p, &source, &results, rect, space);
         out.keep(rect);
-        results.push((out, rect));
+        for (j, (slot, _)) in results.iter_mut().enumerate() {
+            if last_use[j].is_none_or(|end| end <= i) {
+                *slot = None;
+            }
+        }
+        let keep = i + 1 == filter.primitives.len() || last_use[i].is_some();
+        results.push((keep.then_some(out), rect));
     }
-    let last = results.pop().map(|r| r.0.to_space(false));
+    drop(source);
+    let last = results.pop().and_then(|(img, _)| img);
+    drop(results);
+    let last = last.map(|img| img.into_space(false));
     for (i, d) in pixels.iter_mut().enumerate() {
         *d = last
             .as_ref()
@@ -136,7 +263,7 @@ fn subregion(p: &Primitive, s: Space, w: usize, h: usize) -> Rect {
     )
 }
 
-fn input(i: Input, source: &Img, results: &[(Img, Rect)], linear: bool) -> Img {
+fn input(i: Input, source: &Img, results: &[(Option<Img>, Rect)], linear: bool) -> Img {
     match i {
         Input::SourceGraphic => source.to_space(linear),
         Input::SourceAlpha => {
@@ -152,14 +279,20 @@ fn input(i: Input, source: &Img, results: &[(Img, Rect)], linear: bool) -> Img {
             a
         }
         Input::Result(n) => match results.get(n as usize) {
-            Some((img, _)) => img.to_space(linear),
-            None => Img::clear(source.w, source.h, linear),
+            Some((Some(img), _)) => img.to_space(linear),
+            _ => Img::clear(source.w, source.h, linear),
         },
         Input::None => Img::clear(source.w, source.h, linear),
     }
 }
 
-fn primitive(p: &Primitive, source: &Img, results: &[(Img, Rect)], rect: Rect, s: Space) -> Img {
+fn primitive(
+    p: &Primitive,
+    source: &Img,
+    results: &[(Option<Img>, Rect)],
+    rect: Rect,
+    s: Space,
+) -> Img {
     let lin = p.linear;
     let a = || input(p.inputs[0], source, results, lin);
     let b = || input(p.inputs[1], source, results, lin);
@@ -191,14 +324,33 @@ fn primitive(p: &Primitive, source: &Img, results: &[(Img, Rect)], rect: Rect, s
         }),
         Op::DropShadow(sx, sy, dx, dy, color) => {
             let src = a();
-            let mut alpha = src.clone();
-            for px in alpha.px.as_chunks_mut::<4>().0 {
-                px[..3].fill(0.0);
+            let mut alpha = Img::clear(w, h, lin);
+            for (d, s) in alpha
+                .px
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.px.as_chunks::<4>().0)
+            {
+                d[3] = s[3];
             }
             let blurred = blur(alpha, sx * s.scale.0, sy * s.scale.1);
-            let moved = offset(&blurred, dx * s.scale.0, dy * s.scale.1);
-            let tint = flood(w, h, *color, lin, (0, 0, w, h));
-            let shadow = composite(&tint, &moved, CompositeOp::In, [0.0; 4]);
+            let mut shadow = offset(&blurred, dx * s.scale.0, dy * s.scale.1);
+            drop(blurred);
+            let conv = |v: f32| if lin { to_linear(v) } else { v };
+            let ca = color[3].clamp(0.0, 1.0);
+            let tint = [
+                conv(color[0]) * ca,
+                conv(color[1]) * ca,
+                conv(color[2]) * ca,
+                ca,
+            ];
+            for px in shadow.px.as_chunks_mut::<4>().0 {
+                let da = px[3];
+                for c in 0..4 {
+                    px[c] = tint[c] * da;
+                }
+            }
             composite(&src, &shadow, CompositeOp::Over, [0.0; 4])
         }
         Op::Blend(mode) => blend::blend(&a(), &b(), *mode),
@@ -245,7 +397,8 @@ fn primitive(p: &Primitive, source: &Img, results: &[(Img, Rect)], rect: Rect, s
 /// when σ ≥ 2, else a true Gaussian kernel.
 pub(crate) fn blur(mut img: Img, sx: f32, sy: f32) -> Img {
     if !(sx.is_finite() && sy.is_finite()) {
-        return Img::clear(img.w, img.h, img.linear);
+        img.px.fill(0.0);
+        return img;
     }
     // A negative σ disables the blur (Filter Effects 1 §9.14: the result is
     // the input); on one axis it is zero there, as Chrome draws it.
@@ -265,12 +418,58 @@ pub(crate) fn blur(mut img: Img, sx: f32, sy: f32) -> Img {
 fn pass(px: &mut [f32], len: usize, lines: usize, step: usize, stride: usize, sigma: f32) {
     let mut line = vec![0.0f32; len * 4];
     let mut tmp = vec![0.0f32; len * 4];
+    let small_kernel = (sigma < 2.0).then(|| {
+        let r = (sigma * 3.0).ceil() as isize;
+        let weights: Vec<f32> = (-r..=r)
+            .map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp())
+            .collect();
+        let total: f32 = weights.iter().sum();
+        (r, weights, total)
+    });
     for l in 0..lines {
         let base = l * stride;
         for i in 0..len {
             line[i * 4..i * 4 + 4].copy_from_slice(&px[base + i * step..base + i * step + 4]);
         }
-        if sigma >= 2.0 {
+        if let Some((r, weights, total)) = small_kernel.as_ref() {
+            let r = *r;
+            let total = *total;
+            #[cfg(target_arch = "aarch64")]
+            let used_neon = if has_neon() {
+                // SAFETY: `has_neon()` verified NEON support; `line`/`tmp` have `len * 4` floats.
+                #[allow(unsafe_code)]
+                unsafe {
+                    convolve_small_neon(&line, &mut tmp, len, r, weights, total);
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let used_neon = false;
+            if !used_neon {
+                for i in 0..len as isize {
+                    let mut acc = [0.0f32; 4];
+                    for (k, &wgt) in weights.iter().enumerate() {
+                        let j = i + k as isize - r;
+                        if j < 0 || j >= len as isize {
+                            continue;
+                        }
+                        let off = j as usize * 4;
+                        acc[0] += line[off] * wgt;
+                        acc[1] += line[off + 1] * wgt;
+                        acc[2] += line[off + 2] * wgt;
+                        acc[3] += line[off + 3] * wgt;
+                    }
+                    let out = i as usize * 4;
+                    tmp[out] = acc[0] / total;
+                    tmp[out + 1] = acc[1] / total;
+                    tmp[out + 2] = acc[2] / total;
+                    tmp[out + 3] = acc[3] / total;
+                }
+            }
+            std::mem::swap(&mut line, &mut tmp);
+        } else {
             let d =
                 (sigma * 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0 + 0.5).floor() as usize;
             let d = d.max(1);
@@ -286,28 +485,6 @@ fn pass(px: &mut [f32], len: usize, lines: usize, step: usize, stride: usize, si
                 boxed(&line, &mut tmp, len, d / 2, d / 2);
                 std::mem::swap(&mut line, &mut tmp);
             }
-        } else {
-            let r = (sigma * 3.0).ceil() as isize;
-            let weights: Vec<f32> = (-r..=r)
-                .map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp())
-                .collect();
-            let total: f32 = weights.iter().sum();
-            for i in 0..len as isize {
-                let mut acc = [0.0f32; 4];
-                for (k, wgt) in weights.iter().enumerate() {
-                    let j = i + k as isize - r;
-                    if j < 0 || j >= len as isize {
-                        continue;
-                    }
-                    for c in 0..4 {
-                        acc[c] += line[j as usize * 4 + c] * wgt;
-                    }
-                }
-                for c in 0..4 {
-                    tmp[i as usize * 4 + c] = acc[c] / total;
-                }
-            }
-            std::mem::swap(&mut line, &mut tmp);
         }
         for i in 0..len {
             px[base + i * step..base + i * step + 4].copy_from_slice(&line[i * 4..i * 4 + 4]);
@@ -315,30 +492,119 @@ fn pass(px: &mut [f32], len: usize, lines: usize, step: usize, stride: usize, si
     }
 }
 
-/// A box blur over `[i − left, i + right]`, transparent past the ends.
-fn boxed(src: &[f32], dst: &mut [f32], len: usize, left: usize, right: usize) {
-    let size = (left + right + 1) as f32;
-    let mut acc = [0.0f32; 4];
-    // The window for i = 0 is [−left, right].
-    for j in 0..=right.min(len.saturating_sub(1)) {
-        for c in 0..4 {
-            acc[c] += src[j * 4 + c];
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn has_neon() -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        true
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(unsafe_code)]
+unsafe fn convolve_small_neon(
+    line: &[f32],
+    tmp: &mut [f32],
+    len: usize,
+    r: isize,
+    weights: &[f32],
+    total: f32,
+) {
+    use std::arch::aarch64::*;
+    assert!(line.len() >= len * 4 && tmp.len() >= len * 4);
+    let vtotal = vdupq_n_f32(total);
+    let lp = line.as_ptr();
+    let tp = tmp.as_mut_ptr();
+    for i in 0..len as isize {
+        let mut acc = vdupq_n_f32(0.0);
+        for (k, &wgt) in weights.iter().enumerate() {
+            let j = i + k as isize - r;
+            if j < 0 || j >= len as isize {
+                continue;
+            }
+            let px4 = vld1q_f32(lp.add(j as usize * 4));
+            acc = vaddq_f32(acc, vmulq_f32(px4, vdupq_n_f32(wgt)));
         }
+        vst1q_f32(tp.add(i as usize * 4), vdivq_f32(acc, vtotal));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(unsafe_code)]
+unsafe fn boxed_neon(
+    src: &[f32],
+    dst: &mut [f32],
+    len: usize,
+    left: usize,
+    right: usize,
+    size: f32,
+) {
+    use std::arch::aarch64::*;
+    assert!(src.len() >= len * 4 && dst.len() >= len * 4);
+    let mut acc = vdupq_n_f32(0.0);
+    let vsize = vdupq_n_f32(size);
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    for j in 0..=right.min(len - 1) {
+        acc = vaddq_f32(acc, vld1q_f32(sp.add(j * 4)));
     }
     for i in 0..len {
-        for c in 0..4 {
-            dst[i * 4 + c] = acc[c] / size;
-        }
+        vst1q_f32(dp.add(i * 4), vdivq_f32(acc, vsize));
         let add = i + right + 1;
         if add < len {
-            for c in 0..4 {
-                acc[c] += src[add * 4 + c];
-            }
+            acc = vaddq_f32(acc, vld1q_f32(sp.add(add * 4)));
         }
         if i >= left {
-            let sub = i - left;
+            acc = vsubq_f32(acc, vld1q_f32(sp.add((i - left) * 4)));
+        }
+    }
+}
+
+/// A box blur over `[i − left, i + right]`, transparent past the ends.
+fn boxed(src: &[f32], dst: &mut [f32], len: usize, left: usize, right: usize) {
+    if len == 0 {
+        return;
+    }
+    let size = (left + right + 1) as f32;
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        // SAFETY: `has_neon()` verified NEON support; `boxed_neon` asserts slice lengths.
+        #[allow(unsafe_code)]
+        unsafe {
+            boxed_neon(src, dst, len, left, right, size);
+        }
+        return;
+    }
+    {
+        let mut acc = [0.0f32; 4];
+        // The window for i = 0 is [−left, right].
+        for j in 0..=right.min(len.saturating_sub(1)) {
             for c in 0..4 {
-                acc[c] -= src[sub * 4 + c];
+                acc[c] += src[j * 4 + c];
+            }
+        }
+        for i in 0..len {
+            for c in 0..4 {
+                dst[i * 4 + c] = acc[c] / size;
+            }
+            let add = i + right + 1;
+            if add < len {
+                for c in 0..4 {
+                    acc[c] += src[add * 4 + c];
+                }
+            }
+            if i >= left {
+                let sub = i - left;
+                for c in 0..4 {
+                    acc[c] -= src[sub * 4 + c];
+                }
             }
         }
     }
@@ -464,7 +730,8 @@ fn morphology(img: Img, dilate: bool, rx: f32, ry: f32) -> Img {
     let (rx, ry) = ((rx.round() as isize).min(w), (ry.round() as isize).min(h));
     let pick = |a: f32, b: f32| if dilate { a.max(b) } else { a.min(b) };
     let start = if dilate { 0.0 } else { 1.0 };
-    let mut mid = Img::clear(img.w, img.h, img.linear);
+    let (iw, ih, linear) = (img.w, img.h, img.linear);
+    let mut mid = Img::clear(iw, ih, linear);
     for y in 0..h {
         for x in 0..w {
             for c in 0..4 {
@@ -482,7 +749,8 @@ fn morphology(img: Img, dilate: bool, rx: f32, ry: f32) -> Img {
             }
         }
     }
-    let mut out = Img::clear(img.w, img.h, img.linear);
+    drop(img);
+    let mut out = Img::clear(iw, ih, linear);
     for y in 0..h {
         for x in 0..w {
             for c in 0..4 {
@@ -762,6 +1030,187 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn peak_working_images_bounds_live_allocations_for_every_op_and_chain() {
+        let single_ops = vec![
+            Op::Blur(2.0, 1.0),
+            Op::Blur(f32::NAN, 1.0),
+            Op::Offset(2.0, -1.0),
+            Op::Flood([0.2, 0.4, 0.6, 0.5]),
+            Op::Composite(CompositeOp::Arithmetic, [0.0, 0.5, 0.5, 0.0]),
+            Op::Merge(vec![Input::SourceAlpha, Input::SourceGraphic]),
+            Op::ColorMatrix([0.5; 20]),
+            Op::DropShadow(2.0, 2.0, 3.0, 4.0, [0.1, 0.2, 0.3, 0.6]),
+            Op::Blend(1),
+            Op::Morphology(true, 1.0, 2.0),
+            Op::ComponentTransfer(Box::new([
+                Transfer::Identity,
+                Transfer::Table(vec![0.0, 1.0]),
+                Transfer::Linear(1.0, 0.0),
+                Transfer::Gamma(1.0, 2.0, 0.0),
+            ])),
+            Op::Tile,
+            Op::Turbulence(0.05, 0.1, 2, 3.0, true, false),
+            Op::Displacement(4.0, 0, 1),
+            Op::Convolve(Box::new(exact_svg_filter::Convolve {
+                order: (2, 2),
+                kernel: vec![1.0, 0.0, 0.0, 1.0],
+                divisor: 2.0,
+                bias: 0.0,
+                target: (0, 1),
+                edge: 0,
+                preserve_alpha: false,
+            })),
+            Op::Lighting(Box::new(Lighting {
+                specular: true,
+                surface_scale: 2.0,
+                constant: 1.0,
+                exponent: 8.0,
+                color: [1.0, 1.0, 1.0],
+                light: Light::Distant(45.0, 45.0),
+            })),
+        ];
+        for op in single_ops {
+            for linear in [false, true] {
+                let f = one(op.clone(), linear);
+                let bound = peak_working_images(&f);
+                track::reset();
+                let mut px = square();
+                run(&f, &mut px, 20, 20, SPACE);
+                let observed = track::peak();
+                assert!(
+                    observed <= bound,
+                    "op={op:?} linear={linear}: observed {observed} > bound {bound}"
+                );
+            }
+        }
+
+        // Long sequential chain releases dead results instead of holding every step.
+        let sequential = Filter {
+            region: (0.0, 0.0, 20.0, 20.0),
+            primitives: (0..20)
+                .map(|i| Primitive {
+                    op: Op::Blur(1.0, 1.0),
+                    inputs: [
+                        if i == 0 {
+                            Input::SourceGraphic
+                        } else {
+                            Input::Result((i - 1) as u16)
+                        },
+                        Input::None,
+                    ],
+                    subregion: (0.0, 0.0, 20.0, 20.0),
+                    linear: true,
+                })
+                .collect(),
+        };
+        assert_eq!(peak_working_images(&sequential), 3);
+        track::reset();
+        let mut px = square();
+        run(&sequential, &mut px, 20, 20, SPACE);
+        assert!(track::peak() <= peak_working_images(&sequential));
+
+        // Fan-in merge that keeps four earlier results alive simultaneously.
+        let fan_in = Filter {
+            region: (0.0, 0.0, 20.0, 20.0),
+            primitives: vec![
+                Primitive {
+                    op: Op::Flood([1.0, 0.0, 0.0, 0.5]),
+                    inputs: [Input::None, Input::None],
+                    subregion: (0.0, 0.0, 6.0, 6.0),
+                    linear: false,
+                },
+                Primitive {
+                    op: Op::Tile,
+                    inputs: [Input::Result(0), Input::None],
+                    subregion: (0.0, 0.0, 20.0, 20.0),
+                    linear: false,
+                },
+                Primitive {
+                    op: Op::Offset(2.0, 2.0),
+                    inputs: [Input::SourceGraphic, Input::None],
+                    subregion: (0.0, 0.0, 20.0, 20.0),
+                    linear: true,
+                },
+                Primitive {
+                    op: Op::Blur(1.0, 1.0),
+                    inputs: [Input::SourceAlpha, Input::None],
+                    subregion: (0.0, 0.0, 20.0, 20.0),
+                    linear: true,
+                },
+                Primitive {
+                    op: Op::Merge(vec![
+                        Input::Result(0),
+                        Input::Result(1),
+                        Input::Result(2),
+                        Input::Result(3),
+                    ]),
+                    inputs: [Input::None, Input::None],
+                    subregion: (0.0, 0.0, 20.0, 20.0),
+                    linear: false,
+                },
+            ],
+        };
+        assert_eq!(peak_working_images(&fan_in), 8);
+        track::reset();
+        let mut px = square();
+        run(&fan_in, &mut px, 20, 20, SPACE);
+        assert!(track::peak() <= peak_working_images(&fan_in));
+    }
+
+    #[test]
+    fn drop_shadow_matches_explicit_primitive_chain() {
+        let color = [0.15, 0.35, 0.75, 0.6];
+        for linear in [false, true] {
+            let mut direct = square();
+            run(
+                &one(Op::DropShadow(2.0, 1.5, 3.0, 2.0, color), linear),
+                &mut direct,
+                20,
+                20,
+                SPACE,
+            );
+            let explicit = Filter {
+                region: (0.0, 0.0, 20.0, 20.0),
+                primitives: vec![
+                    Primitive {
+                        op: Op::Blur(2.0, 1.5),
+                        inputs: [Input::SourceAlpha, Input::None],
+                        subregion: (0.0, 0.0, 20.0, 20.0),
+                        linear,
+                    },
+                    Primitive {
+                        op: Op::Offset(3.0, 2.0),
+                        inputs: [Input::Result(0), Input::None],
+                        subregion: (0.0, 0.0, 20.0, 20.0),
+                        linear,
+                    },
+                    Primitive {
+                        op: Op::Flood(color),
+                        inputs: [Input::None, Input::None],
+                        subregion: (0.0, 0.0, 20.0, 20.0),
+                        linear,
+                    },
+                    Primitive {
+                        op: Op::Composite(CompositeOp::In, [0.0; 4]),
+                        inputs: [Input::Result(2), Input::Result(1)],
+                        subregion: (0.0, 0.0, 20.0, 20.0),
+                        linear,
+                    },
+                    Primitive {
+                        op: Op::Composite(CompositeOp::Over, [0.0; 4]),
+                        inputs: [Input::SourceGraphic, Input::Result(3)],
+                        subregion: (0.0, 0.0, 20.0, 20.0),
+                        linear,
+                    },
+                ],
+            };
+            let mut composed = square();
+            run(&explicit, &mut composed, 20, 20, SPACE);
+            assert_eq!(direct, composed, "linear={linear}");
         }
     }
 }

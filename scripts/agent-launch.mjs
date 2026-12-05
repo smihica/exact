@@ -1,6 +1,7 @@
-import { fixtureResponse, fixtureStream, parseFaults } from '../host/web/faults.js';
+import { AGENT_EPOCH, AGENT_PLATFORMS, agentPage, faultSpec, launchEnvironment, launchFacts, withEpoch, withFaults } from './agent-launch-facts.mjs';
+export { AGENT_EPOCH, AGENT_PLATFORMS, agentPage, faultSpec, launchEnvironment, launchFacts, unsupportedPlatformView, withEpoch, withFaults } from './agent-launch-facts.mjs';
 export { faultSpecOf } from '../host/web/faults.js';
-import {gameNonInput, proofInputFiles, executionInputFiles} from '../game/inputs.mjs';
+import {gameNonInput, proofInputFiles, executionInputFiles, proofInputBytes} from '../game/inputs.mjs';
 export {gameNonInput} from '../game/inputs.mjs';
 import {readStatus, formatStatus} from '../game/status.mjs';
 // Session setup shared by the agent CLI and its programmatic driver.
@@ -15,7 +16,8 @@ import { chromeHere, slashRelative, systemChrome, within } from './paths.mjs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { types as utilTypes } from 'node:util';
-import { filesystemLock } from './filesystem.mjs';
+import { cacheLockRoot, filesystemLock } from './filesystem.mjs';
+import { RustMissing } from './tools.mjs';
 import { webPackageBindingChanged } from '../js/bake/src/package-config.mjs';
 import { boundSettings, isSettingInput, settingInputs, sourceInputChanges } from '../js/bake/src/__exact_env.mjs';
 export { bakedSettingChanges, builtSettingLines } from '../js/bake/src/__exact_env.mjs';
@@ -23,6 +25,7 @@ import { backendOriginSelection, literalBackendOrigin, selectBackendOrigin } fro
 import { besidePattern } from '../host/web/beside.mjs';
 import { chooseSimulator, phone, simulatorLaunch, simulatorTempDirectory } from '../host/apple/devices.mjs';
 import { androidDevice } from './agent-android.mjs';
+import { findLinuxBin } from './app-shells.mjs';
 import { bakeOutput, gpuModules, linuxBinary, moduleDirectory, pendingBuildInputs, readBuilds, resolveApp, windowsFile, shaderWatchRoots, webDist } from './app.mjs';
 import { directoryInputSnapshot, missingInputChanges, outputRoots, packageTests, sameWatchedDirectory, sameWatchedFile, watchedTree, watchLinkTrace, watchOutput } from './cargo-dep-info.mjs';
 import { HOST_CRATES } from './cargo-check.mjs';
@@ -87,7 +90,7 @@ export async function removeBrowserProfile(profile) {
  * a clean exit. Its exit, not its reply, is waited for: Chrome often closes the pipe before it answers.
  * Branded Chrome can take over four seconds after closing its pipe to exit. Give it ten seconds;
  * forced termination has two more. A caller must retain the profile if termination fails. */
-export async function quitBrowser(child, cdp, exited, { ms = 10000, kill = () => process.kill(-child.pid, 'SIGKILL') } = {}) {
+export async function quitBrowser(child, cdp, exited, { ms = 10000, kill = () => (process.platform === 'win32' ? child.kill('SIGKILL') : process.kill(-child.pid, 'SIGKILL')) } = {}) {
   if (!child.pid) return;
   let timer, finished;
   try { cdp?.send('Browser.close', {}, undefined, ms).catch(() => {}); } catch {}
@@ -252,14 +255,17 @@ export function noteDefaultStore({ host, device, appId, dir }, root = resolve(ho
  * the drive names it (`device`: a simulator, a phone, an Android device, or this machine), the app's id and the store,
  * so a second drive is refused while the first is open. The OS releases the lock if the driver dies. */
 export async function exclusiveNativeStore({ host, device, appId, storage }, launch, root = resolve(homedir(), '.cache/exact/agent-store-locks')) {
-  const part = (s) => String(s).replace(/[^\w.-]/g, '_');
-  mkdirSync(root, { recursive: true });
+  const part = (s) => String(s).replace(/[^\w.-]/g, '_'), lock = `${[host, device, appId, storage].map(part).join('/')}/.lock`;
+  root = cacheLockRoot(root);
   let release, acquired;
   const ready = new Promise((done) => { acquired = done; });
   const lifetime = new Promise((done) => { release = done; });
-  const holding = filesystemLock(root, `${[host, device, appId, storage].map(part).join('/')}/.lock`, async () => { acquired(); await lifetime; });
+  const holding = filesystemLock(root, lock, async () => { acquired(); await lifetime; });
   try { await Promise.race([ready, holding]); }
-  catch (error) { throw new Error(`--storage ${storage}: another drive of this store is open on ${device} (${error.message}); close it, or name another store`); }
+  catch (error) {
+    if (error.message.includes('stream is locked by another publisher')) throw new Error(`--storage ${storage}: another drive of this store is open on ${device}; close it, or name another store`);
+    throw new Error(`--storage ${storage}: its lock ${resolve(root, lock)} was not taken (${error.message})`, { cause: error });
+  }
   const unlock = async () => { release(); await holding; };
   try {
     const carrier = await launch(), close = carrier.close.bind(carrier);
@@ -301,14 +307,17 @@ function refuseBrowserOwner(profile, lock, readOwner) {
 export async function exclusiveWebStore(options, launch) {
   if (options.storage === undefined || options.browser !== 'chrome') return launch(options);
   const app = resolveApp(options.app), store = driveStore(app, options.storage, options.env);
-  const owner = resolve(store.base + '-locks', options.storage, 'browser-owner');
   mkdirSync(store.base, {recursive: true});
+  const locks = cacheLockRoot(store.base + '-locks'), owner = resolve(locks, options.storage, 'browser-owner');
   let release, acquired;
   const ready = new Promise(resolve => { acquired = resolve; });
   const lifetime = new Promise(resolve => { release = resolve; });
-  const holding = filesystemLock(store.base + '-locks', `${options.storage}/.lock`, async () => { acquired(); await lifetime; });
+  const holding = filesystemLock(locks, `${options.storage}/.lock`, async () => { acquired(); await lifetime; });
   try { await Promise.race([ready, holding]); }
-  catch (error) { throw new Error(`--storage ${options.storage}: profile lock failed (${error.message}); close any drive of this store or use another name`); }
+  catch (error) {
+    if (error instanceof RustMissing) throw error;
+    throw new Error(`--storage ${options.storage}: profile lock failed (${error.message}); close any drive of this store or use another name`);
+  }
   const unlock = async () => { release(); await holding; };
   let recording = false, started = false;
   try {
@@ -419,12 +428,16 @@ export function launchFailure(error, log, { alive, chrome, env = process.env }) 
 // Desktop input, matching Viewport::default() even on headless Linux without devices.
 // Blink's ui::PointerType fine is 4; ui::HoverType hover is 2. CDP emulation can override them.
 export const DESKTOP_INPUT = '--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2';
+// A scrollbar takes no room in a page, whatever the machine shows: a Mac draws its scrollbars over the content or, with
+// a mouse attached or "Show scroll bars" set to Always, beside it, in 15 px of each scroller's box. Playwright's
+// headless launch passes the same flag.
+export const NO_SCROLLBARS = '--hide-scrollbars';
 
 /** The needs that take Playwright's full Chromium (Chrome for Testing, run with `--headless=new`) in place of its
  * headless shell: WebGPU and WebGL on the GPU (the shell has only SwiftShader, whose fallback adapter a GPU app takes
  * silently and then draws wrong), the PDF viewer, HEVC, the back/forward cache (the shell restores no page
  * from it), and timings that should match a person's browser. */
-export const CHROMIUM_NEEDS = ['gpu', 'pdf', 'hevc', 'bfcache', 'perf'];
+export const CHROMIUM_NEEDS = ['gpu', 'pdf', 'hevc', 'bfcache', 'perf', 'accessibility'];
 const SHELL = { 'darwin-arm64': 'chrome-headless-shell-mac-arm64', 'darwin-x64': 'chrome-headless-shell-mac-x64',
   'linux-x64': 'chrome-headless-shell-linux64', 'linux-arm64': 'chrome-headless-shell-linux-arm64', 'win32-x64': 'chrome-headless-shell-win64' };
 /** Playwright's two Chromium builds, from its full build's path: the headless shell is the same revision, beside it in
@@ -494,6 +507,15 @@ export async function suiteBrowser(engine = 'chromium', { needs = [], timeout, .
   };
 }
 
+/** Launch options for a persistent WebKit context of Playwright's: on macOS they make `home`, a directory the test
+ * removes, WebKit's home. There WebKit keeps a persistent context's origin-private files outside the profile it is
+ * given: in ~/Library/WebKit/org.webkit.Playwright, which every such context of the user shares and nothing empties.
+ * The first time an origin is granted quota, WebKit adds up every file in that store on the queue all its storage
+ * runs on (`NetworkStorageManager::donePrepareForEviction`); until that ends `localStorage` blocks and a new page
+ * does not navigate (docs/testing.md). With a home of its own the store is under `home`. */
+export const webkitHome = home =>
+  process.platform === 'darwin' ? { env: { ...process.env, CFFIXED_USER_HOME: home } } : {};
+
 const sharedCdpBrowsers = new Map();
 /** Close every shared browser, Playwright's and the CDP ones. */
 const closeSharedBrowsers = () => Promise.all([
@@ -529,7 +551,7 @@ export async function cdpBrowser({ needs = [], args = [] } = {}) {
   if (!sharedCdpBrowsers.has(key)) {
     const profile = mkdtempSync(resolve(tmpdir(), 'exact-cdp-'));
     const child = spawn(executable, ['--headless=new', '--remote-debugging-pipe', `--user-data-dir=${profile}`, '--no-sandbox',
-      '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-background-networking', '--disable-component-update', ...args,
+      '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-background-networking', '--disable-component-update', NO_SCROLLBARS, ...args,
       'about:blank'],
     { detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
     const shared = { cdp: new Cdp(child.stdio[3], child.stdio[4]), lines: [] };
@@ -587,6 +609,7 @@ export function parseFlags(argv) {
   };
   for (i = 0; i < argv.length; i++) {
     if (argv[i] === '--json') flags.json = true;
+    else if (argv[i] === '--stdin') flags.stdin = true;
     else if (argv[i] === '--world') flags.world = resolve(value());
     else if (argv[i] === '--plan') flags.plan = resolve(value());
     else if (argv[i] === '--backend') selectBackendOrigin(argv[++i]);
@@ -665,11 +688,6 @@ export function parseFlags(argv) {
   return { flags, rest };
 }
 
-/** LLP 1027.000.000 D3: the date at the agent clock's zero, unless the drive names one.
- * `now` names the machine's clock, read once at launch: a drive against a live backend
- * (Snapback 4's dev server runs on real time) dates what it shows and writes as the server does. */
-export const AGENT_EPOCH = '2026-01-01T00:00:00Z';
-
 /** A page script that holds what a comparison of two pages must hold equal, on every carrier:
  * `mediaClock: 'frozen'` plays media at rate 0 from its first load, so both pages read one
  * position, not the wall clock's (play, pause and seeks still happen; an authored rate still
@@ -713,73 +731,6 @@ export function parityScript({ mediaClock = 'wall', lineHeight = null } = {}) {
   return media + line;
 }
 
-/** The fault table's launch lines (LLP 1103 D3; the runner's `Faults::parse`): `<prefix>` or `<prefix>\t<times>`, or a reload's whole entry. Refused here, before any process starts, as the host would. */
-export function faultSpec(spec) {
-  const lines = String(spec ?? '').split('\n').filter(l => l.trim());
-  for (const line of lines) {
-    const [prefix, ...fields] = line.split('\t'), counts = fields.slice(0, 4);
-    if (fields[4]) { const o = JSON.parse(fields[4]), st = o && typeof o === 'object' && o.stream !== undefined && o.status === undefined; if (st) { const s = fixtureStream(o.stream); if (fields[6]?.toUpperCase() === 'HEAD' && s.steps !== undefined) throw new Error('answer stream: explicit `method HEAD` cannot declare a streaming 2xx schedule'); } else fixtureResponse(o); }
-    if (!prefix) throw new Error('fail fetch: each fault names a non-empty URL prefix');
-    if (fields.length > 7 || (fields[5] !== undefined && !/^\d+$/.test(fields[5])) || counts.some((c, i) => !(c === '-' || /^\d+$/.test(c)) && !(i === 3 && /^[01]$/.test(c)))) throw new Error(`fail fetch: an unreadable fault line: ${JSON.stringify(line)}`);
-    if (counts[0] === '0') throw new Error('fail fetch: `times` is a positive integer');
-  }
-  const out = lines.join('\n'); if (lines.some(l => l.split('\t')[5]) && new TextEncoder().encode(out).length > 65536) throw new Error('answer fetch: launch fixtures exceed 64 KiB'); parseFaults(out); return out;
-}
-
-/** `address` as every browser carrier opens it: under the agent, with the launch facts, the drive's auth fixture,
- * whose sign-in URLs a held request shows whole (LLP 1146 D4), its storage, and hatches off when the drive turns them
- * off (LLP 1075.003.000.001 §2.6). */
-export function agentPage(address, { facts, storage, env }) {
-  address.searchParams.set('agent', '1');
-  for (const [key, value] of Object.entries(facts)) if (key !== 'failFetch' && key !== 'substitutes' && key !== 'restoreSubstitutes') address.searchParams.set(key, value);
-  if (env?.EXACT_AUTH_FIXTURE) address.searchParams.set('authFixture', env.EXACT_AUTH_FIXTURE);
-  if (storage !== undefined) address.searchParams.set('storage', storage);
-  if ((env?.EXACT_HATCHES ?? process.env.EXACT_HATCHES) === 'off') address.searchParams.set('hatches', 'off');
-  address.href = withFaults(address.href, facts.failFetch); return address;
-}
-
-/** Mark a carried fault table (LLP 1103 D3); the carrier installs its bytes before page code. `undefined` keeps the marker. */
-export function withFaults(href, failFetch) {
-  if (failFetch === undefined) return href;
-  failFetch = faultSpec(failFetch);
-  const url = new URL(href);
-  if (failFetch) url.searchParams.set('failFetch', '1'); else url.searchParams.delete('failFetch');
-  return url.href;
-}
-
-/** The page address at another date at the clock's zero (a test's `reload`, LLP 1116.009 D1): `epoch` Unix ms, else the address as it is. */
-export function withEpoch(href, epoch) {
-  if (epoch === undefined) return href;
-  const url = new URL(href);
-  url.searchParams.set('epoch', String(epoch));
-  return url.href;
-}
-
-export function launchFacts({seed, locale, formatLocale, timeZone, epoch, failFetch, substitutes, restoreSubstitutes, env = {}}) {
-  seed = Number(seed ?? env.EXACT_AGENT_SEED ?? 1);
-  // An ISO date, Unix milliseconds or `now` (the machine's clock, read here, once); hosts are told milliseconds.
-  epoch = String(epoch ?? env.EXACT_AGENT_EPOCH ?? AGENT_EPOCH);
-  epoch = epoch === 'now' ? Date.now() : /^\d+$/.test(epoch) ? Number(epoch) : /^\d{4}-\d\d-\d\d(T|$)/.test(epoch) ? Date.parse(epoch) : NaN;
-  if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error('epoch: an ISO date, Unix milliseconds at or after 1970, or now');
-  locale = locale ?? env.EXACT_AGENT_LOCALE ?? 'en-US';
-  timeZone = timeZone ?? env.EXACT_AGENT_TIME_ZONE ?? 'UTC';
-  // Below 2^32, as every host draws it (LLP 1116.005 D5): refused, not wrapped.
-  if (!Number.isSafeInteger(seed) || seed < 0 || seed >= 2 ** 32) throw new Error('seed: a whole number from 0 through 2^32 - 1 (4294967295)');
-  // Refuse malformed drive input before starting a process on any host.
-  locale = Intl.getCanonicalLocales(locale)[0];
-  if (!locale) throw new Error('locale: a BCP 47 language tag');
-  new Intl.DateTimeFormat(locale, {timeZone}).format(0);
-  // The Region's format apart from the language (`exactTime().formatLocale`); unsaid, the hosts answer the locale.
-  formatLocale = formatLocale ?? env.EXACT_AGENT_FORMAT_LOCALE;
-  if (formatLocale !== undefined) formatLocale = Intl.getCanonicalLocales(formatLocale)[0];
-  failFetch = faultSpec(failFetch ?? env.EXACT_AGENT_FAIL_FETCH);
-  return {seed, locale, timeZone, epoch, ...(substitutes ? {substitutes: {...substitutes}} : {}), ...(restoreSubstitutes ? {restoreSubstitutes: true} : {}), ...(formatLocale ? {formatLocale} : {}), ...(failFetch ? {failFetch} : {})};
-}
-
-export function launchEnvironment(facts, host) {
-  return {...(facts.substitutes && host !== 'web' ? {EXACT_AGENT_SUBSTITUTES: JSON.stringify({ values: facts.substitutes, restore: !!facts.restoreSubstitutes, target: host })} : {}), ...(host !== 'web' ? {TZ: facts.timeZone} : {}), EXACT_AGENT_SEED: String(facts.seed), EXACT_AGENT_LOCALE: facts.locale, EXACT_AGENT_TIME_ZONE: facts.timeZone, EXACT_AGENT_EPOCH: String(facts.epoch), ...(facts.formatLocale ? {EXACT_AGENT_FORMAT_LOCALE: facts.formatLocale} : {}), ...(facts.failFetch ? {EXACT_AGENT_FAIL_FETCH: facts.failFetch} : {})};
-}
-
 // Each carrier checks the inputs its build recorded (LLP 1012.001.000 D1).
 export const shown = path => within(ROOT, path) ? relative(ROOT, path) : path;
 const listed = changed => changed.slice(0, 3).join(', ') + (changed.length > 3 ? ` and ${changed.length - 3} more` : '');
@@ -810,14 +761,14 @@ export function depInfoInputs(bin, info = `${bin}.d`, base = process.cwd()) {
   return line.slice(line.indexOf(': ') + 2).split(/(?<!\\) /).filter(Boolean).map(p => resolve(base, p.replace(/\\ /g, ' ')));
 }
 
-// A build script's output (`…/build/<pkg>/out/…`) is rewritten whenever another
+// A build script's output (`…/build/<pkg>/<hash>/out/…`) is rewritten whenever another
 // build reruns that script with other variables (the web build does, for its
 // render pass) without its sources changing; those sources are in the dep-info
 // themselves, so they, not the output, decide. A bake made before Cargo for a
 // linked plan (`….baked/`, scripts/linked-plan.mjs) names its own in its record,
 // and so decides for the copy of it Cargo compiles (`bake-compiled/<digest>/`,
 // `compiledBakeDir`), which the first build of those bytes writes after its start.
-const GENERATED = /\/build\/[^/]+\/out\/|\.baked\/|\/bake-compiled\/[0-9a-f]+\//;
+const GENERATED = /\/build\/[^/]+\/[0-9a-f]{16}\/out\/|\.baked\/|\/bake-compiled\/[0-9a-f]+\//;
 // Bare dep-info records optional directories even while absent and carries no
 // entry types. A receipt's inventory distinguishes a deleted extensionless file.
 const DIRECTORY_WATCH = /\/[^./]+$/;
@@ -891,8 +842,21 @@ export function depInfoChanges(bin, app = null) {
   const products = new Map((build?.products ?? []).map(product => [resolve(product.path), product.sha256]));
   const outputs = build?.binary?.watchOutputs ?? (app ? [app.target, bakeOutput(app)] : []);
   const sources = build?.typescriptSources ?? boundSettings(bin)?.typescriptSources;
-  return [...new Set([...depInfoNewer(statSync(bin).mtimeMs, bin, undefined, app?.workspace, directories, products, outputs),
-    ...sourceInputChanges(sources).map(shown)])];
+  // A product linked on its own (the GPU module) names its sources in the dep-info beside it, not in the binary's:
+  // they are read against the oldest product that dep-info describes.
+  const built = new Map([[`${resolve(bin)}.d`, statSync(bin).mtimeMs]]);
+  for (const path of products.keys()) {
+    let linked; try { linked = statSync(path).mtimeMs; } catch { continue; }
+    const info = `${path.replace(/\.[^./\\]+$/, '')}.d`;
+    if (path !== resolve(bin)) built.set(info, Math.min(linked, built.get(info) ?? Infinity));
+  }
+  // A product the build wrote and then read (the module, which the binary's build script reads) postdates the build's
+  // start, so its inventory row cannot vouch for it. The bytes the record holds decide, as in `receiptChanges`.
+  const newer = [...built].flatMap(([info, since]) => depInfoNewer(since, null, info, app?.workspace, directories, products, outputs))
+    .filter(path => !products.has(resolve(ROOT, path)));
+  const replaced = [...built.keys()].flatMap(info => depInfoInputs(null, info, app?.workspace))
+    .filter(path => products.has(path) && fileDigest(path) !== products.get(path)).map(shown);
+  return [...new Set([...newer, ...replaced, ...sourceInputChanges(sources).map(shown)])];
 }
 
 /** A packaged Windows app keeps compiler provenance in the private bake cache.
@@ -928,9 +892,16 @@ function packagedProductChanges(build, directory, app) {
 
 /** The plans a development bake of this app left a source map beside (LLP 1012.001.000 D6), as `sourceMapReader` locators: the Linux binary's own (its dep-info names the plan in OUT_DIR) and each platform's in the bake output (Apple, web). Which one describes the running plan is the reply's digest's to say. */
 export function bakedPlans(linuxBin, bakeDir) {
-  const out = depInfoInputs(linuxBin).filter(p => /[\\/]out[\\/]app\.plan$/.test(p));
+  const out = linuxBin ? depInfoInputs(linuxBin).filter(p => /[\\/]out[\\/]app\.plan$/.test(p)) : [];
   try { for (const f of readdirSync(bakeDir)) if (f.endsWith('.plan.map.json')) out.push(resolve(bakeDir, f.slice(0, -'.map.json'.length))); } catch {}
   return out.filter(p => existsSync(p + '.map.json'));
+}
+
+/** The Linux binary `bakedPlans` reads, or null for an app with no Linux host: a drive of another host still finds that host's maps. */
+export function linuxPlanBinary(a, env = process.env) {
+  if (env.EXACT_LINUX_BIN !== undefined) return env.EXACT_LINUX_BIN;
+  const bin = findLinuxBin(a);
+  return bin === null ? null : linuxBinary(a, bin);
 }
 
 /** Where a trace's source map may be (LLP 1079 D5), when it carries none:
@@ -941,7 +912,7 @@ export function traceLocators(appName) {
   try {
     const a = resolveApp(appName);
     if (a.outside) out.push(resolve(webDist(a), 'app.plan'));
-    out.push(...bakedPlans(process.env.EXACT_LINUX_BIN ?? linuxBinary(a), bakeOutput(a)));
+    out.push(...bakedPlans(linuxPlanBinary(a), bakeOutput(a)));
   } catch {}
   return out;
 }
@@ -1101,8 +1072,9 @@ export function receiptChanges(receipt, app, { hashed = false, launch, retained 
   // (LLP 1116.008 D2): the build's own start bounds it, else (an older receipt) the receipt's time.
   const since = Math.min(statSync(receipt).mtimeMs, Date.parse(started) || Infinity);
   // A Contract file the build did not compile (one no `use` reaches) is no input of it; a receipt without the list keeps all.
-  const compiled = build?.graph?.contractSources;
-  const ignored = notBuildInput(app.dir, shaderWatchRoots(app), compiled?.length ? new Set(compiled.map(path => resolve(path))) : null);
+  const { contractSources, watchContractSources } = build?.graph ?? {};
+  const compiled = new Set([...(contractSources ?? []), ...(watchContractSources ?? [])].map(path => resolve(path)));
+  const ignored = notBuildInput(app.dir, shaderWatchRoots(app), compiled.size ? compiled : null);
   // A game's proof, pins and helper scripts are not native inputs either
   // (game/proof.mjs shares gameNonInput). A non-game keeps every real source.
   const game = path => Boolean(app.manifest?.game) && gameNonInput(relative(app.dir, path));
@@ -1189,10 +1161,11 @@ export function webInputDigests(app, js, roots, sourceInputs) {
 }
 
 /** Whether `path`, an input a web build of `app` recorded, is still one it reads: in `assets/` and `deck/` as spelled,
- * which the build copies whole and whose copy refuses a link anywhere (host/web/serve.mjs `copyStaticTree`), each part
- * below the app's folder is itself, directories then a regular file; elsewhere a regular file through any links. The
- * next copy refuses what can pass: a link or special file beside the inputs or at an input recorded `null`, and a
- * link on an input's path still reaching a file in the wasm modules' folder or `Deck/` on a case-insensitive volume. */
+ * which the build copies whole and whose copy refuses a link anywhere (host/web/serve.mjs `copyStaticTreeIfPresent`),
+ * each part below the app's folder is itself, directories then a regular file; elsewhere a regular file through any
+ * links. The next copy refuses what can pass: a link or special file beside the inputs or at an input recorded `null`,
+ * and a link on an input's path still reaching a file in the wasm modules' folder or `Deck/` on a case-insensitive
+ * volume. */
 export function webInputPresent(app, path) {
   const at = resolve(ROOT, path), parts = relative(app.dir, at).split(sep);
   if (!['assets', 'deck'].includes(parts[0])) return statSync(at, { throwIfNoEntry: false })?.isFile() ?? false;
@@ -1472,7 +1445,7 @@ export function proofProductChanges(receipt, bin, app, root = ROOT) {
   const files = executionInputFiles(root,app.dir);
   for (const file of new Set([...files,...Object.keys(record.inputs)])) {
     const path = resolve(root,file);
-    if (!files.includes(file) || !existsSync(path) || createHash('sha256').update(readFileSync(path)).digest('hex') !== record.inputs[file]) changed.push(file);
+    if (!files.includes(file) || !existsSync(path) || createHash('sha256').update(proofInputBytes(path, app.dir)).digest('hex') !== record.inputs[file]) changed.push(file);
   }
   for (const [path,hash] of Object.entries(record.products))
     if (!existsSync(path) || createHash('sha256').update(readFileSync(path)).digest('hex') !== hash) changed.push(path);

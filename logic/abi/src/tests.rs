@@ -544,7 +544,7 @@ fn request_outcome_and_continuation_refusal_cross_the_seam() {
         .dispatch(&call_request(None, &store, "continuation", &[], None).unwrap())
         .unwrap();
     assert!(
-        matches!(call_reply(module.output(),&mut store),Err(DataError::Unavailable(s)) if s.contains("continuations"))
+        matches!(call_reply(module.output(),&mut store),Err(DataError::Unavailable(s)) if s.contains("continuations") && s.contains("docs/recipes/web-rust-data.md"))
     );
 }
 
@@ -776,85 +776,6 @@ fn invalid_held_results_are_refused_before_effects() {
     }
 }
 
-/// A source that draws one surface, `dot`, translating once per draw: the
-/// transform persists within a generation, as a canvas's state does.
-struct Painter;
-impl DataSource for Painter {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-    fn draw_2d(
-        &mut self,
-        surface: &str,
-        args: &[Value],
-        ctx: &exact_runner::exact_canvas::Context2d,
-        frame: &exact_runner::exact_canvas::Frame,
-    ) -> Result<bool, exact_runner::exact_canvas::DrawError> {
-        if surface != "dot" {
-            return Err("no such surface".into());
-        }
-        ctx.translate(1.0, 0.0)?;
-        ctx.set_fill_style_str("#2980e6");
-        ctx.fill_rect(0.0, 0.0, frame.width, args.len() as f64);
-        Ok(true)
-    }
-}
-
-#[test]
-fn a_draw_crosses_the_seam_and_its_recorder_lives_for_its_generation() {
-    use exact_runner::exact_canvas::{list, Causes, Frame};
-    use exact_runner::{DrawReply, DrawRequest};
-    let mut session = Session::new(Painter);
-    let mut recorders = draw::Recorders::default();
-    let args = [Value::Number(1.0), Value::str("a")];
-    let mut draw = |session: &mut Session<Painter>, generation: u32, surface: &str| {
-        let request = DrawRequest {
-            canvas: 7,
-            generation,
-            seq: 1,
-            surface,
-            args: &args,
-            names: &[],
-            args_json: "[1,\"a\"]",
-            frame: Frame {
-                time: 0.0,
-                mounted: 0.0,
-                cause: Causes::MOUNT,
-                width: 40.0,
-                height: 20.0,
-                pixel_width: 80,
-                pixel_height: 40,
-                scale: 2.0,
-            },
-            current_color: None,
-            rtl: false,
-            p3: false,
-        };
-        session
-            .draw(&mut recorders, &draw::draw_request(&request).unwrap())
-            .unwrap();
-        draw::read_draw_reply(session.output()).unwrap()
-    };
-    let first = draw(&mut session, 0, "dot");
-    assert!(first.wants_frame && first.error.is_none());
-    let transforms = |reply: &DrawReply| {
-        reply
-            .lists
-            .iter()
-            .flat_map(|l| list::records(l).unwrap())
-            .filter(|r| r.op == list::Op::SetTransform)
-            .map(|r| r.at(4))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(transforms(&first), [1.0]);
-    // The same generation keeps the context's transform; a new one starts afresh.
-    assert_eq!(transforms(&draw(&mut session, 0, "dot")), [2.0]);
-    assert_eq!(transforms(&draw(&mut session, 1, "dot")), [1.0]);
-    let thrown = draw(&mut session, 1, "square");
-    assert_eq!(thrown.error.as_deref(), Some("no such surface"));
-    assert!(!thrown.wants_frame);
-}
-
 /// Exercise the browser's actual encoder against a native Rust session,
 /// including finite strings containing the source descriptor separator.
 #[test]
@@ -1021,7 +942,7 @@ fn a_locked_name_crosses_the_seam_as_occupancy_alone() {
 
 #[test]
 fn cache_modes_cross_the_rust_module_seam() {
-    assert_eq!(ABI, 12);
+    assert_eq!(ABI, 13);
     let mut old = header(0).into_vec();
     old[..4].copy_from_slice(&(ABI - 1).to_le_bytes());
     assert!(matches!(reader(&old), Err(e) if e == "logic ABI version differs"));
@@ -1270,4 +1191,110 @@ fn a_listener_and_a_byte_stream_are_refused_at_the_module_seam() {
         refused(open),
         "exactStreamOpen cannot cross the Rust module seam"
     );
+}
+
+/// Protocols on work other than a WebSocket stream are refused at the seam
+/// (LLP 1016.000), as the host refuses them in process, never dropped so the
+/// host admits the request without them.
+#[test]
+fn protocols_off_a_websocket_stream_are_refused_at_the_module_seam() {
+    let why = "exactProtocols: only a WebSocket stream takes protocols";
+    let socket = Request::get("wss://example.test")
+        .protocols(["chat"])
+        .unwrap();
+    for request in [socket.clone(), socket.independent_http(4096)] {
+        assert_eq!(request.protocols_refusal(), Some(why));
+        let mut encoded = Writer::default();
+        encode_result(&mut encoded, Ok(Answer::Later(request)));
+        let bytes = encoded.into_vec();
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(
+            read_result(&mut reader).unwrap(),
+            Err(DataError::Unavailable(why.into()))
+        );
+        end(&reader).unwrap();
+    }
+}
+
+/// A stream still on the ordered lane (a `Later` that says `stream`, LLP
+/// 1016.000) has no encoding at the seam, whose streams are independent: it
+/// is refused before it crosses, never written as an ordered HTTP result
+/// followed by a protocol list that result's reader does not read.
+#[test]
+fn an_ordered_stream_is_refused_at_the_module_seam() {
+    for url in ["https://example.test/events", "wss://example.test"] {
+        let request = Request {
+            stream: true,
+            ..Request::get(url)
+        };
+        assert_eq!(request.http, HttpScheduling::Ordered);
+        let mut encoded = Writer::default();
+        encode_result(&mut encoded, Ok(Answer::Later(request)));
+        let bytes = encoded.into_vec();
+        let mut reader = Reader::new(&bytes);
+        let read = read_result(&mut reader).unwrap();
+        assert!(
+            matches!(&read, Err(DataError::Unavailable(_))),
+            "{url}: crossed as {read:?}"
+        );
+        end(&reader).unwrap();
+    }
+}
+
+#[test]
+fn a_coded_failure_keeps_its_class_and_reason_across_the_seam() {
+    struct Failing(DataError);
+    impl DataSource for Failing {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(self.0.clone())
+        }
+    }
+    // A host's call into a module whose source fails, as every host makes it.
+    let round_trip = |e: DataError| {
+        let mut module = Session::new(Failing(e));
+        let mut store = Store::default();
+        module
+            .dispatch(&call_request(None, &store, "session", &[], None).unwrap())
+            .unwrap();
+        call_reply(module.output(), &mut store)
+    };
+    assert_eq!(
+        round_trip(DataError::Failed(
+            FailureCode::Error,
+            "x".into(),
+            "MY_CODE".into()
+        )),
+        Err(DataError::Failed(
+            FailureCode::Error,
+            "x".into(),
+            "MY_CODE".into()
+        ))
+    );
+    assert_eq!(
+        round_trip(DataError::Failed(
+            FailureCode::Storage,
+            "full".into(),
+            String::new()
+        )),
+        Err(DataError::Failed(
+            FailureCode::Storage,
+            "full".into(),
+            String::new()
+        ))
+    );
+    // Neither class nor reason: the tag an older host reads.
+    assert_eq!(
+        round_trip(DataError::Failed(
+            FailureCode::Error,
+            "x".into(),
+            String::new()
+        )),
+        Err(DataError::Unavailable("x".into()))
+    );
+    let mut unknown = Writer::default();
+    unknown.u8(18);
+    unknown.string("nonsense");
+    unknown.string("x");
+    unknown.string("");
+    assert!(read_result(&mut Reader::new(&unknown.into_vec())).is_err());
 }

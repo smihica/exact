@@ -5,6 +5,7 @@ use exact_plan::{
     bytes::{Reader, Writer},
     Plan, Value,
 };
+use exact_runner::failure::FailureCode;
 use exact_runner::{
     Answer, CacheMode, DataError, DataSource, FailureKind, HttpScheduling, LongPoll, Outcome,
     Overlaid, Redirect, Request, Response, Socket, SocketCall, SocketOp, Store, SurfaceOutcome,
@@ -12,10 +13,12 @@ use exact_runner::{
 };
 
 pub mod draw;
+#[cfg(all(target_arch = "wasm32", getrandom_backend = "custom"))]
+mod random;
 pub mod sources;
 
 /// Seam version, independent of the plan format version.
-pub const ABI: u32 = 12;
+pub const ABI: u32 = 13;
 /// Maximum request or response bytes, enforced on both sides.
 pub const MAX_MESSAGE: usize = exact_runner::MAX_HOST_WORK_BYTES;
 
@@ -153,7 +156,7 @@ pub fn call_request(
 }
 
 /// The call's socket turn (LLP 1016.003 D5): which sockets it may send on,
-/// and each open socket's resource, ticket and buffered bytes.
+/// and each open socket's resource, ticket, buffered bytes and buffered messages.
 fn encode_socket_turn(w: &mut Writer, store: &Store) {
     match store.socket_call() {
         SocketCall::None => w.u8(0),
@@ -170,9 +173,13 @@ fn encode_socket_turn(w: &mut Writer, store: &Store) {
         let buffered = (store.socket_buffered().iter())
             .find(|(i, _)| *i == resource)
             .map_or(0, |(_, n)| *n);
+        let messages = (store.socket_buffered_messages().iter())
+            .find(|(i, _)| *i == resource)
+            .map_or(0, |(_, n)| *n);
         w.u32(resource as u32);
         w.u64(ticket);
         w.u64(buffered);
+        w.u32(messages);
     }
 }
 fn read_socket_turn(r: &mut Reader<'_>, store: &mut Store) -> Result<(), String> {
@@ -186,33 +193,39 @@ fn read_socket_turn(r: &mut Reader<'_>, store: &mut Store) -> Result<(), String>
         _ => return Err("invalid socket call".into()),
     };
     let n = r.count().map_err(error)?;
-    let (mut open, mut buffered) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    let (mut open, mut buffered, mut messages) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
     for _ in 0..n {
         let resource = r.u32().map_err(error)? as usize;
         open.push((resource, r.u64().map_err(error)?));
         buffered.push((resource, r.u64().map_err(error)?));
+        messages.push((resource, r.u32().map_err(error)?));
     }
     store.set_socket_call(call);
     store.set_socket_open(open);
     store.set_socket_buffered(buffered);
+    store.set_socket_buffered_messages(messages);
     Ok(())
 }
 
-/// What a call staged on sockets, by resource, and a mapper's overload.
+/// What a call staged on sockets, by resource, plus any invalid-op refusal.
 fn encode_socket_ops(w: &mut Writer, store: &mut Store) {
     // A socket handle stages nothing else (`Socket::send`); an operation a
     // source staged itself on the store's lower door fails the call.
     let (ops, other): (Vec<_>, Vec<_>) = (store.take_sockets().into_iter()).partition(|(_, op)| {
         matches!(
             op,
-            SocketOp::Text(_) | SocketOp::Binary(_) | SocketOp::Close { .. }
+            SocketOp::Text(_)
+                | SocketOp::Binary(_)
+                | SocketOp::Close { .. }
+                | SocketOp::NotifyWhenLow(_)
         )
     });
-    if !other.is_empty() {
-        store.note_socket_overload(
-            "a Rust module's socket operation is text, binary or a close".into(),
-        );
-    }
+    let invalid = (!other.is_empty())
+        .then_some("a Rust module's socket operation is text, binary, a close or notifyWhenLow");
     w.u32(ops.len() as u32);
     for (resource, op) in ops {
         w.u32(resource as u32);
@@ -230,11 +243,15 @@ fn encode_socket_ops(w: &mut Writer, store: &mut Store) {
                 w.u16(code);
                 w.string(&reason);
             }
+            SocketOp::NotifyWhenLow(threshold) => {
+                w.u8(3);
+                w.u32(threshold);
+            }
             _ => unreachable!("partitioned above"),
         }
     }
-    w.u8(u8::from(store.socket_overload().is_some()));
-    w.string(store.socket_overload().unwrap_or(""));
+    w.u8(u8::from(invalid.is_some()));
+    w.string(invalid.unwrap_or(""));
 }
 #[allow(clippy::type_complexity)]
 fn read_socket_ops(r: &mut Reader<'_>) -> Result<(Vec<(usize, SocketOp)>, Option<String>), String> {
@@ -249,16 +266,17 @@ fn read_socket_ops(r: &mut Reader<'_>) -> Result<(Vec<(usize, SocketOp)>, Option
                 code: r.u16().map_err(error)?,
                 reason: r.string().map_err(error)?,
             },
+            3 => SocketOp::NotifyWhenLow(r.u32().map_err(error)?),
             _ => return Err("invalid socket operation".into()),
         };
         ops.push((resource, op));
     }
-    let overload = match (r.u8().map_err(error)?, r.string().map_err(error)?) {
+    let invalid = match (r.u8().map_err(error)?, r.string().map_err(error)?) {
         (0, _) => None,
         (1, why) => Some(why),
-        _ => return Err("invalid socket overload".into()),
+        _ => return Err("invalid socket error".into()),
     };
-    Ok((ops, overload))
+    Ok((ops, invalid))
 }
 
 /// Encode an overlay operation (additive, as later outcome tags were): the
@@ -407,7 +425,7 @@ fn read_outcome(r: &mut Reader<'_>) -> Result<Outcome, String> {
         };
         return Ok(Outcome::Message(exact_runner::Message {
             event,
-            id,
+            id: id.into_boxed_str(),
             data,
             coalesced: r.u32().map_err(error)?,
             protocol: r.string().map_err(error)?.into(),
@@ -449,6 +467,14 @@ fn encode_result(w: &mut Writer, result: Result<Answer, DataError>) {
         Ok(Answer::Later(r)) if r.preload_refusal().is_some() => encode_result(
             w,
             Err(DataError::Unavailable(r.preload_refusal().unwrap().into())),
+        ),
+        // Protocols on work other than a WebSocket stream (LLP 1016.000) are
+        // refused, never dropped so the host admits the request without them.
+        Ok(Answer::Later(r)) if r.protocols_refusal().is_some() => encode_result(
+            w,
+            Err(DataError::Unavailable(
+                r.protocols_refusal().unwrap().into(),
+            )),
         ),
         // A long poll that is no stream's independent GET, or with bad terms (LLP
         // 1016.000 D8), is refused before it crosses, ahead of every other kind.
@@ -604,6 +630,14 @@ fn encode_result(w: &mut Writer, result: Result<Answer, DataError>) {
             w.u8(u8::from(r.grants.is_some()));
             w.string(r.grants.as_deref().unwrap_or(""));
         }
+        // A stream at the seam is independent (tags 9 to 11): one still on the
+        // ordered lane is refused, never sent as an ordered request.
+        Ok(Answer::Later(r)) if r.stream && r.http == HttpScheduling::Ordered => encode_result(
+            w,
+            Err(DataError::Unavailable(
+                "an ordered stream cannot cross the Rust module seam; answer Answer::stream".into(),
+            )),
+        ),
         // The seam's HTTP kinds carry no redirect mode yet: a module asking
         // for one is refused, never silently followed.
         Ok(Answer::Later(r)) if r.redirect != Redirect::Follow => encode_result(
@@ -671,7 +705,7 @@ fn encode_result(w: &mut Writer, result: Result<Answer, DataError>) {
         Ok(Answer::Later(r)) if r.continuation.is_some() => encode_result(
             w,
             Err(DataError::Unavailable(
-                "executor-local continuations cannot cross the Rust module seam".into(),
+                "executor-local continuations cannot cross the Rust module seam (LLP 1029.000 §3): chain host requests (Request::get/post, Request::stream, Request::auth, Request::storage) across answer/parse and commit shared state through Store, or gate native-only continuations with #[cfg(not(target_arch = \"wasm32\"))] (see docs/recipes/web-rust-data.md)".into(),
             )),
         ),
         Ok(Answer::Later(_)) => encode_result(
@@ -680,12 +714,21 @@ fn encode_result(w: &mut Writer, result: Result<Answer, DataError>) {
                 "request combines multiple host-work kinds".into(),
             )),
         ),
+        // A coded failure keeps its class and reason (LLP 1109 D3) as
+        // additive tag 18, which an older host refuses; one with neither is
+        // `Unavailable`, as the TypeScript seam reads it (`seam_error`).
+        Err(DataError::Failed(code, message, reason))
+            if code != FailureCode::Error || !reason.is_empty() =>
+        {
+            w.u8(18);
+            w.string(code.name());
+            w.string(&message);
+            w.string(&reason);
+        }
         Err(e) => {
             let (tag, message) = match e {
                 DataError::UnknownSource(s) => (2, s),
                 DataError::BadArguments(s) => (3, s),
-                // A coded failure's class is the TypeScript seam's and the
-                // runner's (LLP 1109 D3): a Rust source's own is `error`.
                 // (an overrun is exact-js's; a Rust module's seam never makes one)
                 DataError::Unavailable(s)
                 | DataError::Interface(s)
@@ -790,6 +833,12 @@ fn read_result(r: &mut Reader<'_>) -> Result<Result<Answer, DataError>, String> 
         2 => Err(DataError::UnknownSource(r.string().map_err(error)?)),
         3 => Err(DataError::BadArguments(r.string().map_err(error)?)),
         4 => Err(DataError::Unavailable(r.string().map_err(error)?)),
+        18 => {
+            let code = FailureCode::from_name(&r.string().map_err(error)?)
+                .ok_or("invalid failure code")?;
+            let message = r.string().map_err(error)?;
+            Err(DataError::Failed(code, message, r.string().map_err(error)?))
+        }
         _ => return Err("invalid result tag".into()),
     };
     if let (Some(name), Ok(Answer::Later(request))) = (preload, &mut answer) {
@@ -853,6 +902,7 @@ fn read_http(r: &mut Reader<'_>, tag: u8) -> Result<Request, String> {
             HttpScheduling::Ordered
         },
         continuation: None,
+        independent_continuation: None,
         local: false,
         storage: None,
         surface: None,
@@ -987,7 +1037,7 @@ pub fn call_reply(data: &[u8], store: &mut Store) -> Result<Answer, DataError> {
         Socket::new(resource, ticket).send(store, op)?;
     }
     if let Some(why) = overload {
-        store.note_socket_overload(why);
+        return Err(DataError::Unavailable(why));
     }
     result
 }
@@ -996,6 +1046,7 @@ pub fn call_reply(data: &[u8], store: &mut Store) -> Result<Answer, DataError> {
 pub struct Session<D> {
     data: D,
     output: Vec<u8>,
+    recorders: Option<Box<dyn core::any::Any + Send + Sync>>,
 }
 impl<D: DataSource> Session<D> {
     /// Construct one data source for one host session.
@@ -1003,6 +1054,7 @@ impl<D: DataSource> Session<D> {
         Self {
             data,
             output: Vec::new(),
+            recorders: None,
         }
     }
     /// Borrow the last output until the next dispatch.

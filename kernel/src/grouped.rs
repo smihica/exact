@@ -74,6 +74,9 @@ pub struct GroupedSection {
     /// part then stays its own element, where a header of texts and images
     /// is one heading named by `header`.
     pub header_parts: bool,
+    /// Whether its `header` stays at the list's top while its rows scroll under it: its author's
+    /// `position: sticky`, as a pinned section header does on a host whose list pins them.
+    pub header_sticky: bool,
     /// Its `footer`'s text.
     pub footer: Option<String>,
     /// How its header's text is set where its author said so.
@@ -410,6 +413,7 @@ impl Kernel {
                 for part in nodes(section) {
                     match part.props.str(PropId::SemanticTag) {
                         Some("header") => {
+                            out.header_sticky = crate::style::top_layer::wrote_sticky(part.style);
                             let parts = nodes(&part);
                             let custom = !parts.is_empty()
                                 && !matches!(&parts[..], [t] if t.node_type == NodeType::Text);
@@ -567,6 +571,18 @@ impl Kernel {
         }
         out.custom = parts.iter().any(|part| stands_alone(self, part, acts));
         let mut markdown = false;
+        // UIKit's content configuration draws none of the row's box: a row
+        // with an authored edge keeps its views, a column's too (LLP 1084 D7).
+        let w = &row.style.written;
+        let edged = out.authored_edge
+            || [
+                (StyleId::BorderWidthTop, StyleId::BorderStyleTop),
+                (StyleId::BorderWidthRight, StyleId::BorderStyleRight),
+                (StyleId::BorderWidthBottom, StyleId::BorderStyleBottom),
+                (StyleId::BorderWidthLeft, StyleId::BorderStyleLeft),
+            ]
+            .iter()
+            .any(|&(width, line)| w.has(width) || w.has(line));
         // A row that lays out as a column (a `column`, LLP 1116 D2) stacks
         // its parts: one or two texts are the subtitle cell's lines, and
         // anything else is its own layout.
@@ -579,6 +595,7 @@ impl Kernel {
             if (1..=2).contains(&parts.len())
                 && parts.iter().all(|p| p.node_type == NodeType::Text)
                 && !authored_row_box(row.style.written, true)
+                && !edged
             {
                 markdown = out.texts(&parts[0], parts.get(1), true);
             }
@@ -692,20 +709,8 @@ impl Kernel {
         if out.title.is_none() && !markdown {
             out.custom = true;
         }
-        // UIKit's content configuration draws none of the row's box: a row
-        // with an authored box or edge keeps its views (LLP 1084 D7).
-        let w = &row.style.written;
-        if out.authored_edge
-            || authored_row_box(row.style.written, false)
-            || [
-                (StyleId::BorderWidthTop, StyleId::BorderStyleTop),
-                (StyleId::BorderWidthRight, StyleId::BorderStyleRight),
-                (StyleId::BorderWidthBottom, StyleId::BorderStyleBottom),
-                (StyleId::BorderWidthLeft, StyleId::BorderStyleLeft),
-            ]
-            .iter()
-            .any(|&(width, line)| w.has(width) || w.has(line))
-        {
+        // An authored box keeps its views too (LLP 1084 D7).
+        if edged || authored_row_box(row.style.written, false) {
             out.custom = true;
         }
         // A row that says whether it is selected (`aria-selected`, true or
@@ -762,6 +767,8 @@ pub struct GroupedMargins {
     pub card: [f32; 2],
     /// The cell's left and right layout margins.
     pub cell: [f32; 2],
+    /// The cell border box width when measured directly by the host.
+    pub width: Option<f32>,
 }
 
 /// The margins of the list `slot` holds the rows of, when it is a section's
@@ -801,6 +808,9 @@ pub(crate) fn apply_card_margins(arena: &NodeArena, slot: u32, s: &mut taffy::st
     if let Some(m) = group_margins(arena, slot) {
         s.margin.left = Lpa::length(m.card[0]);
         s.margin.right = Lpa::length(m.card[1]);
+        if let Some(width) = m.width {
+            s.size.width = taffy::style::Dimension::length(width);
+        }
     }
 }
 
@@ -831,6 +841,18 @@ pub(crate) fn apply_margins(arena: &NodeArena, slot: u32, s: &mut taffy::style::
             return;
         };
         let written = &arena.style(slot).written;
+        if let Some(width) = m.width {
+            s.size.width = taffy::style::Dimension::length(width);
+            s.margin.left = Lpa::length(0.0);
+            s.margin.right = Lpa::length(0.0);
+            if !written.has(StyleId::PaddingLeft) {
+                s.padding.left = Lp::length(m.cell[0]);
+            }
+            if !written.has(StyleId::PaddingRight) {
+                s.padding.right = Lp::length(m.cell[1]);
+            }
+            return;
+        }
         if written.has(StyleId::PaddingLeft) {
             if !written.has(StyleId::MarginLeft) && s.margin.left != Lpa::length(0.0) {
                 s.margin.left = Lpa::length(m.card[0]);

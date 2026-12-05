@@ -64,6 +64,7 @@ impl Request {
         }
         let other = self.is_native()
             || self.is_auth()
+            || self.is_share_ack()
             || self.is_process()
             || self.surface.is_some()
             || self.storage.is_some()
@@ -169,7 +170,7 @@ impl Message {
 
     /// Whether this is an upload's start ([`Message::upload_start`]).
     pub fn upload_started(&self) -> bool {
-        self.event == UPLOAD_SENDING && self.id == PROGRESS_ID
+        self.event == UPLOAD_SENDING && self.id.as_ref() == PROGRESS_ID
     }
 
     /// The bytes sent and the body's length, when this is an upload's
@@ -182,7 +183,7 @@ impl Message {
                 .next()?;
             digits.parse().ok()
         };
-        let ours = self.event == UPLOAD_PROGRESS && self.id == PROGRESS_ID;
+        let ours = self.event == UPLOAD_PROGRESS && self.id.as_ref() == PROGRESS_ID;
         ours.then(|| Some((field("loaded")?, field("total")?)))?
     }
 }

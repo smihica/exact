@@ -19,7 +19,9 @@
 use super::transform_drag_wire::Input;
 use super::{Batch, Host, HostError};
 use crate::batch::WrappedBatch;
-use exact_kernel::{motion::motion_node, Kernel, NodeKey, TransformDragBinding, ViewId};
+use exact_kernel::{
+    motion::motion_node, InvalidTransformDragBounds, Kernel, NodeKey, TransformDragBinding, ViewId,
+};
 use exact_motion::{Engine, HoldEnd, Property, TransformHold};
 use exact_runner::{DataSource, Event, Timed};
 use std::collections::{BTreeMap, BTreeSet};
@@ -206,11 +208,12 @@ impl<D: DataSource> Host<D> {
         let Some(record) = self.transform_drags.handles.get(&view) else {
             return Ok(self.transform_refused());
         };
-        if record.key != input.binding.handle
-            || self.transform_drag_binding(view) != Some(input.binding)
-        {
+        let live_binding = self
+            .transform_drag_binding(view)
+            .filter(|b| b.same_nodes(input.binding));
+        let Some(live_binding) = live_binding.filter(|_| record.key == input.binding.handle) else {
             return Ok(self.transform_stale());
-        }
+        };
         let geometry = record.geometry;
         if input.sequence == 0 || input.sequence < geometry.sequence {
             return Ok(self.transform_refused());
@@ -224,7 +227,7 @@ impl<D: DataSource> Host<D> {
             let Some(active) = self.transform_drags.pairs.get(&input.tokens[0]).copied() else {
                 return Ok(self.transform_refused());
             };
-            if active.binding != input.binding
+            if !active.binding.same_nodes(input.binding)
                 || active.sequence != input.sequence
                 || active.held.scale().token.serial() != input.tokens[1]
                 || active.action_fired
@@ -244,12 +247,20 @@ impl<D: DataSource> Host<D> {
             return self.transform_geometry(view, &input, geometry);
         }
         if input.op == 11 {
+            let Some(dims) = geometry.dimensions else {
+                return Ok(self.transform_refused());
+            };
+            let clamp = match live_binding.resolve_clamp(dims[0], dims[1]) {
+                Ok(clamp) => clamp,
+                Err(InvalidTransformDragBounds) => return Ok(self.transform_refused()),
+            };
             let held = self
                 .engine
-                .begin_transform_hold(
-                    motion_node(input.binding.target),
+                .begin_transform_hold_confined(
+                    motion_node(live_binding.target),
                     input.now_ms / 1000.0,
                     Some(input.samples()),
+                    clamp,
                 )
                 .map_err(|_| "transform begin refused")?;
             let Some(held) = held else {
@@ -258,7 +269,7 @@ impl<D: DataSource> Host<D> {
             let target_view = self
                 .runner
                 .kernel()
-                .node_by_key(input.binding.target)
+                .node_by_key(live_binding.target)
                 .expect("binding target")
                 .id;
             for start in [held.translate(), held.scale()] {
@@ -267,7 +278,7 @@ impl<D: DataSource> Host<D> {
             self.transform_drags.pairs.insert(
                 held.translate().token.serial(),
                 Active {
-                    binding: input.binding,
+                    binding: live_binding,
                     target_view,
                     sequence: input.sequence,
                     held,
@@ -317,9 +328,17 @@ impl<D: DataSource> Host<D> {
             pair.action_fired = true;
         }
         self.now_ms = input.now_ms;
-        // The release velocity is the engine's, over every value the pair was
-        // given at the times they were sampled (LLP 1057.001 §3); finite
-        // samples give a finite slope.
+        // The release position and velocity are the engine's clamped values
+        // over every sample the pair received (LLP 1057.001 §3–§4).
+        let target_node = motion_node(active.binding.target);
+        if let (Some(t), Some(s)) = (
+            self.engine.value(target_node, Property::Translate),
+            self.engine.value(target_node, Property::Scale),
+        ) {
+            input.values[0] = t.x;
+            input.values[1] = t.y;
+            input.values[2] = s.x;
+        }
         let at_s = input.at_ms / 1000.0;
         let [translate, scale] = [active.held.translate(), active.held.scale()].map(|s| {
             self.engine
@@ -370,7 +389,10 @@ impl<D: DataSource> Host<D> {
         let dispatch = changed && self.transform_drags.handles[&view].geometry_handler;
         let (mut batch, early_error, had_timers) = self.commit_input_timers(input.now_ms);
         // A timer can replace the binding; its geometry needs a fresh observation.
-        if self.transform_drag_binding(view) != Some(input.binding) {
+        if self
+            .transform_drag_binding(view)
+            .is_none_or(|b| !b.same_nodes(input.binding))
+        {
             let (receipts, error, committed) =
                 self.deliver_after(view, input.event(), Vec::new(), early_error, false);
             return Ok(admitted(
@@ -441,14 +463,15 @@ impl<D: DataSource> Host<D> {
 
     fn transform_drag_binding(&self, view: ViewId) -> Option<TransformDragBinding> {
         let handle = self.transform_drags.handles.get(&view)?;
-        if !handle.geometry_handler || !handle.release_handler {
+        if !handle.release_handler {
             return None;
         }
         self.runner
             .kernel()
             .transform_drag_binding(handle.key)
             .filter(|b| {
-                Some(b.target) == self.transform_drags.owner
+                (handle.geometry_handler || b.axis.is_confined())
+                    && Some(b.target) == self.transform_drags.owner
                     && supported_mapping(self.runner.kernel(), &self.engine, *b)
             })
     }
@@ -462,10 +485,13 @@ impl<D: DataSource> Host<D> {
         let mut current_valid = false;
         let mut valid = BTreeMap::new();
         for h in self.transform_drags.handles.values() {
-            if !h.geometry_handler || !h.release_handler {
+            if !h.release_handler {
                 continue;
             }
-            if let Some(b) = kernel.transform_drag_binding(h.key) {
+            if let Some(b) = kernel
+                .transform_drag_binding(h.key)
+                .filter(|b| h.geometry_handler || b.axis.is_confined())
+            {
                 valid.insert(
                     b.target,
                     kernel.node_by_key(b.target).expect("valid target").id,
@@ -580,7 +606,9 @@ impl<D: DataSource> Host<D> {
         let mut pending = false;
         for (&view, handle) in &mut self.transform_drags.handles {
             let authored = kernel.transform_drag_binding(handle.key).filter(|b| {
-                handle.geometry_handler && handle.release_handler && Some(b.target) == owner
+                handle.release_handler
+                    && (handle.geometry_handler || b.axis.is_confined())
+                    && Some(b.target) == owner
             });
             let binding = authored.filter(|b| supported_mapping(kernel, &self.engine, *b));
             pending |= authored.is_some() && binding.is_none();
@@ -596,7 +624,14 @@ impl<D: DataSource> Host<D> {
                     (b.clip, kernel.node_by_key(b.clip)?.id),
                 ])
             });
-            batch.transform_drag(view, self.transform_drags.runtime, handle.key, targets);
+            let axis = binding.map_or("both", |b| b.axis.as_str());
+            batch.transform_drag(
+                view,
+                self.transform_drags.runtime,
+                handle.key,
+                targets,
+                axis,
+            );
         }
         self.transform_drags.mapping_pending = pending;
     }

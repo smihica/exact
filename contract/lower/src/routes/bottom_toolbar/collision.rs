@@ -14,7 +14,7 @@ fn attr<'a>(attrs: &'a [Attr], name: &str) -> Option<&'a Expr> {
 }
 
 fn property(a: &Attr) -> &str {
-    contract_syntax::state::state_of(&a.name).map_or(&a.name, |(_, row)| row)
+    contract_syntax::media::base_attr(&a.name)
 }
 
 pub(super) fn visible(attrs: &[Attr]) -> bool {
@@ -52,7 +52,7 @@ fn key(expr: &Expr, varies: impl Fn(&Expr) -> bool) -> Option<(&str, &str)> {
 }
 
 fn only_child(node: Visit<'_>) -> Option<Visit<'_>> {
-    // The expanded panel wraps its contents in a literal-true lazy region.
+    // Follow the live branch of an authored constant `if` that survives pruning.
     let mut children = node.regions()[0]
         .walk_regions_with((), |n, _| match n.condition() {
             Some(Expr::Bool(true, _)) => [Some(()), None],

@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { bisectAffected, bisectFailures, holds, newFailures, probeOutcomes } from './async-bisect.mjs';
 import { spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -31,9 +31,10 @@ test('only a finished probe can clear a failure; a failure it found still counts
   expect(probeOutcomes({ failures: [], checks: { test: { complete: true, status: 1 } } }, ['test: absent'])).toEqual({ 'test: absent': 'pass' });
 });
 
-import { checkout, withLaneEdits, run as runCheck, failureSelection, nothing, probeSteps, extraChecks, checks, fullCoverage, hostFullCoverage, shouldRunFull, nextFullState, gatedOutcome, covers, failureAffected, failures, retainSkippedFailures } from './async.mjs';
+import { checkout, withLaneEdits, run as runCheck, failureSelection, nothing, probeSteps, extraChecks, checks, fullCoverage, hostFullCoverage, shouldRunFull, nextFullState, gatedOutcome, covers, failureAffected, failures, owners, retainSkippedFailures, scrollRenderProbe, unfinishedAttribution, unfinishedStreak } from './async.mjs';
 import { Store, fingerprint } from './async-inputs.mjs';
 import { stoppedEarly } from './known.mjs';
+import { WALK_CASE } from '../bench/scroll-render/cases.mjs';
 
 test('a byte-budget row is a new failure at each further step over its ceiling, and not at a step down', async () => {
   const row = (over) => failures('metrics', `  iOS: hello app, optimized for size   12.69 MB   production; budget 12,590,000 B, 12,690,000 B VIOLATION by ${over} MB\n`, 1)[0];
@@ -103,73 +104,96 @@ test('a Windows drive on another host is unavailable, never a native build or a 
   } finally { closeSync(fd); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('lane edits are restored after success, an error and a child killed before its cleanup', async () => {
+/** Runs `body` in a new repository. `seed` commits the lane's four paths and `unrelated`. A killed command or lane
+ * leaves git only its edits, so `edit` makes them in this process: one staged and three unstaged. Each process a test
+ * starts is one more for a busy machine to schedule, so these tests start no child to kill, and their commits start
+ * no `git maintenance`. */
+async function laneRepository(body) {
   const root = mkdtempSync(join(tmpdir(), 'exact-lane-edits-'));
   const paths = ['game/app/shells.lock', 'apps/caltrain/app.contract', 'apps/realworld/app.contract', 'apps/realworld/app.ts'];
   const git = (...args) => {
     const r = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
     if (r.status !== 0) throw new Error(r.stderr);
-    return r.stdout.trim();
+    return r.stdout.trimEnd();
   };
   const write = (path, value) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), value); };
-  try {
-    git('init', '-q');
+  const read = path => readFileSync(join(root, path), 'utf8');
+  const commit = (...args) => git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'maintenance.auto=false', 'commit', ...args);
+  const seed = () => {
     for (const path of [...paths, 'unrelated']) write(path, 'original');
     git('add', '.');
-    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture');
-    const tip = git('rev-parse', 'HEAD');
-    for (const outcome of ['success', 'error', 'killed']) {
-      const run = withLaneEdits(root, async () => {
-        for (const path of paths) write(path, 'lane');
-        git('add', paths[0]);
-        if (outcome === 'error') throw new Error('check failed');
-        if (outcome === 'killed') {
-          const child = spawnSync(process.execPath, ['-e', `
-            const fs = require('node:fs');
-            fs.writeFileSync('apps/caltrain/app.contract', 'child edit');
-            process.on('exit', () => fs.writeFileSync('exit-cleanup', 'ran'));
-            process.kill(process.pid, 'SIGKILL');
-          `], { cwd: root });
-          expect(child.error).toBeUndefined();
-          expect(process.platform === 'win32' ? child.status : child.signal).toBe(process.platform === 'win32' ? 1 : 'SIGKILL');
-          expect(readFileSync(join(root, paths[1]), 'utf8')).toBe('child edit');
-          expect(existsSync(join(root, 'exit-cleanup'))).toBe(false);
-        }
-      });
-      if (outcome === 'error') await expect(run).rejects.toThrow('check failed');
-      else await run;
-      expect(git('status', '--porcelain')).toBe('');
-      checkout(tip, root);
-      for (const path of paths) expect(readFileSync(join(root, path), 'utf8')).toBe('original');
-    }
-    write(paths[0], 'preexisting');
-    let called = false;
-    await expect(withLaneEdits(root, () => { called = true; })).rejects.toThrow('has tracked edits');
-    expect(called).toBe(false);
-    expect(readFileSync(join(root, paths[0]), 'utf8')).toBe('preexisting');
-    git('restore', '--', paths[0]);
-    const killed = spawnSync(process.execPath, ['-e', `
-      const fs = require('node:fs');
-      for (const path of ${JSON.stringify(paths)}) fs.writeFileSync(path, 'interrupted lane');
-      require('node:child_process').execFileSync('git', ['add', ${JSON.stringify(paths[0])}]);
-      process.on('exit', () => fs.writeFileSync('exit-cleanup', 'ran'));
-      process.kill(process.pid, 'SIGKILL');
-    `], { cwd: root });
-    expect(killed.error).toBeUndefined();
-    expect(process.platform === 'win32' ? killed.status : killed.signal).toBe(process.platform === 'win32' ? 1 : 'SIGKILL');
-    for (const path of paths) expect(readFileSync(join(root, path), 'utf8')).toBe('interrupted lane');
-    expect(existsSync(join(root, 'exit-cleanup'))).toBe(false);
-    checkout(tip, root);
-    expect(git('status', '--porcelain')).toBe('');
-    for (const path of paths) expect(readFileSync(join(root, path), 'utf8')).toBe('original');
-    await withLaneEdits(root, () => { write(paths[0], 'lane'); write('unrelated', 'keep'); });
-    write(paths[0], 'interrupted lane');
-    git('add', paths[0], 'unrelated');
-    expect(() => checkout(tip, root)).toThrow('has tracked edits');
-    expect(readFileSync(join(root, paths[0]), 'utf8')).toBe('original');
-    expect(readFileSync(join(root, 'unrelated'), 'utf8')).toBe('keep');
+    commit('-qm', 'fixture');
+  };
+  const edit = () => {
+    for (const path of paths) write(path, 'edited');
+    git('add', paths[0]);
+  };
+  try {
+    git('init', '-q');
+    await body({ root, paths, git, write, read, commit, seed, edit });
   } finally { rmSync(root, { recursive: true, force: true }); }
-}, 30000);
+}
+
+test("a check restores the lane's edits when it returns or throws, and refuses to start over a tracked edit", () => laneRepository(async ({ root, paths, git, write, read, commit, seed, edit }) => {
+  // A worktree with no commit, as `git worktree add --orphan` makes, has nothing to restore to.
+  await withLaneEdits(root, () => {});
+  // The lane makes its worktree with no branch checked out (`git worktree add --detach`), and its checks run there.
+  seed();
+  git('checkout', '-q', '--detach');
+
+  // A check throws with its commands' edits in place, as when one was killed before its cleanup. It edits after an
+  // `await`, as the lane's check does: a restore that did not wait for the check would come before the edits.
+  await expect(withLaneEdits(root, async () => { await null; edit(); throw new Error('check failed'); })).rejects.toThrow('check failed');
+  expect(git('status', '--porcelain')).toBe('');
+  expect(paths.map(read)).toEqual(['original', 'original', 'original', 'original']);
+  // The lane's next checkout, of a commit named by its hash, finds nothing to refuse.
+  checkout(git('rev-parse', 'HEAD'), root);
+
+  // A check refuses to start over a tracked edit, and leaves it.
+  write(paths[0], 'preexisting');
+  let called = false;
+  await expect(withLaneEdits(root, () => { called = true; })).rejects.toThrow('has tracked edits');
+  expect(called).toBe(false);
+  expect(read(paths[0])).toBe('preexisting');
+  write(paths[0], 'original');
+
+  // A commit can lack a lane path, as this one does the last. A check that returns leaves that path untracked and
+  // restores the lane's tracked paths and nothing else.
+  rmSync(join(root, paths[3]));
+  commit('-qam', 'without the last lane path');
+  await withLaneEdits(root, () => { edit(); write('unrelated', 'edited'); });
+  expect(git('status', '--porcelain', '--untracked-files=no')).toBe(' M unrelated');
+  expect(paths.map(read)).toEqual(['original', 'original', 'original', 'edited']);
+  expect(read('unrelated')).toBe('edited');
+}), 30000);
+
+test('a checkout detaches the commit a check runs on, restores what a killed lane left, and refuses to switch over any other tracked edit', () => laneRepository(async ({ root, paths, git, write, read, seed, edit }) => {
+  seed();
+  // A worktree the lane is given (`--worktree`) can be on a branch. Its first checkout there detaches the commit it
+  // names by its hash, and a check that returns leaves no edit.
+  const tip = git('rev-parse', 'HEAD');
+  checkout(tip, root);
+  await withLaneEdits(root, async () => { await null; edit(); });
+  expect(git('status', '--porcelain', '--branch')).toBe('## HEAD (no branch)');
+  expect(paths.map(read)).toEqual(['original', 'original', 'original', 'original']);
+
+  // The lane was killed inside a check, so the next checkout is the first to restore. One edit is hidden from
+  // `git status`: the restore takes each lane path, whatever git believes of it.
+  edit();
+  git('update-index', '--assume-unchanged', paths[1]);
+  checkout(tip, root);
+  expect(git('status', '--porcelain', '--branch')).toBe('## HEAD (no branch)');
+  expect(paths.map(read)).toEqual(['original', 'original', 'original', 'original']);
+
+  // A checkout restores the lane's paths, then refuses to switch over another tracked edit, staged here.
+  write(paths[0], 'edited');
+  write('unrelated', 'edited');
+  git('add', paths[0], 'unrelated');
+  expect(() => checkout(tip, root)).toThrow('has tracked edits');
+  expect(git('status', '--porcelain')).toBe('M  unrelated');
+  expect(paths.map(read)).toEqual(['original', 'original', 'original', 'original']);
+  expect(read('unrelated')).toBe('edited');
+}), 30000);
 
 test('a preexisting failure repaired in the range is attributed to its new introduction', async () => {
   const result = await bisectFailures(['base', 'pass', 'tip'], ['x'], async sha => ({ x: sha === 'pass' ? 'pass' : 'fail' }));
@@ -192,8 +216,8 @@ test('an unavailable or incomplete default-member run keeps earlier failures', (
 });
 test('bisection runs the failing affected suites and their prerequisite builds', () => {
   const selection = { ...nothing(), full: true, cargo: ['one', 'two'], glue: ['./a.test.mjs', './b.test.mjs'], ios: true };
-  const wanted = ['test: -p one --lib fails', 'glue: bad', 'ios: ExactKitTests.ATests bad failed'];
-  const owners = { [wanted[0]]: ['cargo:one'], [wanted[1]]: ['bun:a.test.mjs'], [wanted[2]]: ['xctest:ios:ATests'] };
+  const wanted = ['test: -p one --lib fails', 'glue: bad', 'ios: ExactKitTests.ATests bad failed', 'glue: worse'];
+  const owners = { [wanted[0]]: ['cargo:one'], [wanted[1]]: ['bun:a.test.mjs'], [wanted[2]]: ['xctest:ios:ATests'], [wanted[3]]: ['bun:a.test.mjs'] };
   const narrowed = failureSelection(selection, wanted, owners);
   expect(narrowed.cargo).toEqual(['one']);
   expect(narrowed.glue).toEqual(['./a.test.mjs']);
@@ -342,4 +366,88 @@ test('difftest failure extraction captures ACCOUNTING, UNDECODED, OPCODES, EXPAN
     expect(paired).toContain('difftest: DIVERGE other');
     expect(paired).toContain(expected);
   }
+});
+
+test('the scroll render bench\'s check runs hourly in the Exact app, daily whole, and a probe only its failing cases', () => {
+  const step = (selection) => checks('abc', null, { ...nothing(), ...selection }).find(([n]) => n === 'scroll-render');
+  expect(step({})).toBeUndefined();
+  expect(step({ scrollRender: true }).slice(2)).toEqual([['bench/scroll-render/run.mjs', 'run', '--check', '--hourly', '--apps', 'exact'], { hangMs: 60 * 60 * 1000 }]);
+  expect(step({ scrollRender: true, full: true }).slice(2)).toEqual([['bench/scroll-render/run.mjs', 'run', '--check'], { hangMs: 2 * 60 * 60 * 1000 }]);
+  expect(step({ scrollRender: true, full: true, scrollRenderCases: ['text-list', 'walk'], scrollRenderTwin: true }).slice(2))
+    .toEqual([['bench/scroll-render/run.mjs', 'run', '--check', '--cases', 'text-list', '--walk'], { hangMs: 60 * 60 * 1000 }]);
+  // Exact's alone where no failure was found in both apps; the walk's case where only the walk failed; the hourly set
+  // where only the check's own names did
+  expect(scrollRenderProbe(['text-list'], false)).toEqual(['--cases', 'text-list', '--apps', 'exact']);
+  expect(scrollRenderProbe(['walk'], true)).toEqual(['--cases', WALK_CASE, '--walk']);
+  expect(scrollRenderProbe(['controls', 'calibration'], true)).toEqual(['--cases', 'calibration']);
+  expect(scrollRenderProbe(['controls'], false)).toEqual(['--hourly', '--apps', 'exact']);
+});
+
+test('the bench\'s check names a failure by kind and case, and owns it by case and by the apps that found it', () => {
+  const log = 'ratio · mixed: Exact over UIKit layers 2.3\nREGRESSION text-list: at 0: layers is 92, not 91\nREGRESSION text-list: at 1063: layers is 93, not 92\n'
+    + 'UNFINISHED runtime: baselines are for iPhone-Duo on iOS-27-1 (24A94425)\nREPORTED mixed: not admitted to the baseline\n';
+  const found = failures('scroll-render', log, 1);
+  expect(found).toEqual(['scroll-render: REGRESSION text-list', 'scroll-render: UNFINISHED runtime']);
+  expect(owners('scroll-render', log, found, ['run', '--check', '--hourly', '--apps', 'exact']))
+    .toEqual({ 'scroll-render: REGRESSION text-list': ['bench:scroll-render:text-list'], 'scroll-render: UNFINISHED runtime': ['bench:scroll-render:runtime'] });
+  const daily = owners('scroll-render', log, found, ['run', '--check']);
+  expect(daily[found[0]]).toEqual(['bench:scroll-render:text-list', 'bench:scroll-render:twin']);
+  const hourly = covers('scroll-render', { ...nothing(), scrollRender: true });
+  expect(hourly).toContain('bench:scroll-render:text-list');
+  expect(hourly).toContain('bench:scroll-render:runtime');
+  expect(hourly).not.toContain('bench:scroll-render:walk');
+  expect(hourly).not.toContain('bench:scroll-render:pictures-hlg');
+  expect(covers('scroll-render', { ...nothing(), full: true, scrollRender: true })).toBeNull();
+  // A probe reruns the failing cases, in both apps where both found one
+  const narrowed = failureSelection({ ...nothing(), full: true, scrollRender: true }, [found[0]], daily);
+  expect([narrowed.scrollRenderCases, narrowed.scrollRenderTwin]).toEqual([['text-list'], true]);
+  expect(covers('scroll-render', narrowed)).toEqual(['bench:scroll-render:text-list', 'bench:scroll-render:twin']);
+  // Any commit the bench reads may have broken a case only the daily run checks; one it does not read cannot
+  const known = new Set(['bench:scroll-render']);
+  expect(failureAffected({ ...nothing(), ids: ['bench:scroll-render'] }, ['bench:scroll-render:walk'], known, 'scroll-render')).toBe(true);
+  expect(failureAffected({ ...nothing(), ids: [] }, ['bench:scroll-render:walk'], known, 'scroll-render')).toBe(false);
+});
+
+test('an hourly run keeps what it did not measure: a daily case, a failure found in both apps, a case it could not finish', () => {
+  const steps = new Set(['scroll-render']), regression = 'scroll-render: REGRESSION text-list';
+  const hourly = (found = []) => ({ full: false, failures: [...found], owners: {},
+    checks: { 'scroll-render': { status: found.length ? 1 : 0, complete: true, covers: covers('scroll-render', { ...nothing(), scrollRender: true }) } } });
+  const kept = (previous, owner, result) => { retainSkippedFailures([previous], result, { [previous]: owner }, steps); return result.failures.includes(previous); };
+  expect(kept('scroll-render: REGRESSION walk', ['bench:scroll-render:walk'], hourly())).toBe(true);
+  expect(kept(regression, ['bench:scroll-render:text-list', 'bench:scroll-render:twin'], hourly())).toBe(true);
+  expect(kept(regression, ['bench:scroll-render:text-list'], hourly())).toBe(false);
+  expect(kept(regression, ['bench:scroll-render:text-list'], hourly(['scroll-render: UNFINISHED text-list']))).toBe(true);
+  // Only what this run found holds a regression back, not an unfinished line it kept
+  const both = hourly(), unfinished = 'scroll-render: UNFINISHED text-list';
+  retainSkippedFailures([unfinished, regression], both, { [unfinished]: ['bench:scroll-render:text-list', 'bench:scroll-render:twin'], [regression]: ['bench:scroll-render:text-list'] }, steps);
+  expect(both.failures).toEqual([unfinished]);
+  // An hourly run that finds a failure found in both apps again keeps it the twin's
+  const again = hourly([regression]);
+  again.owners[regression] = ['bench:scroll-render:text-list'];
+  retainSkippedFailures([regression], again, { [regression]: ['bench:scroll-render:text-list', 'bench:scroll-render:twin'] }, steps);
+  expect(again.owners[regression]).toEqual(['bench:scroll-render:text-list', 'bench:scroll-render:twin']);
+  // At a probe, a case it could not finish is unknown, and another case it finished is not
+  const probe = { checks: { 'scroll-render': { status: 1, complete: true } }, failures: ['scroll-render: UNFINISHED text-list'] };
+  expect(probeOutcomes(probe, [regression, 'scroll-render: REGRESSION mixed'])).toEqual({ [regression]: 'unknown', 'scroll-render: REGRESSION mixed': 'pass' });
+});
+
+test('an unfinished case is named with its range, never bisected', () => {
+  expect(unfinishedAttribution(['scroll-render: UNFINISHED text-list', 'scroll-render: REGRESSION mixed'], 'a', 'b'))
+    .toEqual({ 'scroll-render: UNFINISHED text-list': { unresolved: 'a probe that could not finish', good: 'a', bad: 'b' } });
+});
+
+test('a case the bench found unfinished on three of its runs in a row is due a line, once', () => {
+  const unmeasured = 'scroll-render: UNFINISHED text-list', runtime = 'scroll-render: UNFINISHED runtime';
+  let counts = {};
+  const dues = [];
+  // Found, found, kept by a run that did not measure it, found, found
+  for (const found of [true, true, false, true, true]) {
+    const streak = unfinishedStreak(counts, { failures: [unmeasured, runtime] }, new Set(found ? [unmeasured, runtime] : []));
+    counts = streak.counts;
+    dues.push(streak.due);
+  }
+  expect(dues).toEqual([[], [], [], [unmeasured], []]);
+  expect(Object.keys(counts)).toEqual([unmeasured], 'a runtime the baseline is not for has its one issue already');
+  // A run that measured it ends the streak
+  expect(unfinishedStreak({ [unmeasured]: 2 }, { failures: [] }, new Set()).counts).toEqual({});
 });

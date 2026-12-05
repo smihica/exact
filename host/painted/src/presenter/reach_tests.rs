@@ -498,7 +498,7 @@ fn an_extension_meets_the_box_on_the_pixel_grid_and_skips_a_clipping_box() {
 }
 
 /// The runner's geometry follows a claim at once and goes back to the CSS offset when it is released, for a scroller
-/// that has never scrolled too.
+/// that has never scrolled too, and when a claim with a negative reach releases it.
 #[test]
 fn releasing_a_claim_gives_the_runner_back_the_css_offset() {
     let (mut p, error) = Presenter::boot_with(
@@ -516,6 +516,9 @@ fn releasing_a_claim_gives_the_runner_back_the_css_offset() {
     assert!(p.set_scroll_claim(port, Some(([40., 0., 60., 0.], [100., 0., 60., 0.]))));
     assert_eq!(p.host.runner().scroll_offset(Some(port)), (0., -60.));
     assert!(p.set_scroll_claim(port, None));
+    assert_eq!(p.host.runner().scroll_offset(Some(port)), (0., 0.));
+    assert!(p.set_scroll_claim(port, Some(([40., 0., 60., 0.], [100., 0., 60., 0.]))));
+    assert!(p.set_scroll_claim(port, Some(([-1., 0., 0., 0.], [0.; 4]))));
     assert_eq!(p.host.runner().scroll_offset(Some(port)), (0., 0.));
 }
 
@@ -559,4 +562,285 @@ fn a_claimed_scroller_that_follows_its_end_keeps_it() {
         (0., 300.),
         "short of its end, where it was"
     );
+}
+
+/// Under the owner layout a scroller that reaches nowhere and clears nothing, as on a desktop shell with no band,
+/// keeps no claim: a claim marks its paint as moved, which would repaint each frame whole.
+#[test]
+fn under_the_owner_layout_a_scroller_with_nothing_to_clear_keeps_no_claim() {
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(SCROLLER),
+        (),
+        (400., 800.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.host.runner_mut().kernel_mut().set_owner_layout(true);
+    assert_eq!(p.after_commit(), None);
+    p.frame();
+    let key = p.host().kernel().node(id(&p, "port")).unwrap().key;
+    assert!(
+        p.host().kernel().scroll_terms(key).is_some(),
+        "the kernel gives it terms"
+    );
+    assert!(p.host.safe_area.scroll_claim(key).is_none());
+}
+
+/// Under the owner layout, a scroller that extends past a zero-band viewport keeps no phantom bottom
+/// band claim and aligns `reveal` against its full port height.
+#[test]
+fn under_the_owner_layout_an_overflowing_scroller_takes_no_phantom_band_claim() {
+    let rows: String = (0..40)
+        .map(|i| format!("        box height=50 testId=\"row-{i}\" flex-shrink=0\n"))
+        .collect();
+    let source = format!(
+        r##"component App
+  view
+    column width=400
+      box height=230 flex-shrink=0
+      scroll testId="port" height=100 flex-shrink=0
+{rows}      box height=400 flex-shrink=0
+"##
+    );
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(&source),
+        (),
+        (400., 300.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.host.runner_mut().kernel_mut().set_owner_layout(true);
+    assert_eq!(p.after_commit(), None);
+    p.frame();
+    let port = id(&p, "port");
+    let key = p.host().kernel().node(port).unwrap().key;
+    assert_eq!(p.rect_of(port), Some((0., 230., 400., 100.)));
+    assert!(p.host().kernel().scroll_terms(key).is_some());
+    assert!(p.host.safe_area.scroll_claim(key).is_none());
+    let row = id(&p, "row-30");
+    let _ = p.reveal(row).unwrap();
+    assert_eq!(p.scroll_of(port).1, 1475.);
+}
+
+/// Claims set together settle a pending anchor correction against every scroller's new range: a scroller at 95 of
+/// 100 whose anchored row moves 20 down lands at 115 once its new claim's bottom inset raises its range to 120,
+/// whichever claim is set first.
+#[test]
+fn claims_set_together_settle_a_pending_anchor_correction_against_their_new_ranges() {
+    const TWO: &str = r##"component App
+  view
+    column width=400 height=800
+      scroll testId="a" width=400 height=100 flex-shrink=0
+        box height=300 width=400 flex-shrink=0
+      scroll testId="b" width=400 height=100 flex-shrink=0
+        box testId="above" height=40 width=400 flex-shrink=0
+        box testId="row" height=60 width=400 flex-shrink=0 background-color="#ff0000"
+        box testId="trailing" height=100 width=400 flex-shrink=0
+"##;
+    for a_first in [true, false] {
+        let (mut p, error) = Presenter::boot_with(
+            &crate::test_plan(TWO),
+            (),
+            (400., 800.),
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.frame();
+        let (a, b) = (id(&p, "a"), id(&p, "b"));
+        p.scroll_to(b, (0., 95.)).unwrap();
+        p.publish_scroll();
+        // The box above the row visible at 95 grows by 20 and the trailing one shrinks by 20: the range stays 100, and
+        // a correction of 20 for the row waits
+        let height = |p: &mut Presenter<()>, test_id: &str, points: f32| {
+            let mut patch = exact_kernel::StyleProps::default().with_rows(|rows| {
+                rows.height = exact_kernel::Dimension::Points(points);
+            });
+            patch.mask.set(exact_kernel::StyleId::Height);
+            let view = id(p, test_id);
+            p.host.apply_test_ops(&[exact_kernel::Op::SetStyle {
+                id: view,
+                patch: Box::new(patch),
+            }]);
+        };
+        height(&mut p, "above", 60.);
+        height(&mut p, "trailing", 80.);
+        p.host.layout().unwrap();
+        let claim_a = (a, Some(([0.; 4], [10., 0., 0., 0.])));
+        let claim_b = (b, Some(([0.; 4], [0., 0., 20., 0.])));
+        let claims = match a_first {
+            true => vec![claim_a, claim_b],
+            false => vec![claim_b, claim_a],
+        };
+        assert!(p.set_scroll_claims(claims));
+        assert_eq!(p.scroll_of(b), (0., 115.), "a first: {a_first}");
+    }
+}
+
+/// Under the owner layout, `sync_reach` wires `Kernel::extension` into `SafeArea::set_extension`,
+/// painting the colour-only strip without taking hits, and clears the extension once
+/// `-exact-safe-area-extend` is removed (LLP 1123 D13).
+#[test]
+fn sync_reach_applies_and_clears_box_extension_under_owner_layout() {
+    let source = r##"component App
+  state extending = true
+  action toggle
+    extending = !extending
+  view
+    box testId="root" width="100%" height="100%" background-color="#ffffff" position="relative"
+      box testId="card" position="absolute" left=40 top=40 width=100 height=60 background-color="#ff0000" -exact-safe-area-reach="none" -exact-safe-area-extend=(extending ? "top" : "none") -exact-safe-area-extend-bounds="20 0 0 0"
+      button testId="toggle" press=toggle position="absolute" left=0 top=200 width=60 height=30
+        text "Toggle"
+"##;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        (),
+        (400., 800.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.host.runner_mut().kernel_mut().set_owner_layout(true);
+    assert_eq!(p.after_commit(), None);
+    p.frame();
+    let (root, card) = (id(&p, "root"), id(&p, "card"));
+    let key = p.host().kernel().node(card).unwrap().key;
+    assert_eq!(p.host.safe_area.of(key).2, [20., 0., 0., 0.]);
+    assert_eq!(pixel(&mut p, 80., 28.), RED, "extension strip paints red");
+    assert_eq!(p.hit(80., 28.), Some(root), "extension strip takes no hits");
+    let toggle = id(&p, "toggle");
+    p.tap(toggle).unwrap();
+    p.frame();
+    assert_eq!(p.host.safe_area.of(key).2, [0.; 4], "extension cleared");
+    assert_eq!(pixel(&mut p, 80., 28.), WHITE, "strip gone after clear");
+}
+
+/// Under the owner layout, `sync_reach` withdraws a box's reach when it leaves `reaching_boxes()`
+/// and releases a scroller's claim when its overflow turns visible and it leaves `scrollers()`.
+#[test]
+fn sync_reach_clears_box_reach_and_scroll_claim_when_nodes_leave_sets() {
+    let source = r##"component App
+  state active = true
+  action deactivate
+    active = false
+  view
+    box testId="root" width="100%" height="100%" padding-top=50 background-color="#ffffff"
+      box testId="banner" width="100%" height=60 background-color="#ff0000" -exact-safe-area-reach=(active ? "top" : "none")
+      scroll testId="port" width=300 height=200 overflow=(active ? "scroll" : "visible") -exact-scroll-content-inset="0 0 40 0"
+        box width=300 height=500 background-color="#00ff00"
+      button testId="off" press=deactivate width=60 height=30
+        text "Off"
+"##;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        (),
+        (400., 800.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.host.runner_mut().kernel_mut().set_owner_layout(true);
+    let mut session = exact_kernel::SessionUpdate::default();
+    session.band = [50., 0., 0., 0.];
+    p.host
+        .runner_mut()
+        .kernel_mut()
+        .update_session(session)
+        .unwrap();
+    p.host.layout().unwrap();
+    p.sync_reach();
+    let (banner, port) = (id(&p, "banner"), id(&p, "port"));
+    let (banner_key, port_key) = (
+        p.host().kernel().node(banner).unwrap().key,
+        p.host().kernel().node(port).unwrap().key,
+    );
+    assert_eq!(
+        p.host.safe_area.reach(banner_key),
+        [50., 0., 0., 0.],
+        "banner reaches into the 50pt session band"
+    );
+    assert!(
+        p.host.safe_area.scroll_claim(port_key).is_some(),
+        "scroller claimed while overflow=scroll"
+    );
+    p.tap(id(&p, "off")).unwrap();
+    p.frame();
+    assert_eq!(
+        p.host.safe_area.reach(banner_key),
+        [0.; 4],
+        "reach withdrawn after leaving reaching_boxes"
+    );
+    assert!(
+        p.host.safe_area.scroll_claim(port_key).is_none(),
+        "scroll claim withdrawn after leaving scrollers"
+    );
+}
+
+/// Destroying a reaching node bumps `SafeArea::generation` and reports `sync_reach() == true`
+/// both when another live reaching box remains unchanged and when the last reaching box dies.
+#[test]
+fn sync_reach_prunes_dead_nodes_and_bumps_generation_with_surviving_boxes() {
+    let source = r##"component App
+  view
+    box testId="root" width="100%" height="100%" padding-top=50 background-color="#ffffff"
+      row width="100%" height=60
+        box testId="keep" width=100 height=60 background-color="#ff0000" -exact-safe-area-reach="top"
+        box testId="gone" width=100 height=60 background-color="#0000ff" -exact-safe-area-reach="top"
+"##;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        (),
+        (400., 800.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.host.runner_mut().kernel_mut().set_owner_layout(true);
+    let mut session = exact_kernel::SessionUpdate::default();
+    session.band = [50., 0., 0., 0.];
+    p.host
+        .runner_mut()
+        .kernel_mut()
+        .update_session(session)
+        .unwrap();
+    p.host.layout().unwrap();
+    assert!(p.sync_reach());
+    assert_eq!(p.host.safe_area.reach_keys().count(), 2);
+
+    // Destroy `gone` while `keep` survives unchanged: sync_reach must detect dead eviction & bump generation.
+    let gen_before = p.host.safe_area.generation();
+    let gone = id(&p, "gone");
+    p.host
+        .apply_test_ops(&[exact_kernel::Op::DestroyView { id: gone }]);
+    p.host.layout().unwrap();
+    assert!(
+        p.sync_reach(),
+        "dead box pruned while surviving box stayed unchanged"
+    );
+    assert!(p.host.safe_area.generation() > gen_before);
+    assert_eq!(p.host.safe_area.reach_keys().count(), 1);
+
+    // Destroy the last remaining reaching box: sync_reach still prunes and bumps generation.
+    let gen_before_last = p.host.safe_area.generation();
+    let keep = id(&p, "keep");
+    p.host
+        .apply_test_ops(&[exact_kernel::Op::DestroyView { id: keep }]);
+    p.host.layout().unwrap();
+    assert!(p.sync_reach(), "last dead box pruned");
+    assert!(p.host.safe_area.generation() > gen_before_last);
+    assert_eq!(p.host.safe_area.reach_keys().count(), 0);
 }

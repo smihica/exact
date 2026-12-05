@@ -36,14 +36,15 @@ final class NavigationBootIOSTests: XCTestCase {
         super.tearDown()
     }
 
-    private func fixture(_ key: String, mounted: Bool = true, rotatable: Bool = false, ownsWindow: Bool = true, batchEdit: ((inout Batch) -> Void)? = nil, beforeBoot: (ExactView) -> Void = { _ in }) throws -> ExactSession {
+    private func fixture(_ key: String, mounted: Bool = true, rotatable: Bool = false, ownsWindow: Bool = true, ownerLayout: Bool = false,
+                         batchEdit: ((inout Batch) -> Void)? = nil, beforeBoot: (ExactView) -> Void = { _ in }) throws -> ExactSession {
         let scene = try XCTUnwrap(hostedWindowScene())
         waitFor("the test scene is active") { scene.activationState == .foregroundActive }
         // `deferInitialOwner` makes a launch holder in a portrait scene only, and this window's controller would turn another
         if #available(iOS 26.0, *), scene.effectiveGeometry.interfaceOrientation != .portrait {
             throw XCTSkip("a launch holder is a portrait scene's; an open iPhone Duo's scene is landscape")
         }
-        let session = ExactApp.shared.makeSession(label: "boot-owner-\(UUID().uuidString)")
+        let session = ExactApp.shared.makeSession(label: "boot-owner-\(UUID().uuidString)", ownerLayout: ownerLayout)
         self.session = session
         session.hatchesOwnWindow = ownsWindow
         let view = ExactView(session: session), host = BootWindowController()
@@ -98,6 +99,19 @@ final class NavigationBootIOSTests: XCTestCase {
 
     /// A command arriving during the temporary owner's layout requires the
     /// real owner as soon as the held sync runs.
+    /// Under the owner layout a route's root lies at its content root, its block less the band its host clears (LLP 1123
+    /// D3): the launch holder keeps a route whose block fills the root, as it keeps one whose frame does.
+    func testUnderTheOwnerLayoutTheLaunchHolderKeepsARouteWhoseBlockFillsTheRoot() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "the boot owner needs a visible scene") }
+        let session = try fixture("BARLESS_ROUTE", ownerLayout: true), presenter = session.presenter
+        let holder = try XCTUnwrap(presenter.navigationHost.bootOwner, "the launch holder holds the route")
+        let route = try XCTUnwrap(holder.route?.node), band = session.view?.safeAreaInsets ?? .zero
+        try XCTSkipIf(band == .zero, "no band to clear on this device")
+        XCTAssertLessThan(route.frame.width * route.frame.height, presenter.root.bounds.width * presenter.root.bounds.height,
+                          "the route's root lies at its content root, inside its block")
+        XCTAssertNil(session.firstDrawMs)
+    }
+
     func testACommandDuringBootLayoutInstallsTheNavigationOwner() throws {
         guard hostedWindowScene() != nil else { throw missing("scene", "the boot owner needs a visible scene") }
         let session = try fixture("BARLESS_ROUTE"), presenter = session.presenter
@@ -706,11 +720,12 @@ final class NavigationBootIOSTests: XCTestCase {
         // the transfer while UIKit's scroll animation is already moving.
         session.activatedGeneration = session.generation
         let scroll = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "list" }?.scrollView)
-        var moving = false, finished = false, checked = false
+        var moving = false, finished = false, checked = false, seen: [CGFloat] = []
         scroll.setContentOffset(CGPoint(x: 0, y: 500), animated: true)
         let link = UIUpdateLink(view: session.view!)
         update = link
         link.addAction(to: .afterCADisplayLinkDispatch) { link, _ in
+            if seen.count < 12 { seen.append(scroll.contentOffset.y) }
             guard !checked, scroll.contentOffset.y > 0, scroll.contentOffset.y < 500 else { return }
             moving = true
             let before = scroll.contentOffset, epoch = route.node.pressEpoch
@@ -729,7 +744,9 @@ final class NavigationBootIOSTests: XCTestCase {
         // Hold the post-commit transfer until the scroll has actually moved.
         if let observer = nav.bootOwnerFallback { CFRunLoopObserverInvalidate(observer) }
         nav.bootOwnerFallback = nil
-        waitFor("the scroll in flight crosses the handoff") { checked }
+        waitFor("the scroll in flight crosses the handoff", facts: {
+            "the offsets the update link saw first \(seen), the offset now \(scroll.contentOffset.y), the scroller in a window \(scroll.window != nil), the session's view in one \(session.view?.window != nil)"
+        }) { checked }
         waitFor("the scroll reaches its animated destination") { finished = abs(scroll.contentOffset.y - 500) < 0.01; return finished }
         XCTAssertTrue(moving && finished)
     }

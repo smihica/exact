@@ -98,7 +98,8 @@ test('--format-locale reaches every host, and is left out when unsaid', () => {
 });
 
 test('drive clock warnings compare explicit and default epochs with the actual backend clock', async () => {
-  const {backendClock, backendClockNote, driveNotes} = await import('./agent-test.mjs');
+  const { driveNotes } = await import('./agent-test.mjs');
+  const { backendClock, backendClockNote } = await import('./agent-backend-clock.mjs');
   const epoch = Date.parse('2026-01-01T00:00:00Z');
   expect(backendClockNote(epoch, epoch + 86_400_000, 'http://backend')).toBe(null);
   expect(backendClockNote(epoch, epoch - 86_400_001, 'http://backend')).toContain('differs from the backend clock');
@@ -182,8 +183,8 @@ test('--reader and --headless name the Android carrier as drive flags', () => {
 // argument joins each one it may use, a `--config` for `build.rustflags`, and makes no new one (a game's
 // `-fp-contract=off` is in `build.rustflags`). A run for another target, or for the host, is left alone.
 test('the Android build links its libraries with 16 KB pages, beside the flags Cargo would use', async () => {
-  const { ANDROID_PAGE_SIZE: page, androidCargo } = await import('./cargo-check.mjs');
-  const abi = '-Clink-arg=-lc++abi', config = ['--config', `build.rustflags=["${page}","${abi}"]`];
+  const { ANDROID_PAGE_SIZE: page, ANDROID_RELR: relr, androidCargo } = await import('./cargo-check.mjs');
+  const abi = '-Clink-arg=-lc++abi', config = ['--config', `build.rustflags=["${page}","${relr}","${abi}"]`];
   const run = (env, args = ['build', '-p', 'app', '--target', 'aarch64-linux-android']) => {
     const [, argv, { env: out }] = androidCargo('cargo', args, { env });
     return { argv, flags: Object.fromEntries(['CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS', 'CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS'].filter((k) => out[k] !== undefined).map((k) => [k, out[k]])) };
@@ -191,11 +192,11 @@ test('the Android build links its libraries with 16 KB pages, beside the flags C
   expect(run({})).toEqual({ argv: ['build', '-p', 'app', '--target', 'aarch64-linux-android', ...config], flags: {} });
   expect(run({}, ['rustc', '--target=aarch64-linux-android', '--', '-Cfoo']).argv).toEqual(['rustc', '--target=aarch64-linux-android', ...config, '--', '-Cfoo']);
   expect(run({ CARGO_BUILD_RUSTFLAGS: '--cfg b' }).flags).toEqual({ CARGO_BUILD_RUSTFLAGS: '--cfg b' });
-  expect(run({ RUSTFLAGS: '-Cdebuginfo=1' }).flags).toEqual({ RUSTFLAGS: `-Cdebuginfo=1 ${page} ${abi}` });
-  expect(run({ RUSTFLAGS: '' }).flags).toEqual({ RUSTFLAGS: `${page} ${abi}` });
-  expect(run({ RUSTFLAGS: '-Cdebuginfo=1', CARGO_ENCODED_RUSTFLAGS: '--cfg\x1fa b' }).flags).toEqual({ RUSTFLAGS: '-Cdebuginfo=1', CARGO_ENCODED_RUSTFLAGS: `--cfg\x1fa b\x1f${page}\x1f${abi}` });
-  expect(run({ CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: '-llog' }).flags).toEqual({ CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: `-llog ${page} ${abi}` });
-  expect(run({ RUSTFLAGS: page, CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: `${page} ${abi}` }).flags).toEqual({ RUSTFLAGS: `${page} ${abi}`, CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: `${page} ${abi}` });
+  expect(run({ RUSTFLAGS: '-Cdebuginfo=1' }).flags).toEqual({ RUSTFLAGS: `-Cdebuginfo=1 ${page} ${relr} ${abi}` });
+  expect(run({ RUSTFLAGS: '' }).flags).toEqual({ RUSTFLAGS: `${page} ${relr} ${abi}` });
+  expect(run({ RUSTFLAGS: '-Cdebuginfo=1', CARGO_ENCODED_RUSTFLAGS: '--cfg\x1fa b' }).flags).toEqual({ RUSTFLAGS: '-Cdebuginfo=1', CARGO_ENCODED_RUSTFLAGS: `--cfg\x1fa b\x1f${page}\x1f${relr}\x1f${abi}` });
+  expect(run({ CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: '-llog' }).flags).toEqual({ CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: `-llog ${page} ${relr} ${abi}` });
+  expect(run({ RUSTFLAGS: page, CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: `${page} ${relr} ${abi}` }).flags).toEqual({ RUSTFLAGS: `${page} ${relr} ${abi}`, CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: `${page} ${relr} ${abi}` });
   // The host's own runs (a game's lints) and other targets'.
   for (const args of [['clippy', '-p', 'game', '--lib'], ['build', '--target', 'aarch64-apple-ios']]) {
     const env = { RUSTFLAGS: '-Cdebuginfo=1' };
@@ -501,16 +502,14 @@ test.skipIf(!hasSnapback)('device preflight refuses server skew, stale provenanc
   } finally { server.close(); rmSync(dir, {recursive: true, force: true}); }
 });
 
-test('a store named .locks cannot remove another profile ownership lock', async () => {
+test('a store named .locks cannot remove another profile ownership lock, under a symlinked cache', async () => {
   const { exclusiveWebStore, driveStore } = await import('./agent-launch.mjs');
   const { resolveApp } = await import('./app.mjs');
-  const { mkdtempSync, rmSync } = await import('node:fs');
-  const { tmpdir } = await import('node:os');
-  const { resolve } = await import('node:path');
-  const cache = mkdtempSync(resolve(tmpdir(), 'exact-profile-lock-'));
-  const options = {app: 'caltrain', browser: 'chrome', storage: 'proof', env: {XDG_CACHE_HOME: cache}};
+  const base = mkdtempSync(resolve(tmpdir(), 'exact-profile-lock-')), cache = resolve(base, 'cache');
+  const options = {app: 'caltrain', browser: 'chrome', storage: 'proof', env: {XDG_CACHE_HOME: cache, HOME: cache}};
   let owner, named, competitor;
   try {
+    mkdirSync(resolve(base, 'disk')); symlinkSync(resolve(base, 'disk'), cache, process.platform === 'win32' ? 'junction' : 'dir');
     owner = await exclusiveWebStore(options, async () => ({close: async () => {}}));
     named = await exclusiveWebStore({...options, storage: '.locks'}, async () => {
       rmSync(driveStore(resolveApp(options.app), '.locks', options.env).profile, {recursive: true, force: true});
@@ -522,7 +521,7 @@ test('a store named .locks cannot remove another profile ownership lock', async 
     await expect(attempt).rejects.toThrow('profile lock failed');
     expect(launched).toBe(false);
   } finally {
-    await competitor?.close(); await named?.close(); await owner?.close(); rmSync(cache, {recursive: true, force: true});
+    await competitor?.close(); await named?.close(); await owner?.close(); rmSync(base, {recursive: true, force: true});
   }
 });
 
@@ -1337,7 +1336,7 @@ test('a Linux or Android build is stale when a setting the executable holds has 
   const app={dir,manifest:{env:[name]}}, inlined=value=>JSON.stringify({env:{[name]:{value,source:'environment'}}});
   try {
     // The binary embeds the bytecode its build script baked; the receipt beside it records what that bake inlined.
-    const out=resolve(dir,'target/host-dev/build/envapp-linux-0123/out'), bin=resolve(dir,'target/host-dev/envapp-linux');
+    const out=resolve(dir,'target/host-dev/build/envapp-linux/0123456789abcdef/out'), bin=resolve(dir,'target/host-dev/envapp-linux');
     mkdirSync(out,{recursive:true});
     writeFileSync(resolve(out,'app.hbc'),'');
     writeFileSync(resolve(out,'app.module.json'),inlined('http://a.example'));
@@ -1472,7 +1471,7 @@ test('an Apple build is not stale for a Contract file it did not compile, edited
   const { receiptChanges } = await import('./agent-launch.mjs');
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'exact-contract-sources-')));
   try {
-    const files = ['app.contract', 'parts/row.contract', 'draft.contract', 'watch.contract', 'modules/apple/view.contract'];
+    const files = ['app.contract', 'parts/row.contract', 'draft.contract', 'watch.contract', 'parts/watch-row.contract', 'modules/apple/view.contract'];
     writeFileSync(join(dir, 'app.json'), '{"watch":{"source":"watch.contract"}}');
     for (const name of files) { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), ''); }
     const receipt = join(dir, 'receipt.json'), started = new Date(Date.now() - 60_000), edited = new Date(Date.now() - 30_000);
@@ -1483,6 +1482,10 @@ test('an Apple build is not stale for a Contract file it did not compile, edited
       return receiptChanges(receipt, app).map(path => path.slice(dir.length + 1)).filter(name => name.endsWith('.contract')).sort();
     };
     expect(changed({ contractSources: [join(dir, 'app.contract'), join(dir, 'parts/row.contract')] })).toEqual(['app.contract', 'modules/apple/view.contract', 'parts/row.contract', 'watch.contract']);
+    expect(changed({
+      contractSources: [join(dir, 'app.contract'), join(dir, 'parts/row.contract')],
+      watchContractSources: [join(dir, 'watch.contract'), join(dir, 'parts/watch-row.contract')],
+    })).toEqual(['app.contract', 'modules/apple/view.contract', 'parts/row.contract', 'parts/watch-row.contract', 'watch.contract']);
     // A receipt that does not list them keeps every one.
     expect(changed({})).toEqual([...files].sort());
   } finally { rmSync(dir, { recursive: true, force: true }); }

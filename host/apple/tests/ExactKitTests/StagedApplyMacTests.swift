@@ -137,7 +137,7 @@ final class StagedApplyMacTests: XCTestCase {
         XCTAssertFalse(row.acceptsFirstResponder, "Tab cannot reach it")
         XCTAssertFalse(row.isAccessibilityElement())
         let live = try XCTUnwrap(p.views[9001])
-        XCTAssertEqual(live.accessibleText, "old", "its parent's name reads the old words only")
+        XCTAssertEqual(live.spokenContent, "old", "its parent's name reads the old words only")
         XCTAssertEqual(plan.afterReveal.count, 1, "the hatch's build waits with the stage")
         p.apply(wireBatch([["op": "present", "id": 9005, "property": "opacity", "x": 0.5, "y": 0.0, "w": 0.0, "h": 0.0]]))
         XCTAssertEqual(plan.afterReveal.count, 1, "a batch that passes leaves it waiting")
@@ -157,9 +157,23 @@ final class StagedApplyMacTests: XCTestCase {
         XCTAssertEqual(p.views[9004]?.props["title"], "new")
         XCTAssertFalse(row.held)
         XCTAssertTrue(row.acceptsFirstResponder)
-        XCTAssertTrue(live.accessibleText.hasPrefix("row 0 row 1"))
-        XCTAssertFalse(live.accessibleText.contains("old"), "the old words, still in the window until taken down, name nothing")
+        XCTAssertTrue(live.spokenContent.hasPrefix("row 0 row 1"))
+        XCTAssertFalse(live.spokenContent.contains("old"), "the old words, still in the window until taken down, name nothing")
         XCTAssertTrue(plan.afterReveal.isEmpty && p.afterBatchWork.isEmpty, "the hatch's build ran with the reveal")
+    }
+
+    /// A prepared view knows the node it mounted under (`inKeptRow` asks),
+    /// whether it was built under a live parent or attached under a large one.
+    func testAPreparedViewKnowsTheNodeItMountedUnder() throws {
+        let p = Presenter()
+        show(p.viewport)
+        p.apply(wireBatch(tree))
+        let plan = try XCTUnwrap(p.stagePlan(replacement()))
+        XCTAssertTrue(plan.large.contains(9100))
+        while !plan.preparedAll { p.prepare(plan, until: .infinity) }
+        let top = try XCTUnwrap(plan.made[9100])
+        XCTAssertTrue(top.mountParent === p.views[9001], "built under a live parent")
+        XCTAssertTrue(plan.made[9200]?.mountParent === top, "attached under a large one")
     }
 
     func testABatchLeavesAStagedOneAloneOnlyWhereItTouchesNothingThatOneTouches() throws {
@@ -284,6 +298,21 @@ final class StagedApplyMacTests: XCTestCase {
         show(session.presenter.viewport)
         session.apply(wireBatch(tree))
         return session
+    }
+
+    /// No agent read meets a view a reveal took down (`Teardown`): under the agent's clock it leaves with the
+    /// reveal, and a carrier's request to a live run lands the stage and then removes it (`drainAll`).
+    func testWhatARevealTookDownIsGoneBeforeAnAgentReads() throws {
+        for clockHeld in [true, false] {
+            let session = try session("staged-teardown")
+            defer { session.destroy() }
+            let old = try XCTUnwrap(session.presenter.views[9002])
+            if clockHeld { session.clock = 0 }
+            session.apply(replacement())
+            XCTAssertEqual(session.stage == nil, clockHeld, "only a live run prepares over frames")
+            if !clockHeld { ExactSession.drainAll() }
+            XCTAssertTrue(old.held && old.superview == nil, "the reveal retired it and it has left the window")
+        }
     }
 
     private func publishReply(_ reply: Batch, to session: ExactSession) {

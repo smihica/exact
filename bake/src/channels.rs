@@ -242,6 +242,7 @@ mod tests {
             embedded: Value::Null,
             reach: Value::Null,
             painter: None,
+            window_controls_overlay: false,
             game: false,
             host_work: false,
         }
@@ -393,6 +394,33 @@ mod tests {
         let declared = manifest(json!([{ "id": "urgent", "name": "channel.urgent" }]));
         let error = derive(&dir.0, &declared, &mut compat(GRANT)).unwrap_err();
         assert_eq!(error.lines().count(), 1, "{error}");
+        assert!(
+            error.starts_with(
+                "android-channel-undeclared: a post names android.channelId=\"urgnet\""
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_undeclared_literal_channel_in_an_imported_script_is_refused() {
+        let dir = app(&[("en", EN)]);
+        let source = r#"post.android.channelId = "urgnet";"#;
+        let manifest = json!({});
+        let channels = || derive(&dir.0, &manifest, &mut compat(GRANT));
+        let entry = dir.0.join("app.ts");
+        std::fs::write(&entry, "export {};").unwrap();
+        std::fs::create_dir(dir.0.join("dist")).unwrap();
+        for path in ["unused.ts", "dist/app.js"] {
+            let file = dir.0.join(path);
+            std::fs::write(&file, source).unwrap();
+            channels().unwrap_or_else(|e| panic!("{path}: {e}"));
+            std::fs::remove_file(file).unwrap();
+        }
+
+        std::fs::write(dir.0.join("notify.mjs"), source).unwrap();
+        std::fs::write(entry, "import './notify.mjs';").unwrap();
+        let error = channels().unwrap_err();
         assert!(
             error.starts_with(
                 "android-channel-undeclared: a post names android.channelId=\"urgnet\""

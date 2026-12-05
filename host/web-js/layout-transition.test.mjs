@@ -5,7 +5,7 @@
 import { test as bunTest, expect } from 'bun:test';
 import { EXE } from '../../scripts/paths.mjs';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
@@ -894,6 +894,43 @@ test('a resizing box\'s stand-in paints at its translate, resolved in the box\'s
   } finally { await app.close(); }
 }, 30000);
 
+// The JS target's agent reads presence through the module's `observation`, by its own view ids: a resizing box at its
+// stand-in's shown box, and the stand-in as no view (the shared native timeline, `host/web/parity.mjs --presence`)
+test('a build with only a layout transition has no shared chunk, and the agent reads its resizing box at its stand-in and the stand-in as no view', async () => {
+  const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/presence-agent-'));
+  const dist = resolve(dir, 'dist');
+  let server;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Presence Agent', app: { id: 'test.presence-agent', name: 'Presence Agent' }, host: { web: {} } }));
+    writeFileSync(resolve(dir, 'app.contract'), `component PresenceAgent
+  state wide = false
+  action grow
+    wide = not wide
+  view
+    column
+      button press=grow testId="grow"
+        text "Grow"
+      column testId="card" width=(wide ? 180 : 100) height=40 background-color="red" -exact-layout-transition="1000ms linear"
+`);
+    const build = spawnSync(process.execPath, ['host/web-js/build.mjs', 'presence-agent', '--out', dist, '--render', 'none'], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8',
+    });
+    expect(build.status, build.stdout + build.stderr).toBe(0);
+    // shared.js runs commits in a view transition, which a layout transition alone never asks for (pieces.js `useShared`).
+    expect(readdirSync(dist).flatMap(file => /^(presence-glue|shared)-/.exec(file)?.[1] ?? [])).toEqual(['presence-glue']);
+    server = createServer((req, res) => serveBuildTree(dist, req, res));
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const s = await open({ host: 'web', url: `http://127.0.0.1:${server.address().port}/` });
+    try {
+      const card = (await s.tree()).nodes.find(n => n.props.testId === 'card').id;
+      await s.tap('grow');
+      await s.clock('+500');
+      const seen = (await s.state()).presence.map(({ id, w }) => [id, Math.round(w)]);
+      expect(seen).toEqual([[card, 140]]);
+    } finally { await s.close(); }
+  } finally { server?.close(); rmSync(dir, { recursive: true, force: true }); }
+}, 60000);
+
 test('a resized box accepts presses after its spring ends on either clock', async () => {
   const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/clip-repro-'));
   const dist = resolve(dir, 'dist');
@@ -996,6 +1033,55 @@ component App
     await app.page.evaluate(() => { exact.fold.prefer({ cols: 2, rows: 1, gap: 20 }); dispatchEvent(new Event('exact-fold')); });
     await app.page.waitForFunction(expected => document.querySelector('[data-testid="second"]').offsetTop === expected, wide);
     expect(await moving()).toBe(true);
+  } finally { await app.close(); }
+}, 30000);
+
+// LLP 1063 D6: a resize takes new boxes without animating in an app that reads no viewport fact too, which commits
+// nothing in answer to it (the JS target's presence, as the wasm host's resize batch does)
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a resize ends the moves under way of an app that reads no viewport fact`, async () => {
+  const app = await exitApp(engine, `component App
+  state shown = true
+  action drop
+    shown = not shown
+  view
+    column
+      button "Drop" press=drop testId="drop"
+      if shown
+        text "First" height=40
+      text "Second" testId="second" height=40 -exact-layout-transition="10s linear"
+`, { viewport: { width: 800, height: 600 } });
+  try {
+    const second = app.page.getByTestId('second');
+    const moving = () => second.evaluate(el => el.getAnimations().some(a => a.id === 'exact-layout-move'));
+    await app.page.getByTestId('drop').click();
+    expect(await moving()).toBe(true);
+    await app.page.setViewportSize({ width: 700, height: 600 });
+    await app.page.waitForFunction(() => innerWidth === 700);
+    await app.page.evaluate(() => new Promise(requestAnimationFrame));
+    expect(await second.evaluate(el => el.getAnimations().length)).toBe(0);
+  } finally { await app.close(); }
+}, 30000);
+
+// What an agent reads of a resizing box (presence-glue.js `observation`, which both web hosts' agents read): its
+// stand-in's shown box, and no view for the stand-in, which is marked leaving to be inert, whatever ids the host gives
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: an agent reads a resizing box at its stand-in and the stand-in as no view`, async () => {
+  const app = await exitApp(engine, `component App
+  state wide = false
+  action grow
+    wide = not wide
+  view
+    column
+      button "Grow" press=grow testId="grow"
+      column testId="card" width=(wide ? 180 : 100) height=40 background-color="red" -exact-layout-transition="1000ms linear"
+`);
+  try {
+    await app.page.getByTestId('grow').click();
+    const seen = await app.page.evaluate(() => {
+      // (Every animation, as the agent's clock seeks them: the stand-in's size plays on its margins)
+      for (const a of document.getAnimations()) { a.pause(); a.currentTime = 500; }
+      return globalThis.exact.presenceLive.observation(el => el.dataset.testid ?? 'unnamed').map(({ id, w }) => [id, Math.round(w)]);
+    });
+    expect(seen).toEqual([['card', 140]]);
   } finally { await app.close(); }
 }, 30000);
 
@@ -1148,15 +1234,16 @@ test('text selection scopes release removed nodes and the document listener has 
   try {
     browser = await suiteBrowser(); const page = await browser.newPage(); await page.goto(server.url.href);
     const result = await page.evaluate(async () => {
-      globalThis.__exactRender = true;
       const listeners = new Set(), add = document.addEventListener.bind(document), remove = document.removeEventListener.bind(document);
       document.addEventListener = (name, fn, ...rest) => { if (name === 'selectionchange') listeners.add(fn); add(name, fn, ...rest); };
       document.removeEventListener = (name, fn, ...rest) => { if (name === 'selectionchange') listeners.delete(fn); remove(name, fn, ...rest); };
-      const rt = await import('/rt.js'), nav = await import('/web/navigation/selection.js');
+      const rt = await import('/rt.js'), nav = await import('/navigation/selection.js');
       const root = document.getElementById('exact-root');
+      let registered = 0;
       for (let i = 0; i < 100; i++) {
         const node = document.createElement('p'); node.textContent = 'row ' + i; root.append(node);
         const scope = rt.scope(() => rt.onSelectionChange(node, 'selectionchange', () => {}, () => {}));
+        if (nav.selectedTexts.size === 1 && listeners.size === 1) registered++;
         node.remove(); rt.end(scope);
       }
       const retired = nav.selectedTexts.size, idle = listeners.size;
@@ -1166,8 +1253,55 @@ test('text selection scopes release removed nodes and the document listener has 
       const range = document.createRange(); range.selectNodeContents(node); getSelection().removeAllRanges(); getSelection().addRange(range);
       document.dispatchEvent(new Event('selectionchange'));
       const active = listeners.size; stop(); stop(); node.remove();
-      return { retired, idle, heard, active, remaining: nav.selectedTexts.size, listeners: listeners.size };
+      return { registered, retired, idle, heard, active, remaining: nav.selectedTexts.size, listeners: listeners.size };
     });
-    expect(result).toEqual({ retired: 0, idle: 0, heard: 1, active: 1, remaining: 0, listeners: 0 });
+    expect(result).toEqual({ registered: 100, retired: 0, idle: 0, heard: 1, active: 1, remaining: 0, listeners: 0 });
+  } finally { await browser?.close(); server.stop(true); }
+}, 30000);
+
+// A box fixed to the window stays where it is when a commit scrolls the page, so its layout transition plays nothing:
+// one inside a box whose `will-change` names a property that contains nothing (`transform-origin`), and one the
+// commit makes absolute at the place it had, whose two measures are in different points (presence-glue.js `shift`),
+// also while the commit scrolls the page. One whose containing block is a box the page scrolls, the root element under
+// a transform or a parent whose `will-change` names `transform-style`, moves with the page and plays nothing either.
+// Measuring reads no window scroll offset (#2647).
+test('a commit that scrolls the page, or makes a fixed box absolute where it was, moves no box fixed to the window', async () => {
+  const root = resolve(import.meta.dir, '../..');
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+    const path = new URL(request.url).pathname;
+    return path.endsWith('.js') ? new Response(Bun.file(resolve(root, path.slice(1))), { headers: { 'content-type': 'text/javascript' } })
+      : new Response('<!doctype html><meta charset="utf-8"><body style="margin:0">', { headers: { 'content-type': 'text/html' } });
+  } });
+  let browser;
+  try {
+    browser = await suiteBrowser(); const page = await browser.newPage(); await page.goto(server.url.href);
+    const results = await page.evaluate(async () => {
+      globalThis.exact = {};
+      await import('/host/web/presence-glue.js');
+      const out = {};
+      let reads = 0;
+      for (const name of ['scrollX', 'scrollY', 'pageXOffset', 'pageYOffset']) {
+        const own = Object.getOwnPropertyDescriptor(window, name);
+        Object.defineProperty(window, name, { ...own, get() { reads++; return own.get.call(this); } });
+      }
+      for (const kind of ['scrolled', 'will-change: transform-origin', 'made absolute', 'made absolute as it scrolls', 'root transformed', 'will-change: transform-style']) {
+        document.body.innerHTML = '<main style="position:relative;height:3000px"><div id="parent"><div id="box" style="position:fixed;top:100px;width:100px;height:50px;--exact-layout-transition:2000 0 linear"></div></div></main>';
+        const main = document.querySelector('main'), box = document.getElementById('box');
+        if (kind === 'will-change: transform-origin') box.parentElement.style.willChange = 'transform-origin';
+        if (kind === 'will-change: transform-style') box.parentElement.style.willChange = 'transform-style';
+        document.documentElement.style.transform = kind === 'root transformed' ? 'translateZ(0)' : '';
+        scrollTo(0, 500);
+        const live = exact.presence(main), views = new Map([['box', box]]), batch = { still: false, ops: [{ op: 'style', id: 'box' }] };
+        reads = 0;
+        live.before(batch, views);
+        if (kind === 'made absolute') Object.assign(box.style, { position: 'absolute', top: '600px' });
+        else if (kind === 'made absolute as it scrolls') { Object.assign(box.style, { position: 'absolute', top: '400px' }); scrollTo(0, 300); }
+        else scrollTo(0, 300);
+        live.after(batch, views);
+        out[kind] = [box.getBoundingClientRect().y, box.getAnimations().length, reads];
+      }
+      return out;
+    });
+    expect(results).toEqual({ scrolled: [100, 0, 0], 'will-change: transform-origin': [100, 0, 0], 'made absolute': [100, 0, 0], 'made absolute as it scrolls': [100, 0, 0], 'root transformed': [-200, 0, 0], 'will-change: transform-style': [-200, 0, 0] });
   } finally { await browser?.close(); server.stop(true); }
 }, 30000);

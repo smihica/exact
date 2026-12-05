@@ -1,6 +1,6 @@
 // A drive's session (scripts/agent.mjs `open`): one carrier opened on a host, and the operations a drive performs
 // on it — reads, the clock, screenshots; its input is agent-input.mjs's.
-import { webPort, launchFacts, bakedPlans, launchEnvironment } from './agent-launch.mjs';
+import { webPort, launchFacts, bakedPlans, launchEnvironment, linuxPlanBinary } from './agent-launch.mjs';
 import {
   sourceMapReaders,
   identifyResources,
@@ -38,7 +38,7 @@ import { appShareTarget, driverShare, webShareLocation } from './share-target.mj
 import { attachedClock, heldClock, inFlightNote, untilClock } from './agent-held.mjs';
 import { film } from './agent-film.mjs';
 import { developmentLaunchEnvironment } from '../host/apple/devices.mjs';
-import { bakeOutput, executableName, linuxBinary, resolveApp, webDist as defaultWebDist } from './app.mjs';
+import { bakeOutput, executableName, resolveApp, webDist as defaultWebDist } from './app.mjs';
 import { androidBinary } from './agent-android.mjs';
 import { VIEWPORT, openWeb } from './agent-web.mjs';
 import { openIOS, simulatorOrientation } from './agent-ios.mjs';
@@ -47,6 +47,23 @@ const CLOCK_STEP_MS = 1000,
   CLOCK_BUDGET_MS = 3000,
   CLOCK_SPAN_MS = 600_000,
   REAL_STEP_MS = 50;
+/** Scope `reply.nonFinite` after deleting top-level field `dropped`, omitting it when nothing kept was replaced. */
+function scopeNonFinite(reply, dropped) {
+  const nf = reply?.nonFinite;
+  if (!nf || !Array.isArray(nf.paths)) return;
+  const kept = nf.paths.filter(p => Array.isArray(p) && p[0] !== dropped);
+  let more = Number.isInteger(nf.more) && nf.more > 0 ? nf.more : 0;
+  let counts;
+  if (nf.counts && typeof nf.counts === 'object' && !Array.isArray(nf.counts)) {
+    counts = Object.fromEntries(
+      Object.entries(nf.counts).filter(([k, n]) => k !== dropped && Number.isInteger(n) && n > 0),
+    );
+    more = Math.max(0, Object.values(counts).reduce((a, b) => a + b, 0) - kept.length);
+  }
+  if (!kept.length && more === 0) delete reply.nonFinite;
+  else reply.nonFinite = { ...nf, paths: kept, more, ...(counts ? { counts } : {}) };
+}
+
 /** The next step of a split clock: aimed at CLOCK_BUDGET_MS of wall clock from the last step's cost, growing at most
  * 4x and never past CLOCK_SPAN_MS of world time. */
 export const clockSpan = (span, elapsedMs) =>
@@ -100,6 +117,7 @@ export async function open({
   formatLocale,
   timeZone,
   epoch,
+  platform,
   failFetch,
   substitutes,
   restoreSubstitutes,
@@ -113,7 +131,7 @@ export async function open({
   browser ??= 'chrome';
   if (!['chrome', 'firefox', 'webkit'].includes(browser))
     throw new Error(`browser: chrome, firefox or webkit, not ${browser}`);
-  const facts = launchFacts({ seed, locale, formatLocale, timeZone, epoch, failFetch, substitutes, restoreSubstitutes, env });
+  const facts = launchFacts({ seed, locale, formatLocale, timeZone, epoch, platform, failFetch, substitutes, restoreSubstitutes, env });
   env = { ...env, ...launchEnvironment(facts, host) };
   if (world && !['web', 'mac', 'macos', 'ios', 'linux', 'windows'].includes(host))
     throw new Error(`world restore unavailable on this host yet: ${host}`);
@@ -188,7 +206,7 @@ export async function open({
   }
   // @ref LLP 1133.024 D9 — a cold share: the web's location, or the native host's claim before its boot.
   if (url?.startsWith('share:')) {
-    const target = appShareTarget(app),
+    const target = appShareTarget(app, host),
       share = driverShare(url, process.cwd());
     if (host === 'web') url = webShareLocation(target, share);
     else {
@@ -256,21 +274,68 @@ export async function open({
         ? (process.env.EXACT_WINDOWS_BIN ?? resolve(process.env.EXACT_WINDOWS_OUTPUT ?? resolve(a.dir, 'dist-windows'), `${executableName(a)}.exe`))
         : host === 'android'
           ? (process.env.EXACT_ANDROID_BIN ?? androidBinary(a, undefined, reader))
-          : (process.env.EXACT_LINUX_BIN ?? linuxBinary(a));
+          : linuxPlanBinary(a);
     return bakedPlans(bin, bakeOutput(a));
   };
   const sourceMaps = sourceMapReaders(mapLocator ? [mapLocator] : carrier.host !== 'web' ? baked() : []);
+  // Each session's journal cursors, by label, while the drive reads another (`use`).
+  const journals = new Map();
   const s = {
     carrier,
     launchFacts: facts,
     host: carrier.host,
-    /** The sample host's sessions by label, and which one the next request goes to (`s.session = "b"`). */
+    /** The labels a sample host announced at launch. */
     sessions: carrier.sessions ?? null,
+    /** The label of the session requests go to: the one `use` chose, else the host's first (`main`, a sample host's
+     * first pane, an attached window's). */
     get session() {
-      return carrier.state?.session ?? null;
+      return carrier.state?.session ?? carrier.attached?.session ?? carrier.sessions?.[0] ?? 'main';
     },
-    set session(label) {
-      if (carrier.state) carrier.state.session = label;
+    /** `session <label>`: every later request goes to the session `label` names, a Mac window's name (`main`, a
+     * link's `target`, `window-<n>`) or a sample host's pane. The host is asked first, so an unknown label is refused
+     * naming the labels it has. The driver's clock and journal cursors follow the session. */
+    async use(label) {
+      if (typeof label !== 'string' || !label)
+        throw new MalformedOperation("session <label>: one label, a window's name (main, settings) or window-<n>");
+      if (carrier.attached)
+        throw new Error(`session ${label}: this connection reads the window the person approved, and no other`);
+      if (carrier.host === 'web')
+        throw new Error(`session ${label}: a web drive reads one tab and does not follow the tab a target= link opens`);
+      const holding = s.contact ? 'a contact is down: tap up or tap cancel first'
+        : s.held ? `a drag's finger is down (${s.held}): let the drag end first`
+        : carrier.holding?.();
+      if (holding) throw new Error(`session ${label}: ${holding}`);
+      const routes = ['macos', 'host', 'ios', 'host-ios'].includes(carrier.host);
+      if (!routes && label !== 'main')
+        throw new Error(`session ${label}: the ${carrier.host} host has one window, main`);
+      const r = await carrier.ask({ op: 'tags' }, routes ? label : undefined);
+      if (r?.error) {
+        const kind = ['host', 'host-ios'].includes(carrier.host) ? 'session' : 'window', labels = r.sessions ?? s.sessions;
+        throw Object.assign(new Error(/^no session\b/.test(r.error)
+          ? `session ${label}: no ${kind} has that label${labels?.length ? `; this app's ${kind}s are ${labels.join(', ')}` : ''}`
+          : r.error.startsWith(`session ${label}:`) ? r.error : `session ${label}: ${r.error}`), { reply: r });
+      }
+      journals.set(s.session, { logCursor: s.logCursor, logGeneration: s.logGeneration, storagePeek: s.storagePeek });
+      if (routes) carrier.state.session = label;
+      Object.assign(s, journals.get(label) ?? { logCursor: 0, logGeneration: undefined, storagePeek: undefined });
+      s.pendingRequests = [];
+      if (Number.isFinite(r.clock)) s.now = r.clock;
+      return { session: label, ...r };
+    },
+    /** `f(label)` in each session of `labels` in turn, and the drive back in the one it was in. A session whose
+     * window has closed is passed over; any other refusal of a switch is the caller's to hear. The results, concatenated. */
+    async across(labels, f) {
+      const home = s.session, out = [];
+      const gone = (e) => { if (!/^no session\b/.test(e?.reply?.error ?? '')) throw e; return false; };
+      try {
+        for (const label of labels) {
+          if (label !== s.session && !(await s.use(label).then(() => true, gone))) continue;
+          out.push(...(await f(label)));
+        }
+      } finally {
+        if (s.session !== home) await s.use(home).catch(gone);
+      }
+      return out;
     },
     /** Milliseconds from launch to the first frame. */
     boot: carrier.boot,
@@ -288,7 +353,11 @@ export async function open({
         throw new MalformedOperation(
           `op: the wire's ${req.op} addresses a view by \`id\`, not \`target\`; s.${req.op}(${JSON.stringify(req.target)}, …) finds a target and delivers the input as a person would`,
         );
-      const r = await operationReply(carrier, req);
+      const r = await operationReply(carrier, req).catch(e => {
+        // A refused advance stopped at the clock its reply names (LLP 1012 §2): a later `clock +N` counts from there.
+        if (req.op === 'clock' && Number.isFinite(e.reply?.clock)) s.now = Math.max(s.now, e.reply.clock);
+        throw e;
+      });
       if (req.op === 'tree') s.pendingRequests = r.pending ?? [];
       // A web page's own tap or type acts only for an iframe guest, history, a list's row or a control's value:
       // the carrier's browser input is the rest, which only the methods reach.
@@ -494,6 +563,7 @@ export async function open({
         if (reply.node) sourceMaps.attach(reply.node);
         withRegions(reply.env);
         delete reply.nodes;
+        scopeNonFinite(reply, 'nodes');
         // the answer is the target (its box: node.space.viewport); every view's box beside it let an assertion over
         // `nodes` pass whatever the target was (Depot)
         return reply;
@@ -600,6 +670,7 @@ export async function open({
       // fired.
       if (spec === 'data') {
         const r = await s.op({ op: 'clock', data: true });
+        if (Number.isFinite(r.clock)) s.now = Math.max(s.now, r.clock);
         if (r.settled === false)
           r.diagnostic =
             r.reason === 'data'
@@ -862,6 +933,7 @@ export async function open({
       // The input closed the window (the app's `close()`, or `close`'s button): no session is left to land in.
       if (r.closed) return r;
       const l = await carrier.ask({ op: 'clock', land: true });
+      if (Number.isFinite(l.clock)) s.now = Math.max(s.now, l.clock);
       // delivered: not `error`, so neither an agent nor a test sends it again as if refused
       if (l.error) return { ...r, landError: l.error };
       // A sheet the input (or its answer's `then`) opened or closed still moving past the iOS host's bound.
@@ -897,6 +969,7 @@ export async function open({
     async tagged(r) {
       if (r == null || r.generation != null) return r;
       const tags = await s.op({ op: 'tags' });
+      if (Number.isFinite(tags.clock)) s.now = Math.max(s.now, tags.clock);
       for (const key of Object.keys(tags)) if (r[key] === undefined) r[key] = tags[key];
       return r;
     },
@@ -913,6 +986,17 @@ export async function open({
       if (s.held) throw new Error(`a drag's finger is down (${s.held}): only reads and the clock until it lifts`);
       return carrier.fold(degrees, angle => s.landed({ degrees: angle, carrier: host }));
     },
+    async keyboardHeight(points) {
+      if (s.held) throw new Error(`a drag's finger is down (${s.held}): only reads and the clock until it lifts`);
+      if (points === null || points === 'clear') return s.landed(await s.op({ op: 'keyboard', clear: true }));
+      if (typeof points !== 'number' || !Number.isFinite(points) || points < 0)
+        throw new MalformedOperation('keyboard height takes a finite number of logical points from 0 up, or clear');
+      return s.landed(await s.op({ op: 'keyboard', height: points }));
+    },
+    async awaitKeyboard(overlap) {
+      if (s.held) throw new Error(`a drag's finger is down (${s.held}): only reads and the clock until it lifts`);
+      return s.landed(await s.op({ op: 'keyboard', await: overlap ? 'overlap' : 'no-overlap' }));
+    },
     background(ms) {
       if (!Number.isInteger(ms) || ms < 0 || ms > 2147483647) throw new MalformedOperation('background takes a whole number of milliseconds from 0 through 2147483647');
       if (!carrier.background) throw new Error('background needs the iOS simulator or a connected iPhone');
@@ -926,7 +1010,7 @@ export async function open({
   if (attach !== undefined) {
     const refuse = (op, why) => async () => { throw new Error(`${op}: ${why}`); };
     const withheld = (op) => refuse(op, carrier.host === 'web' ? 'unsupported: an attached tab is read, not driven' : 'unsupported: an attached session\'s input is a plain tap, a text entry and a declared tool\'s call, once the person allows it');
-    for (const [method, op] of [['pointer', 'tap'], ['prefer', 'prefer'], ['resize', 'resize'], ['closeWindow', 'close'], ['back', 'back'], ['background', 'background']]) s[method] = withheld(op);
+    for (const [method, op] of [['pointer', 'tap'], ['prefer', 'prefer'], ['resize', 'resize'], ['closeWindow', 'close'], ['back', 'back'], ['background', 'background'], ['keyboardHeight', 'keyboard'], ['awaitKeyboard', 'await']]) s[method] = withheld(op);
     Object.assign(s, carrier.input);
     s.clock = (spec = 'settle') => attachedClock(s, spec);
     s.film = refuse('screenshot', 'film of an attached app is not built yet: it would sample the wall clock (LLP 1012.000 D3)');

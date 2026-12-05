@@ -194,6 +194,7 @@ impl Module {
                 inst.dirty = false;
                 #[cfg(exact_android_draw_trace)]
                 inst.draw_trace.empty();
+                inst.drain();
                 return Some(inst.wake.is_woken());
             }
             if had_wake {
@@ -441,11 +442,8 @@ impl Module {
             .then(|| ring.target())
             .flatten();
         let format = ring.format;
-        let Some((slot, view)) = target else {
-            inst.surface.advance(frame, &gpu.device, &gpu.queue);
-            return Some(true);
-        };
-        inst.surface.prepare_assets(&gpu.device, &gpu.queue, format);
+        // `advance` brings the surface up to this frame, so it carries the
+        // module's clock and period as a rendered frame does.
         let frame = Frame {
             seekable: self.seekable,
             period_ms: self.period_ms,
@@ -454,6 +452,11 @@ impl Module {
             headroom: 1.0,
             ..*frame
         };
+        let Some((slot, view)) = target else {
+            inst.surface.advance(&frame, &gpu.device, &gpu.queue);
+            return Some(true);
+        };
+        inst.surface.prepare_assets(&gpu.device, &gpu.queue, format);
         let mut recording = Recording::begin(&gpu.device);
         #[cfg(exact_android_draw_trace)]
         let reasons = inst.trace_draw_begin(id, &frame);
@@ -531,7 +534,7 @@ impl Module {
         // of their current picture (`presented`). A frame in a buffer is
         // presented when the reader is handed it (`Module::buffer`), once the
         // GPU has finished it, not here.
-        let mut first: Vec<(u32, First)> = open
+        let first: Vec<(u32, First)> = open
             .canvases
             .iter()
             .filter(|c| c.complete && (c.texture.is_some() || c.buffer.is_some_and(|(_, p)| p)))
@@ -557,6 +560,8 @@ impl Module {
         let submit = |commands: Vec<wgpu::CommandBuffer>| {
             crate::performance::time(!timed.is_empty(), || gpu.queue.submit(commands)).1
         };
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        let mut first = first;
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let (rode, submit_ms, metal_gate) = {
             let ride = !commands.is_empty()
@@ -1253,7 +1258,11 @@ mod scene_tests {
         assert_eq!(m.render(id, &frame), Some(false));
         let (size, bytes) = m.sampled_frame(id).expect("the presented pixels");
         assert_eq!(&size[..2], [8, 8]);
-        assert!(bytes.chunks_exact(4).all(|p| p == [0, 255, 0, 255]));
+        assert!(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 255, 0, 255]));
         assert!(m.flush());
         assert!(m.sync());
         assert_eq!(m.take_error(), "");
@@ -1273,12 +1282,118 @@ mod scene_tests {
         let expected = [0x3e00u16, 0xb400, 0x3600, 0x3c00]
             .map(u16::to_le_bytes)
             .concat();
-        assert!(bytes.chunks_exact(8).all(|p| p == expected));
+        assert!(bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .all(|p| p.as_slice() == expected));
 
         m.instances.get_mut(&id).unwrap().surface = Box::new(Layer(true));
         assert_eq!(m.render_readback(id, &frame, None), Some(false));
         assert_eq!(m.sampled_frame(id), Some(([1, 1, 0], vec![0; 4])));
         drop(m);
         drop(layer);
+    }
+
+    #[test]
+    fn empty_surface_drains_published_and_messages_after_wake() {
+        use std::sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc, Mutex,
+        };
+        let Some(gpu) = fixture::device_or_skip(fixture::device()) else {
+            return;
+        };
+        struct EmptyWake {
+            ticks: Arc<AtomicU64>,
+            seen: Option<u64>,
+            pending: Arc<Mutex<Vec<String>>>,
+            waker: Arc<Mutex<Option<crate::SurfaceWaker>>>,
+        }
+        impl Surface for EmptyWake {
+            fn set_waker(&mut self, waker: crate::SurfaceWaker) {
+                *self.waker.lock().unwrap() = Some(waker);
+            }
+            fn bind(&mut self, _: &[Value], _: Option<f64>) -> Result<(), SurfaceError> {
+                Ok(())
+            }
+            fn is_empty(&self) -> bool {
+                true
+            }
+            fn published(&mut self) -> Option<String> {
+                let n = self.ticks.load(Ordering::SeqCst);
+                (self.seen != Some(n)).then(|| {
+                    self.seen = Some(n);
+                    format!("{{\"n\":{n}}}")
+                })
+            }
+            fn messages(&mut self) -> Vec<String> {
+                std::mem::take(&mut *self.pending.lock().unwrap())
+            }
+            fn render(
+                &mut self,
+                _: &Frame,
+                _: &wgpu::Device,
+                _: &wgpu::Queue,
+                _: &mut wgpu::CommandEncoder,
+                _: &wgpu::TextureView,
+                _: wgpu::TextureFormat,
+            ) -> bool {
+                unreachable!("an empty surface does not render")
+            }
+        }
+        static REGISTRY: crate::Registry = crate::Registry {
+            surfaces: &[],
+            shaders: &[],
+        };
+        let ticks = Arc::new(AtomicU64::new(0));
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let waker_slot = Arc::new(Mutex::new(None));
+        let (wake, waker) = crate::wake::WakeState::new();
+        let mut surface = EmptyWake {
+            ticks: Arc::clone(&ticks),
+            seen: None,
+            pending: Arc::clone(&pending),
+            waker: Arc::clone(&waker_slot),
+        };
+        surface.set_waker(waker);
+        let mut m = Module::new(&REGISTRY);
+        m.set_gpu(gpu);
+        let id = m
+            .insert(
+                "empty_wake",
+                0,
+                || unreachable!(),
+                Box::new(surface),
+                wake,
+                None,
+            )
+            .unwrap();
+        assert!(m.bind(id, &[], None));
+        assert_eq!(
+            m.take_published(id).as_deref(),
+            Some("{\"n\":0,\"presented\":false}")
+        );
+        let frame = Frame {
+            width: 4.,
+            height: 4.,
+            scale: 1.,
+            now_ms: 0.,
+            seekable: false,
+            period_ms: 0.,
+            children_generation: 0,
+            shader_generation: 0,
+            headroom: 1.,
+        };
+        ticks.store(1, Ordering::SeqCst);
+        pending.lock().unwrap().push("tick 1".into());
+        waker_slot.lock().unwrap().as_ref().unwrap().wake();
+        assert_eq!(m.render(id, &frame), Some(false));
+        assert_eq!(
+            m.take_published(id).as_deref(),
+            Some("{\"n\":1,\"presented\":false}")
+        );
+        assert_eq!(m.take_messages(id), vec!["tick 1".to_string()]);
+        assert_eq!(m.take_published(id), None);
     }
 }

@@ -7,7 +7,7 @@
 // use); `openAuthSession` is auth.js.
 // The runtime's bindings load before the app's module and what it imports, so ts-fetch.js takes the page's own
 // functions before any app code runs.
-import { activeCall, answering, dropTimers, files as bodyFiles, Promise as AnswerPromise, SOCKET_AND_FETCH, useFetch } from './ts-fetch.js';
+import { activeCall, answering, dropTimers, files as bodyFiles, letGo, Promise as AnswerPromise, SOCKET_AND_FETCH, useFetch } from './ts-fetch.js';
 // The sources' `fetch`: ts-fetch.js's, or ts-fetch-refused.js's where no source holds a network grant (the build names it).
 import { fetch as sourceFetch } from '__FETCH_MODULE__';
 import * as source from '__APP_TS__';
@@ -226,7 +226,10 @@ const conv = (v, t, target) => { const a = arrays(v, t, answered.get(target)); a
 // module announces it (LLP 1016.002): an answer's topics are its call's
 // `watches`, which rt.js keeps on the resource it asked for.
 let watching = null, load = null;
-const announce = (topic, why) => rt.commit(() => { const m = moduleWatched.get(topic); for (const r of rt.Resources) if (r.watches?.has(topic) || m?.has(r.source)) rt.sourceChanged(r, topic); }, `${why} ${topic}`);
+const announce = (topic, why) => {
+  const run = () => rt.commit(() => { const m = moduleWatched.get(topic); for (const r of rt.Resources) if (r.watches?.has(topic) || m?.has(r.source)) rt.sourceChanged(r, topic); }, `${why} ${topic}`);
+  return rt.Origin.asNone ? rt.Origin.asNone(run) : run();
+};
 const watch = topic => answering.call.watches.add(topic);
 // Another tab's durable write (LLP 1030.004 D2): its topics cross between the app's tabs on a channel of the app's,
 // after the write lands, and a tab never hears its own. An answer's read watches them, which opens the channel: in
@@ -261,18 +264,50 @@ const FILE_WRITES = /^(writeFile|atomicWriteFile|appendFile|mkdir|rm|rename|copy
 // Its source's readers are the answers' that read it last: each answer's own
 // reads replace the last's, as the runner's `watching` does.
 const moduleWatched = new Map(); // module key -> sources
+// An answer's package calls go one at a time, in the order made: each starts when the one before it has replied or
+// failed (LLP 1162 D2). Only a call's start waits: its arguments, its cause and whether input started its answer are
+// read as it is made. One whose turn comes after its answer was let go or given up (`call.abandoned`) is never made,
+// as the native prelude withdraws a request it has not handed over (js/src/prelude.js `__exact_forget`).
+const moduleQueues = new WeakMap(); // an answer's call with a package call out -> the turns of its calls that wait
+// A waiting call's arguments: copied whole, or their own fields alone where a value in them cannot be copied.
+const argumentsNow = args => { try { return structuredClone(args); } catch { return { ...args }; } };
+function nextModuleCall(owner) {
+  const waiting = moduleQueues.get(owner);
+  if (owner.abandoned || (!owner.settled && letGo(owner))) for (const turn of waiting.splice(0)) turn(false);
+  if (waiting.length) waiting.shift()(true); else moduleQueues.delete(owner);
+}
 // Whether the answer that made the call still wants its reply is its call's `wanted`, its ticket's `held` (rt.js
 // `reply`), which a registration's reply reads (LLP 1133.011 D11).
 globalThis.__exact_module = body => {
   const key = `${body.extension}.${body.source}${body.owner ? `#${body.owner}` : ''}`, call = activeCall(), before = answering.call;
   if (body.source && watching) (moduleWatched.get(key) ?? moduleWatched.set(key, new Set()).get(key)).add(watching);
-  // A continuation keeps the least privileged pending call until its answer settles.
-  const origin = call?.origin ?? 'app';
-  const owner = answering.call ?? answering.promiseCall;
-  const startedByInput = owner?.input === true && !owner.settled;
+  // Background work's context has no name and is no answer (ts-fetch.js `backgroundCall`).
+  const context = answering.call ?? answering.promiseCall, owner = context?.name === undefined ? null : context;
+  const live = c => !!c && !c.settled && (c.turn || (c.wanted ? c.wanted() : true));
+  const startedByInput = context?.input === true && live(context);
+  const sent = !rt.Origin.dataCause && live(call) ? { ...body, origin: call.origin } : body;
+  const start = sent => {
+    const before = answering.call;
+    answering.call = call;
+    try {
+      const reply = rt.Origin.callData?.(sent, () => call?.wanted?.() ?? true, startedByInput, tsGrantSet) ?? Promise.resolve({ error: 'NotSupportedError' });
+      if (owner) { const next = () => nextModuleCall(owner); Promise.resolve(reply).then(next, next); }
+      return reply;
+    } catch (e) { if (owner) nextModuleCall(owner); throw e; }
+    finally { answering.call = before; }
+  };
   answering.call = call;
-  try { return ordinary(() => rt.Origin.callData?.({ ...body, origin }, () => call?.wanted?.() ?? true, startedByInput, tsGrantSet) ?? Promise.resolve({ error: 'NotSupportedError' })); }
-  finally { answering.call = before; }
+  try {
+    // Counted from when it is made, its wait included.
+    return ordinary(() => {
+      const waiting = owner && moduleQueues.get(owner);
+      if (!waiting) { if (owner) moduleQueues.set(owner, []); return start(sent); }
+      // What `callData` reads as a call starts, read now: its arguments, and its cause, since the answer or handler
+      // that made it may have ended by then. The start folds that cause with the ones in flight.
+      const later = { ...sent, args: argumentsNow(sent.args), cause: rt.Origin.dataCause?.(sent.cause ?? sent.origin) };
+      return new Promise(resolve => waiting.push(mine => resolve(mine ? new Promise(started => started(start(later))) : { error: 'AbortError', message: 'the call was let go' })));
+    });
+  } finally { answering.call = before; }
 };
 (globalThis.exact ??= {}).announceModule = topic => announce(topic, 'module');
 // The readers whose data code read module source `key`, of `among`: the release scan passes only the awake ones.
@@ -395,7 +430,7 @@ function imageOptions(method, from, to, options, limits) {
   if (method === 'transformImage') Object.assign(checks, { resizeWidth: [side, 'an integer from 1 to 16384'], resizeHeight: [side, 'an integer from 1 to 16384'],
     resizeQuality: [w => ['pixelated', 'low', 'medium', 'high'].includes(w), '"pixelated", "low", "medium" or "high"'], type: [t => typeof t === 'string' && /^image\/[a-z0-9.+-]+$/.test(t), 'a media type such as "image/jpeg"'],
     quality: [q => typeof q === 'number' && q >= 0 && q <= 1, 'a number from 0 to 1'], metadata: [w => ['keep', 'no-location', 'none'].includes(w), '"keep", "no-location" or "none"'] });
-  if (typeof from !== 'string' || typeof to !== 'string') return new TypeError(`${api}: from and to must be app:/ paths`);
+  if (typeof from !== 'string' || typeof to !== 'string') return new TypeError(`${api}: from must be an app:/ or doc:/ path and to an app:/ path`);
   if (typeof o !== 'object') return new TypeError(`${api}: options must be an object`);
   for (const [name, [ok, says]] of Object.entries(checks)) {
     if (o[name] === undefined) continue;
@@ -407,7 +442,7 @@ function imageOptions(method, from, to, options, limits) {
 // `maxBytes` and `quality` may each be unsaid, not both (LLP 1069.002 A1.12).
 function compressLimits(from, to, options) {
   const api = 'storage.fs.compressImage()', d = options?.maxDimension, b = options?.maxBytes, q = options?.quality;
-  if (typeof from !== 'string' || typeof to !== 'string') return new TypeError(`${api}: from and to must be app:/ paths`);
+  if (typeof from !== 'string' || typeof to !== 'string') return new TypeError(`${api}: from must be an app:/ or doc:/ path and to an app:/ path`);
   if (!options || typeof options !== 'object') return new TypeError(`${api}: options must be an object`);
   if (!Number.isInteger(d) || d < 1 || d > 8192) return new TypeError(`${api}: maxDimension must be an integer from 1 to 8192`);
   if (b !== undefined && (!Number.isInteger(b) || b < 1 || b > 67108864)) return new TypeError(`${api}: maxBytes must be an integer from 1 to 67108864`);
@@ -485,7 +520,10 @@ function storageOf(grants) {
   const refused = e => (e?.code === 'agent' ? tell() : Promise.resolve()).then(() => coded(e));
   // A refused read answers as an empty store would (storage-environment.js `emptyRead`).
   const orEmpty = (m, path) => e => e?.code === 'agent' ? tell().then(env => { if (!env.agentReads.includes(m)) throw e; return env.emptyRead(m, path); }) : Promise.reject(e);
-  const files = () => loadOnce(storageLoads, "fs", () => key().then(k => import(new URL('./storage-fs.js', import.meta.url).href).then(m => m.createFileSystem(k, grants))));
+  // The key's module, the adapter and the adapter's own imports are asked for together: an import is otherwise found
+  // only as its importer arrives, a round trip each. A build's head names the same files (build.mjs `storagePreloads`).
+  const files = () => loadOnce(storageLoads, "fs", () => Promise.all([key(), import(new URL('./storage-fs.js', import.meta.url).href),
+    import(new URL('./storage-environment.js', import.meta.url).href), import(new URL('./grant-admission.js', import.meta.url).href)]).then(([k, m]) => m.createFileSystem(k, grants)));
   // A document the person chose (`doc:/`, LLP 1069.010 D1) is the page's
   // handle, not app storage: no store key, so a drive without a scratch
   // store reaches it too, as a Rust source's storage request does.
@@ -504,12 +542,16 @@ function storageOf(grants) {
   // The page's SQLite worker, and the module's handles over it (ts-sqlite.js), loaded at the first open.
   const databases = () => loadOnce(storageLoads, "sqlite", () => key().then(k => Promise.all([import(new URL('./storage-sqlite.js', import.meta.url).href).then(m => m.createSqlite(k, grants)), import('./ts-sqlite.js')])));
   // `compressImage` (LLP 1069.002 A1) and `transformImage` (LLP 1133.019 D14): their options are checked before either
-  // is queued (`imageOptions`); app files only.
+  // is queued (`imageOptions`). A document as the source is read in the page, as `copyFile` copies one
+  // (documents-glue.js `image`, A1.13).
   const image = (method, from, to, options, limits) => {
     const out = imageOptions(method, from, to, options, limits);
     if (out instanceof Error) return Promise.reject(out);
     if (!admitted) return denied(`fs.${method}`).catch(refused);
-    return queued(`${method} ${from}`, () => files().then(f => f[method](from, to, out))).catch(refused)
+    const run = typeof from === 'string' && from.startsWith('doc:/')
+      ? () => documents().then(files).then(f => globalThis.exact.documents.image(method, from, to, out, grants, f))
+      : () => files().then(f => f[method](from, to, out));
+    return queued(`${method} ${from}`, run).catch(refused)
       .then(written => { shared.relay(fileTopics(written?.path ?? to)); return written; });
   };
   const compressImage = (from, to, options) => {
@@ -557,9 +599,9 @@ function storageOf(grants) {
 }
 // A stream (LLP 1016.000; ts-fetch.js), opened by ts-stream.js, loaded on
 // first use. A page whose modules never spell `exactStream` has no ts-stream.js (LLP 1047.003 D5).
-const opener = (stream, conv, name) => (deliver, controller) => {
+const opener = (stream, conv, name) => (deliver, controller, currentAsk) => {
   controller.streamName = name;
-  return import('./ts-stream.js').then(m => m.open(stream, conv, tsGrantSet, deliver, controller))
+  return import('./ts-stream.js').then(m => m.open(stream, conv, tsGrantSet, deliver, controller, currentAsk))
     .catch(e => ({ error: String(e?.message ?? e), code: failureCode(e), reason: failureReason(e) }));
 };
 export function install(data, rustSources = null, modules = null) {
@@ -567,7 +609,7 @@ export function install(data, rustSources = null, modules = null) {
 
   // What an answer's timers run on (ts-fetch.js `arm`). Set once the app's module has run: a draw from then on
   // outside an answer is refused as outside one, not as during initialization (ts-fetch.js `answerOnly`).
-  answering.page = { clock: rt.clock, journal: rt.journal, drive: rt.drive, time: rt.time };
+  answering.page = { clock: rt.clock, journal: rt.journal, drive: rt.drive, time: rt.time, Origin: rt.Origin };
   const clockWarned = new Set();
   // LLP 1195.000 D2.4 / Q2: mark clock-reading calls and warn once per app resource.
   answering.onClockRead = () => {
@@ -625,7 +667,20 @@ export function install(data, rustSources = null, modules = null) {
     },
   });
   const kept = () => loadOnce(keyLoads, "keys", () => import('./storage-environment.js').then(({ keyStore, storageKey }) =>
-    keyStore(typeof location === 'object' && appId ? storageKey(appId) : null, globalThis.indexedDB)));
+    keyStore(typeof location === 'object' && appId ? storageKey(appId) : null, globalThis.indexedDB,
+      line => rt.journal.push(`t=${rt.clock.now} ${line}`))));
+  const SHARE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  globalThis.acknowledgeShare = id => {
+    if (typeof id !== 'string' || !SHARE_UUID.test(id)) {
+      const e = new TypeError('acknowledgeShare(id): id must be a canonical UUID string');
+      Object.defineProperty(e, 'status', { value: 400, enumerable: true });
+      return Promise.reject(e);
+    }
+    const e = new DOMException('acknowledgeShare: this host has no durable share inbox (LLP 1133.024 D3)', 'NotSupportedError');
+    Object.defineProperty(e, 'status', { value: 501, enumerable: true });
+    return Promise.reject(e);
+  };
+  const authCall = () => answering.call ?? (answering.promiseCall?.name !== undefined ? answering.promiseCall : null) ?? activeCall();
   __AUTH_INSTALL__
   // A module's `kept(source, args, value)` is given the answers its page was
   // rendered with, once, before it is first asked: they are its own answers,
@@ -644,38 +699,44 @@ export function install(data, rustSources = null, modules = null) {
       }
     }
   };
-  const ts = (name, args, store, target, mutation = false, forced) => {
+  const ts = (name, args, store, target, mutation = false, forced, owner = null) => {
     if (!seeded) seed();
     const types = sourceTypes[name], [params, result] = types ?? [[], 'u'];
+    // The cause of the commit that asked it (LLP 1133.002 D12), which a fetch it makes carries (LLP 1133.036 D6).
+    const cause = rt.Origin.cause?.() ?? null, origin = cause?.origin ?? rt.Origin.now();
+    const call = { stream: null, mutation, forced, owner, name: target ?? name, turn: true, input: mutation && (cause ? cause.input : rt.Origin.input === true), cause, origin, invocation: cause?.owner ?? rt.Invocation?.id ?? 0, watches: new Set() };
     // The store as the module sees it (LLP 1018): a read marks the answer.
-    const seen = createSecretFacade(store, tsGrantSet, kept);
+    const seen = createSecretFacade(store, tsGrantSet, kept, () => rt.Origin.join?.(call.ticket?.cause, cause) ?? cause);
     // A call that read the store and then threw read it too: its resource is a store reader (LLP 1146 §2.3).
     threwRead = false; threwClock = false; threwWatches = null;
-    try { return answerWith(name, args, target, mutation, types, params, result, seen, forced); } catch (e) { threwRead = !!seen.read; throw e; }
+    try { return answerWith(name, args, types, params, result, seen, call); } catch (e) { threwRead = !!seen.read; throw e; }
   };
-  const answerWith = (name, args, target, mutation, types, params, result, seen, forced) => {
+  const answerWith = (name, args, types, params, result, seen, call) => {
+    const { mutation, name: target_ } = call;
     // A kept key's work is counted on its answer as an ordinary fetch is (LLP 1016.000 D9).
     for (const name of ['key', 'keepKey', 'exclusive']) { const op = seen[name]; seen[name] = (...a) => ordinary(() => op(...a)); }
-    asking = target ?? name; watching = name;
+    asking = target_; watching = name;
     for (const sources of moduleWatched.values()) sources.delete(name);
-    // The origin of the commit that asked it (LLP 1133.002 D12), which a fetch it makes carries (LLP 1133.036 D6).
-    const call = answering.call = { stream: null, mutation, forced, name: target ?? name, turn: true, input: mutation && rt.Origin.input === true, origin: rt.Origin.now(), invocation: rt.Invocation?.id ?? 0, watches: new Set() }, target_ = target ?? name;
+    answering.call = call;
     if (call.origin !== 'app') answering.untraced.add(call);
     // What the source sent goes once the commit that asked it stands: an answer in flight's (a resource's, or a mutation's that
     // answers with a promise) whatever it then answers, a refused commit saying so (LLP 1016.000 D7, amended 2026-10-18).
     const effectsOf = answer => {
       const said = why => rt.journal.push(`t=${rt.clock.now} ${answer ? 'answer' : 'send'} ${target_} failed: ${why}; socket frames were refused`);
-      return call.effects?.map(effect => Object.assign(() => { try { effect(); } catch (e) { said(e?.message ?? e); } }, answer ? { refused: said } : {}));
+      return call.effects?.map(effect => Object.assign(() => effect(said), {
+        refused: why => { said(why); answering.discardSocketOps?.(call.socketOps, why); },
+      }));
     };
     let r;
     thrown = null;
-    try { r = source.answer(name, args.map((a, i) => named(a, params[i])), seen, globalThis.__exactRender ? renderStorage(call) : storage, modules ? native : null); } catch (e) { call.settled = true; threwClock = !!call.clockRead || answering.moduleClock; threwWatches = call.watches; if (!mutation) thrown = effectsOf(true); throw e; } finally { call.turn = false; asking = ''; watching = null; answering.call = null; }
+    try { r = source.answer(name, args.map((a, i) => named(a, params[i])), seen, globalThis.__exactRender ? renderStorage(call) : storage, modules ? native : null); } catch (e) { call.settled = true; threwClock = !!call.clockRead || answering.moduleClock; threwWatches = call.watches; if (!mutation) thrown = effectsOf(true); else answering.discardSocketOps?.(call.socketOps, e?.message ?? e); throw e; } finally { call.turn = false; asking = ''; watching = null; answering.call = null; }
     const shaped = types ? v => checked(name, v, result) : v => v;
     // A stream's answer has replied once it returns (LLP 1016.000): what runs on is background work.
     // Socket operations go out only with a value given now: not with a
     // promise, a stream answer or any other fetch (LLP 1016.000 D7).
     if (call.socketConflict || call.effects?.length && call.fetched) {
       call.socketConflict = true; Promise.resolve(r).catch(() => {}); call.settled = true;
+      answering.discardSocketOps?.(call.socketOps, SOCKET_AND_FETCH);
       throw new Error(SOCKET_AND_FETCH);
     }
     const effects = effectsOf(!mutation || !!(r && typeof r.then === 'function'));
@@ -686,8 +747,9 @@ export function install(data, rustSources = null, modules = null) {
       pendingAnswers++;
       call.seen = seen; // a read after an `await` makes a store reader too: rt.js looks when the answer lands (LLP 1146 §2.3)
       // Once: an answer let go while its timers were armed never settles, and ends here (ts-fetch.js `dropTimers`).
-      const settle = () => { if (call.settled) return; call.settled = true; dropTimers(call); answering.untraced.delete(call); pendingAnswers--; if (!pendingAnswers && owed) { owed = false; leftOpen(); } };
-      call.abandon = settle;
+      // `abandoned`: it ended without answering, let go or given up, so a package call it left waiting is not made.
+      const settle = abandoned => { if (call.settled) return; call.abandoned = abandoned === true || letGo(call); call.settled = true; dropTimers(call); answering.untraced.delete(call); pendingAnswers--; if (!pendingAnswers && owed) { owed = false; leftOpen(); } };
+      call.abandon = () => settle(true);
       // A stream opened in a later turn (ts-fetch.js `stream`) is the answer, as one opened by its source is: its ticket
       // opens it (request-send.js `late`), and what the async function goes on to return is not the answer. An upload's
       // identity is read first: what it refuses (a `ReadableStream` body) rejects the `fetch` and leaves the answer as it
@@ -702,19 +764,22 @@ export function install(data, rustSources = null, modules = null) {
       // In flight: its later turns may send (ts-stream.js `later`), behind what this source sent, once the commit
       // that asked it stands; a refused commit takes those batches back.
       call.flight = true;
+      // `flight` tells it from what the source sent on a socket: the answer may be heard again (resources.js `unheard`).
       const stood = Object.assign(() => { call.stood = true; for (const go of call.waiting ?? []) go(); call.waiting = null; },
-        { refused: why => { call.stood = false; for (const go of call.waiting ?? []) go.refused(why); call.waiting = null; call.unsent = []; } });
+        { flight: true, refused: why => { call.stood = false; for (const go of call.waiting ?? []) go.refused(why); call.waiting = null; call.unsent = []; } });
       return { promise: r.then(v => (settle(), conv(shaped(v), result, target_)), e => { settle(); leftOpen(); throw e; }), store: seen.read, clock: clocked, effects: [...(effects ?? []), stood], call, watches: call.watches, madeBy: call };
     }
     call.settled = true; dropTimers(call); answering.untraced.delete(call);
-    return { v: conv(shaped(r), result, target_), store: seen.read, clock: clocked, effects, watches: call.watches, madeBy: call };
+    let value;
+    try { value = conv(shaped(r), result, target_); } catch (e) { answering.discardSocketOps?.(call.socketOps, e?.message ?? e); throw e; }
+    return { v: value, store: seen.read, clock: clocked, effects, watches: call.watches, madeBy: call };
   };
   // Beside a Rust source (LLP 1027.002, LLP 1153.003 D2): a source the crate's RUST_SOURCES lists is the Rust
   // module's, not ready until it loads (rust-data.js), and this module answers every other, as `exact_data::Mixed`
   // routes them natively.
   data.uploads = ledger; // the uploads a resource asks are asked once (LLP 1016.000 D10)
   const rust = data.rustSources = rustSources && new Set(rustSources);
-  data.answer = rust ? (name, args, store, target, mutation, forced) => rust.has(name) ? null : ts(name, args, store, target, mutation, forced) : ts;
+  data.answer = rust ? (name, args, store, target, mutation, forced, owner) => rust.has(name) ? null : ts(name, args, store, target, mutation, forced, owner) : ts;
   // An overlay (`overlay.js`): what a resource shows while writes affect it, in overlay mode; `undefined` without one,
   // and for a Rust source, whose overlay is the Rust module's.
   overlaying.say = line => rt.journal.push(`t=${rt.clock.now} ${line}`);
@@ -733,16 +798,20 @@ export function install(data, rustSources = null, modules = null) {
   // A module calling the app back (LLP 1133.016 D9, D15 item 1): the handler `tools` exports under `name`, run as a
   // fresh answer that fills no slot, with the call's origin on it, so a module call it makes is admitted with that
   // origin (`__exact_module`). Its answer, or null for a name `tools` does not export.
-  data.tool = (name, args, store, origin) => {
+  data.tool = (name, args, store, from) => {
     if (typeof name !== 'string' || name === 'script.message') return null;
     const handler = source.tools && Object.hasOwn(source.tools, name) ? source.tools[name] : undefined;
     if (typeof handler !== 'function') return null;
-    const before = answering.call, call = answering.call = { stream: null, mutation: true, name, turn: true, origin };
+    const cause = rt.Origin.from ? rt.Origin.from(from) : null;
+    const origin = cause ? cause.origin : (from ?? 'tool');
+    const before = answering.call, call = answering.call = { stream: null, mutation: true, name, turn: true, cause, origin };
     if (origin !== 'app') answering.untraced.add(call);
-    const settle = () => { call.settled = true; dropTimers(call); answering.untraced.delete(call); };
+    const entry = cause ? { cause } : null;
+    if (entry) rt.Origin.toolCauses?.add(entry);
+    const settle = () => { call.settled = true; dropTimers(call); answering.untraced.delete(call); if (entry) rt.Origin.toolCauses?.delete(entry); };
     asking = name;
     let r;
-    try { r = handler(args, createSecretFacade(store, tsGrantSet, kept), storage); }
+    try { r = handler(args, createSecretFacade(store, tsGrantSet, kept, () => cause), storage); }
     catch (error) { settle(); throw error; }
     finally { call.turn = false; asking = ''; answering.call = before; }
     return Promise.resolve(r).finally(settle);

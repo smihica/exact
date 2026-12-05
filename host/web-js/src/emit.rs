@@ -12,7 +12,7 @@ use crate::code::{self, Scope, Uses};
 use crate::style;
 use exact_kernel::{NodeType, PropId};
 use exact_plan::{BindingKind, EventKind, NodesId, Plan, Value};
-use exact_web::host::template::Parts;
+use exact_web::host::template::{omits_empty, Parts};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -21,7 +21,7 @@ mod actions;
 #[path = "answers.rs"]
 mod answers;
 #[path = "commands.rs"]
-mod commands;
+pub(crate) mod commands;
 #[path = "each.rs"]
 mod each;
 #[path = "input.rs"]
@@ -109,6 +109,7 @@ pub struct Output {
     /// The declared faces' preloads, for the page's head.
     pub preloads: String,
     pub css: String,
+    pub nodes: String,
     pub viewport: Option<String>,
     pub warnings: Vec<String>,
 }
@@ -146,6 +147,9 @@ struct Em<'a> {
     classes: Vec<String>,
     /// Each distinct set of state looks (LLP 1121 D8), `data-exact-looks` index plus one.
     looks: Vec<Vec<(u8, String)>>,
+    /// Deduplicated width media rule sets (LLP 1048.003 D3), `data-exact-media` index plus one.
+    media_rules: crate::media::Table,
+    nodes: crate::node_table::Table,
     /// Whether a node's own style holds a pressed paint (`input::unused`).
     press_paint: bool,
     /// Where each class and each set of looks is in `classes` and `looks`.
@@ -175,9 +179,8 @@ struct Em<'a> {
     portals: bool,
     /// Whether a route declares its own entrance or exit (shared.js plays it).
     route_parts: bool,
-    /// Whether an image draws a symbol (`symbols.js`), and whether a
-    /// binding names one (its roles are then the plan's strings).
-    symbols: (bool, bool),
+    /// What the plan's images ask of the page's image modules.
+    symbols: crate::symbols::Use,
     /// Possible height and transform owners whose motion values must be observed.
     heights: std::collections::BTreeSet<u32>,
     transforms: std::collections::BTreeSet<u32>,
@@ -195,8 +198,12 @@ struct Em<'a> {
     /// The tab panels whose contents wait for their first selection
     /// (`exact_runner::instance::panel_sites`; tabs.js).
     panels: Vec<exact_plan::NodesId>,
+    /// Route containers deferred while covered on `render=build` (LLP 1038).
+    routes: Vec<exact_plan::NodesId>,
     /// Arms on the instance path of a child resource or task (LLP 1035.005.004 D8).
     path_arms: Vec<bool>,
+    /// Per-node and per-arm `sharedElement` arrival summaries (`motion.rs`).
+    shared: motion::SharedPlan,
 }
 
 /// The runner's reserved sources the JS runtime answers itself: the page's
@@ -258,6 +265,14 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
     let iframes = commands::iframes(&parts);
     let lists = commands::lists(plan);
     let button_fills = commands::button_fills(plan, &parts);
+    // A navigation root (an element with `navigationBack`) is projected
+    // with a router or without one, as the web host projects every batch.
+    let roots = plan.router.is_some() || commands::has_prop(plan, PropId::NavigationBack);
+    // Page scrolling (document-scroll.js) links where the plan can have a page
+    // scroller: a `scroll document`, or a root, whose projection offers a
+    // route's scroller (LLP 1047.002 D1).
+    let document_scroll = roots || commands::has_prop(plan, PropId::ScrollDocument);
+    let shared = motion::SharedPlan::new(plan, &sites, &parts);
     let mut em = Em {
         plan,
         sites: &sites,
@@ -270,6 +285,8 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         repeated_nodes: sites::repeated_nodes(plan, &sites),
         classes: Vec::new(),
         looks: Vec::new(),
+        media_rules: Default::default(),
+        nodes: Default::default(),
         press_paint: false,
         class_at: HashMap::new(),
         looks_at: HashMap::new(),
@@ -289,7 +306,7 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         media: false,
         portals: exact_runner::uses::portals(plan),
         route_parts: false,
-        symbols: (false, false),
+        symbols: Default::default(),
         heights: Default::default(),
         transforms: Default::default(),
         drag_timelines: crate::timelines::drag_timelines(plan),
@@ -298,29 +315,18 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         site_attrs,
         dev_reload,
         panels: exact_runner::instance::tabs::panel_sites(plan),
+        routes: navigation::deferred_route_sites(plan),
         path_arms: sites::instance_paths(plan),
+        shared,
     };
     em.heights = em.drag_targets(PropId::HeightDragFor);
     em.transforms = em.drag_targets(PropId::TransformDragFor);
     let top = Scope::default();
     let mut body = String::new();
+    let viewport_ahead = viewport::fit(&mut em, sites.root as usize, &mut body);
     // The route table, and the router slot filled from the location before
     // any initializer (LLP 1038 D5).
     if let Some(slot) = plan.router {
-        let rows: Vec<String> = plan
-            .routes
-            .iter()
-            .map(|r| {
-                format!(
-                    "[{},{},{},{},{}]",
-                    serde_json::to_string(plan.str(r.name)).unwrap(),
-                    serde_json::to_string(plan.str(r.pattern)).unwrap(),
-                    r.parent.map_or(-1, |p| p.0 as i64),
-                    r.tab as u8,
-                    r.notfound as u8
-                )
-            })
-            .collect();
         let (routes, launch, here) = (
             em.uses.rt("routes"),
             em.uses.rt("launch"),
@@ -339,8 +345,8 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         };
         let _ = write!(
             body,
-            "{routes}([{}]);const s_{}={signal};",
-            rows.join(","),
+            "{routes}({});const s_{}={signal};",
+            navigation::routes_args(plan),
             slot.0
         );
     }
@@ -406,7 +412,7 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
     body.push_str(&em.declare_derives(&top, site_attrs)?);
     // The reserved sources facts.js, midi.js and transport.js answer, their declared fields filled by name:
     // installed before any resource, since the boot's settlement asks them (the runner answers them itself).
-    let facts = crate::facts::reserved(plan, &mut body)?;
+    let facts = crate::facts::reserved(plan, &mut body, viewport_ahead)?;
     let midi = timers::midi(&mut em, &mut body)?;
     let transport = timers::transport(&mut em, &mut body)?;
     for (i, r) in plan.resources.iter().enumerate() {
@@ -469,17 +475,15 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
     em.template_scope(true, |em| em.mount_node(sites.root, "$R", &top))?;
     let view = crate::hoist::lift(&std::mem::take(&mut em.out), crate::hoist::MIN)?;
     if let Some(m) = &modes {
-        body.push_str(&m.js(plan, &em.classes));
+        if crate::modes::runtime(plan) {
+            body.push_str(&m.js(plan, &em.classes));
+        }
     }
-    // Symbols (symbols.js): a bound source picks its role, or an icon token
-    // (LLP 1121 D10), from the plan's own table.
-    if em.symbols.0 {
-        let _ = write!(
-            body,
-            "$symbols({});",
-            crate::symbols::table(plan, em.symbols.1)
-        );
-    }
+    // Symbols (symbols.js, or image-source.js ahead of it): a bound source
+    // picks its role, or an icon token (LLP 1121 D10), from the plan's own table.
+    let sheet = crate::symbols::Sheet::new(&em.classes, &em.media_rules);
+    let symbols = em.symbols.link(plan, &sheet);
+    body.push_str(symbols.as_ref().map_or("", |s| &s.1));
     if paint {
         let painting = em.uses.rt("usePaint");
         let _ = write!(body, "{painting}($paint());");
@@ -504,7 +508,9 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         let owned = em.uses.rt("ownedTasks");
         let _ = write!(body, "{owned}();");
     }
-    viewport::fit(&mut em, sites.root as usize, &mut body);
+    if document_scroll {
+        body.push_str("$installDocumentScroll();");
+    }
     let mount = em.uses.rt("mount");
     let _ = write!(body, "{mount}($R=>{{{view}}});");
     // A plan whose actions read geometry fetches the page's reader after
@@ -527,24 +533,15 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         let language = em.uses.rt("language");
         let _ = write!(body, "{language}(s_{});", slot.0);
     }
-    // A navigation root (an element with `navigationBack`) is projected
-    // with a router or without one, as the web host projects every batch.
-    let roots = plan.router.is_some()
-        || plan.nodes.iter().any(|n| {
-            n.bindings
-                .iter()
-                .map(|b| plan.binding(b))
-                .any(|b| b.kind == BindingKind::Prop && b.id == PropId::NavigationBack as u16)
-        });
     // @ref LLP 1013.001 D2 — a route's own entrance or exit plays through
-    // shared.js, which loads after first paint when a node asks for it: a
-    // plan with one asks at boot, since the route that declares it is
-    // seldom mounted then, and its first push would otherwise cut.
+    // shared.js, which loads with the presence piece after first paint: a
+    // plan with one links it and asks at boot, since the route that declares
+    // it is seldom mounted then, and its first push would otherwise cut.
     // `startViewTransition()` plays through shared.js too, so an action that
-    // names it loads it at boot.
+    // names it does the same.
     if em.route_parts || commands.iter().any(|c| c == "startViewTransition") {
-        let load = em.uses.rt("pr");
-        let _ = write!(body, "{load}();");
+        let (shared, load) = (em.uses.rt("useShared"), em.uses.rt("pr"));
+        let _ = write!(body, "{shared}();{load}();");
     }
     if let Some(slot) = plan.router {
         let router = em.uses.rt("router");
@@ -584,8 +581,16 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
     }
     timers::timers(&mut em, &mut body)?;
     timers::sequences(&mut em, &mut body)?;
+    let root_canvas = em
+        .root_class
+        .map(|at| crate::canvas::rule(&em.classes[at]))
+        .unwrap_or_default();
+    if !root_canvas.is_empty() {
+        let _ = write!(body, "{}();", em.uses.rt("syncThemeColor"));
+    }
     let root = em.parts[sites.root as usize].as_ref();
     let viewport = root.and_then(viewport::meta);
+    viewport::bound(plan, sites.root)?;
     // The sources' parameter types, then `|` and the answer's type, for a
     // data module that needs values encoded by type (records and lists are
     // both arrays here).
@@ -669,28 +674,17 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
             )
         })
         .collect();
-    // Each route's render and activation policy, for the renderers (LLP 1048.003 D5).
-    let pages: Vec<String> = plan
-        .routes
-        .iter()
-        .map(|r| {
-            format!(
-                "[\"{}\",\"{}\",{}]",
-                r.render.name(),
-                r.activate.name(),
-                r.notfound as u8
-            )
-        })
-        .collect();
     let names_js = format!(
-        "{names_js}export const sourceTypes={{{}}};export const pages=[{}];export const viewportMedia={};export const activation={};export const markdownPaths={};export const choosesScheme={};\n",
+        "{names_js}export const sourceTypes={{{}}};export const pages=[{}];export const viewportMedia={};export const activation={};export const markdownPaths={};export const choosesScheme={};export const commitTraps={};\n",
         source_types.join(","),
-        pages.join(","),
+        pages::route_policies(plan),
         crate::facts::viewport_media(plan),
         crate::facts::activation(plan),
-        serde_json::to_string(&em.uses.markdown_paths).unwrap(),
-        commands.iter().any(|name| name == "setScheme")
+        markdown::paths_json(&em.uses.markdown_paths),
+        commands.iter().any(|name| name == "setScheme"),
+        em.uses.commit_trap
     );
+    let action_names = em.action_names();
     let imports: Vec<String> = em.uses.names.iter().cloned().collect();
     let commands_import = commands::import(&commands);
     let budget: Vec<String> = em.uses.budget.iter().cloned().collect();
@@ -715,7 +709,7 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
     };
     let (fetch_import, prepare, prepared) = crate::facts::prepared_sources(plan);
     let js = format!(
-        "// Generated by exact-web-js from the app's plan. Do not edit.\nimport{{{}}}from\"./rt.js\";{}{}{}{}{fetch_import}\nexport const sources={{{}}};export const wait={};{consts}{prepare}export default function(){{{prepared}{body}return $state}}\n",
+        "// Generated by exact-web-js from the app's plan. Do not edit.\nimport{{{}}}from\"./rt.js\";{}{}{}{}{fetch_import}\nexport const sources={{{}}};export const wait={};{consts}{prepare}export default function(){{{prepared}{action_names}{body}return $state}}\n",
         imports.join(","),
         if budget.is_empty() {
             String::new()
@@ -735,14 +729,15 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
             (em.media, "import{mediaUse as $media}from\"./media.js\";"),
             (em.portals, "import{portal as $portal}from\"./portal.js\";"),
             (links, "import{linkUse as $links}from\"./links.js\";"),
+            (document_scroll, "import{installDocumentScroll as $installDocumentScroll}from\"./document-scroll.js\";"),
             (iframes, "import\"./iframes.js\";"),
             (lists, "import\"./list-items.js\";"),
             (button_fills, "import\"./button-fill.js\";"),
             (midi, "import{midi as $midi}from\"./midi.js\";"),
             (transport, "import{sequence as $sequence,transport as $transport}from\"./transport.js\";"),
             (!facts.is_empty(), facts.as_str()),
-            (em.symbols.0, "import{symbols as $symbols}from\"./symbols.js\";"),
-            (modes.is_some(), "import{modes as $modes,Sx}from\"./modes.js\";"),
+            (symbols.is_some(), symbols.as_ref().map_or("", |s| s.0.as_str())),
+            (modes.is_some() && crate::modes::runtime(plan), "import{modes as $modes,Sx}from\"./modes.js\";"),
             (plan.slots.iter().any(|s| s.is_persisted()), "import{stored as $stored,keep as $keep}from\"./persist.js\";"),
             (exact_runner::uses::chooses_locale(plan), "import{localeSlot as $localeSlot,setLocale as $setLocale}from\"./chosen.js\";"),
             (plan.format.is_some(), "import{formats as $formats,formatSlot as $formatSlot}from\"./format-locale.js\";"),
@@ -773,9 +768,8 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         let _ = write!(css, ".c{}{{{c}}}", i + 1);
     }
     css.push('}');
-    if let Some(at) = em.root_class {
-        css.push_str(&crate::canvas::rule(&em.classes[at]));
-    }
+    css.push_str(&root_canvas);
+    css.push_str(&em.media_rules.css());
     for (i, looks) in em.looks.iter().enumerate() {
         let at = format!("[data-exact-looks=\"{}\"]", i + 1);
         css.push_str(&exact_web::host::template::look_rules(&at, looks));
@@ -796,7 +790,8 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
     for row in &plan.keyframes {
         if let Ok(frames) = exact_motion::Keyframes::parse(plan.str(row.css)) {
             let text = exact_web::css::rotation_keyframes_css(&frames);
-            let _ = write!(css, "@keyframes {}{{{text}}}", plan.str(row.name));
+            let name = exact_web::css::keyframes_rule_name(plan.str(row.name));
+            let _ = write!(css, "@keyframes {name}{{{text}}}");
             // A pressable node plays the copy that also animates
             // `--exact-scale` (exact_web::css::keyframes_name).
             if text.contains("scale:") || text.contains("translate:") {
@@ -813,6 +808,9 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         js,
         paint: crate::paint::runtime(plan),
         css,
+        nodes: em
+            .nodes
+            .json(plan, em.media_rules.node_ids(), em.site_attrs),
         names: names_js,
         pages: pages::build_pages(plan),
         markdown: em.markdown,
@@ -825,7 +823,7 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         flow: em.flow,
         preloads: fonts.preloads,
         viewport,
-        warnings: em.warnings,
+        warnings: crate::style::owner_rows::collapse(em.warnings),
     })
 }
 
@@ -882,19 +880,18 @@ impl Em<'_> {
             return Ok(None);
         }
         let parts = self.parts[i as usize].clone().ok_or("no parts")?;
-        let mut filter_input = false;
+        // The events whose action a field or control checks against its `value` (events.js `filterInput`).
+        let mut filtered: &[EventKind] = &[];
+        // `filterInput`'s third argument, which says the node is such a control.
+        let mut control = "";
         let virtualized = self.virtualized(i)?;
         let element = if parts.tag == "canvas" {
             "div"
         } else {
             parts.tag.as_str()
         };
-        if let Some(bound) = (element == "img")
-            .then(|| self.image_piece(i, &parts))
-            .flatten()
-        {
-            self.symbols.0 = true;
-            self.symbols.1 |= bound;
+        if element == "img" {
+            self.symbols.image(self.image_piece(i, &parts));
         }
         let (mut attrs, content, extra) = rows::attributes(element, &parts.props);
         attrs.retain(|(k, _)| k != "data-portal");
@@ -902,9 +899,7 @@ impl Em<'_> {
             attrs.push(("data-exact-view".into(), String::new()));
         }
         crate::symbols::path_in_source(&mut attrs);
-        if element == "img" && exact_runner::rows::repeated(plan, exact_plan::NodesId(i)) {
-            attrs.push(("loading".into(), "lazy".into()));
-        }
+        let (repeated_img, defer_src) = rows::image_hints(plan, element, NodesId(i), &mut attrs);
         let mut css = parts.css.clone();
         css.push_str(&extra);
         if !self.drag_timelines {
@@ -962,6 +957,12 @@ impl Em<'_> {
             };
             attrs.push(("data-exact-looks".into(), (at + 1).to_string()));
         }
+        if let Some(id) = self
+            .media_rules
+            .intern(i, &parts.media, i == self.sites.root)
+        {
+            attrs.push(("data-exact-media".into(), id.to_string()));
+        }
         if let Some(id) = self.exact_id(i) {
             attrs.push(("data-exact-id".into(), id));
         }
@@ -976,20 +977,16 @@ impl Em<'_> {
                 kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(" "),
             ));
         }
-        // A pressable is focusable too, as natively (chat F14; input-glue.js),
-        // and so is a clipboard listener: the clipboard's events go to the focus.
-        let on = kinds.iter().any(|k| {
-            matches!(
-                k.name(),
-                "focus" | "blur" | "key" | "keyup" | "press" | "copy" | "cut" | "paste"
-            )
-        });
-        // An authored `tabindex` is explicit and wins, a negative one
-        // included (LLP 1088 D7.3); a bound one `P` sets over this.
-        if on
-            && !["input", "button", "select", "textarea", "a", "summary"].contains(&element)
-            && !attrs.iter().any(|(k, _)| k == "tabindex")
-        {
+        // An authored `tabindex` is explicit and wins, a negative one included
+        // (LLP 1088 D7.3). When `tabindex` is bound, defer the default `"0"` to
+        // `P`'s fallback so neither SSR nor takeover writes `"0"` before it.
+        let binds_tabindex = crate::events::binds_tabindex(plan, row);
+        let default_tab_stop =
+            exact_web::host::template::tab_stop(element, i == self.sites.root, &kinds)
+                || (binds_tabindex && attrs.iter().any(|(k, v)| k == "tabindex" && v == "0"));
+        if binds_tabindex {
+            attrs.retain(|(k, _)| k != "tabindex");
+        } else if default_tab_stop && !attrs.iter().any(|(k, _)| k == "tabindex") {
             attrs.push(("tabindex".into(), "0".into()));
         }
         // A `symbol`'s content is drawn as `use`'s clones, which Chrome styles from their own attributes, not the page's
@@ -1002,7 +999,6 @@ impl Em<'_> {
         if parts.tag == "canvas" {
             attrs.extend(style::canvas_bitmap(plan, row)?);
         }
-        attrs.extend(crate::safe_area::attribute(&parts.css)); // LLP 1123 D17
         let class = if css.is_empty() {
             "0".to_string()
         } else {
@@ -1012,6 +1008,7 @@ impl Em<'_> {
             }
             format!("{}", at + 1)
         };
+        self.nodes.record(i, &class, &attrs);
         let attrs_js = self.attrs_js(i, &attrs, scope);
         let text = content
             .map(|t| scope.operand(serde_json::to_string(&t).unwrap()))
@@ -1020,10 +1017,11 @@ impl Em<'_> {
         // @ref LLP 1075.003 §3.7 — a tab's contents are made when it is first
         // selected: a virtualized list's rows as well.
         let panel = self.panels.binary_search(&exact_plan::NodesId(i)).is_ok();
-        // Keep a unique element name for dev-reload tab panels so inner `v0`
-        // declarations do not shadow the `tp(e, e => ...)` carry parameter.
+        let route = !panel && self.routes.binary_search(&exact_plan::NodesId(i)).is_ok();
+        // Keep a unique element name for dev-reload lazy containers so inner `v0`
+        // declarations do not shadow the `tp`/`rc` carry parameter.
         let e = match &mut self.next_local_element {
-            Some(next) if !status_owner && !(panel && self.dev_reload) => {
+            Some(next) if !status_owner && !((panel || route) && self.dev_reload) => {
                 let name = format!("v{next}");
                 *next += 1;
                 name
@@ -1095,7 +1093,7 @@ impl Em<'_> {
             let register = self.uses.rt(register);
             let _ = write!(self.out, "{register}({e});");
         }
-        self.element_extras(&parts.tag, &e, &attrs, &parts.props);
+        self.element_extras(i, node_type, &parts.tag, &e, &attrs, &parts.props);
         if !virtualized {
             self.end_follow(i, &e, parts.props.get("scrollFollowEnd"));
         }
@@ -1128,7 +1126,7 @@ impl Em<'_> {
             self.lower_candidate(i, &parts, element, !kinds.is_empty(), markdown),
             Vec::new(),
         );
-        for (k, b) in row.bindings.iter().enumerate() {
+        for (k, b) in rows::source_after_tint(plan, node_type, row.bindings.iter()) {
             let b = plan.binding(b);
             if self.named_record(i, &b, &e, scope)? {
                 continue;
@@ -1155,34 +1153,21 @@ impl Em<'_> {
                 }
                 continue;
             }
-            if b.kind == BindingKind::Prop
-                && (b.id == PropId::AppleMagnification as u16
-                    || b.id == PropId::AppleAllowsMagnification as u16
-                    || b.id == PropId::AppleAllowsBackForwardNavigationGestures as u16
-                    || b.id == PropId::AppleInactiveSchedulingPolicy as u16
-                    || b.id == PropId::StatusBarStyle as u16
-                    || b.id == PropId::StatusBarAnimation as u16
-                    || b.id == PropId::SystemBarsHidden as u16
-                    || b.id == PropId::GlassInteractive as u16
-                    || b.id == PropId::MenuOrder as u16
-                    || b.id == PropId::KeepsMenuPresented as u16
-                    || b.id == PropId::Arrangement as u16
-                    || b.id == PropId::Tip as u16
-                    || b.id == PropId::TipMessage as u16
-                    || b.id == PropId::TipImage as u16
-                    || b.id == PropId::TipDone as u16)
-            {
+            if b.kind == BindingKind::Prop && rows::native_only_prop(b.id) {
                 continue;
             }
             let admitted = b.kind == BindingKind::Prop && admitted_on_the_page(b.id);
-            if let Some(v) = style::literal(plan, plan.code(b.expr)).filter(|_| !admitted) {
+            if let Some(v) = style::binding_literal(plan, &b).filter(|_| !admitted) {
+                let defer_img_src =
+                    defer_src && b.kind == BindingKind::Prop && b.id == PropId::ImageSource as u16;
                 if markdown && b.kind == BindingKind::Prop && b.id == PropId::Text as u16 {
                     let source = serde_json::to_string(v.as_str().unwrap_or_default()).unwrap();
                     self.markdown(i, &e, &format!("()=>{source}"), plan.code(b.expr));
                 }
                 // Refused SVG literals still run their binding to journal the refusal.
                 let svg_animation = self.needs_svg_animation_guard(node_type, b.kind, b.id);
-                if !svg_animation
+                if !defer_img_src
+                    && !svg_animation
                     && !(b.kind == BindingKind::Prop
                         && b.id == PropId::AccessibilityKeyShortcuts as u16
                         && v.as_str().is_some_and(exact_plan::shortcut::portable))
@@ -1203,13 +1188,23 @@ impl Em<'_> {
                     .map_err(|x| format!("node {i}: {x}"))?;
                 self.counted(i, &e, k, scope, f)
             };
-            self.paint_binding(node_type, &b, &e, &f);
+            self.paint_binding(i, node_type, &b, &e, &f);
             match b.kind {
                 BindingKind::Prop if markdown && b.id == PropId::Text as u16 => {
                     self.markdown(i, &e, &f, plan.code(b.expr))
                 }
                 BindingKind::Prop if b.id == PropId::Value as u16 && input::text_field(&parts) => {
-                    filter_input = self.field_value(i, b.expr, &e, &f);
+                    if self.field_value(i, b.expr, &e, &f) {
+                        filtered = &[EventKind::Input];
+                    }
+                }
+                BindingKind::Prop
+                    if b.id == PropId::Value as u16 && self.acted_control(i, &parts) =>
+                {
+                    filtered = &[EventKind::Input, EventKind::Change];
+                    control = ",1";
+                    let value = self.uses.rt("controlValue");
+                    let _ = write!(self.out, "{value}({e},{f});");
                 }
                 BindingKind::Prop if b.id == PropId::Dataset as u16 => self.dataset(&e, &f),
                 BindingKind::Prop if self.canvas_setting(&b, &e, &f) => {}
@@ -1236,9 +1231,21 @@ impl Em<'_> {
                         f.clone()
                     };
                     let p = self.uses.rt("P");
+                    self.nodes.prop(i, prop);
+                    let fallback = if default_tab_stop && prop == PropId::TabIndex {
+                        ",\"0\""
+                    } else if prop == PropId::Decoding && repeated_img {
+                        ",\"lazy\""
+                    } else if prop == PropId::Href && commands::link_role(plan, row, &parts) {
+                        ",\"link\""
+                    } else if omits_empty(prop, &name) {
+                        ",1"
+                    } else {
+                        ""
+                    };
                     let _ = write!(
                         self.out,
-                        "{p}({e},{},{f});",
+                        "{p}({e},{},{f}{fallback});",
                         serde_json::to_string(&name).unwrap()
                     );
                     // A bound context menu popover (LLP 1021 §5.1): read at the event.
@@ -1332,6 +1339,7 @@ impl Em<'_> {
                 | EventKind::Wheel
                 | EventKind::Drop
                 | EventKind::Dragenter
+                | EventKind::Dragover // @ref LLP 1094.000 D18: documents-glue.js's hover.
                 | EventKind::Dragleave
                 | EventKind::Dragstart // @ref LLP 1094.000 D16: drag-out.js tells the node.
                 | EventKind::Dragend
@@ -1381,7 +1389,7 @@ impl Em<'_> {
                 | EventKind::Capture // and the runtime refusing a capture (`onFrameCapture`)
                 | EventKind::Userpromptopened // @ref LLP 1020.002 D9: the browser's own dialogs
                 | EventKind::Historyswipe // @ref LLP 1115.000 D5.5: the browser shows its own arrow
-                | EventKind::Swipe | EventKind::Select => {} // @ref LLP 1057.001 §8.1 (swipe)
+                | EventKind::Swipe | EventKind::Select | EventKind::Keyboardgeometrychange => {} // @ref LLP 1057.001 §8.1 (swipe), LLP 1039 D11
                 // The motion piece's: the swipe's holds, a pan's velocity.
                 EventKind::Swiperight
                 | EventKind::Swipeleft
@@ -1438,47 +1446,44 @@ impl Em<'_> {
             }
             // The event family's binder (rt.js), imported only where a plan binds it.
             let bind = crate::events::binder(h.event).map(|b| format!(",{}", self.uses.rt(b)));
-            let handler = if filter_input && h.event == EventKind::Input {
-                format!("{}({e},{handler})", self.uses.rt("filterInput"))
+            let handler = if filtered.contains(&h.event) && plan.action(h.action).writes.len != 0 {
+                format!("{}({e},{handler}{control})", self.uses.rt("filterInput"))
             } else {
                 handler
             };
             let (bind, name) = (bind.unwrap_or_default(), h.event.name());
             let _ = write!(self.out, "{on}({e},\"{name}\",{handler}{bind});");
         }
-        if panel {
-            let tp = self.uses.rt("tp");
-            let _ = write!(self.out, "{tp}({e},{e}=>{{");
+        if panel || route {
+            let wrap = self.uses.rt(if panel { "tp" } else { "rc" });
+            let _ = write!(self.out, "{wrap}({e},{e}=>{{");
         }
         let mut slot = None;
         self.status_scope(
             i,
             &e,
             status_owner,
-            panel && self.dev_reload,
+            (panel || route) && self.dev_reload,
             scope,
-            |em, sc| {
+            |em, sc, same_scope| {
                 if virtualized {
                     em.collection_children(i, &e, sc, &edges)
                 } else {
-                    slot = em.mount_children(i, &parent_of_children, sc, !status_owner)?;
+                    slot = em.mount_children(i, &parent_of_children, sc, same_scope)?;
                     Ok(())
                 }
             },
         )?;
         self.live_time(i, element, &e, scope)?;
-        if panel {
-            self.out.push_str("});");
+        if panel || route {
+            if let Some(sh) = self.shared_node_js(i, scope) {
+                let _ = write!(self.out, "}},{sh});");
+            } else {
+                self.out.push_str("});");
+            }
         }
         Ok(slot)
     }
 }
 
-/// A drag's `url`, `files` or files and names: bound even when constant, for
-/// `drag.js`'s hooks to admit as the runner does on other hosts (LLP 1094.000
-/// D1, D2, D14).
-pub fn admitted_on_the_page(id: u16) -> bool {
-    id == PropId::DataTransferUrl as u16
-        || id == PropId::DataTransferFiles as u16
-        || id == PropId::DataTransferEntries as u16
-}
+pub use navigation::admitted_on_the_page;

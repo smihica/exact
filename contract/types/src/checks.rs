@@ -8,6 +8,7 @@ use contract_syntax::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod drag_html;
 mod midi;
 mod observe;
 mod open_url;
@@ -231,6 +232,7 @@ impl Shapes {
             .chain(
                 self.map
                     .keys()
+                    .chain(self.enums.keys())
                     .map(String::as_str)
                     .filter(|name| !primitives.contains(name)),
             )
@@ -784,7 +786,7 @@ pub(super) fn check_command(
     if name == "exitFullscreen" && !args.is_empty() {
         return err(
             "type-exit-fullscreen",
-            "`exitFullscreen()` takes no arguments: the document (on the Mac, the window) leaves full screen",
+            "`exitFullscreen()` takes no arguments",
             span,
         );
     }
@@ -882,6 +884,9 @@ pub(super) fn check_command(
     if name == "share" {
         return share_args(args, scope, shapes, span);
     }
+    if name == "showFile" {
+        return pickers::show_file_args(args, scope, shapes, span);
+    }
     if name == "saveFile" {
         return pickers::save_file_args(args, scope, shapes, span);
     }
@@ -931,6 +936,7 @@ pub(super) fn check_command(
     if [
         "fastSeek",
         "load",
+        "requestFullscreen",
         "requestPictureInPicture",
         "exitPictureInPicture",
     ]
@@ -1168,10 +1174,28 @@ pub(super) fn check_view(nodes: &[Node], scope: &Scope, shapes: &Shapes, sink: &
                 subject,
                 some,
                 none,
+                span,
                 ..
             } => {
                 let item = match infer(subject, scope, shapes) {
-                    Ok(Ty::Option(item)) => Some(*item),
+                    Ok(Ty::Option(item)) => {
+                        let cases = crate::value_match::block_cases(
+                            &some.0,
+                            &item,
+                            some.1.first(),
+                            |n| match n {
+                                Node::When {
+                                    cond, otherwise, ..
+                                } => Some((cond, otherwise.first())),
+                                _ => None,
+                            },
+                            *span,
+                        );
+                        if let Err(e) = cases {
+                            sink.push(e);
+                        }
+                        Some(*item)
+                    }
                     Ok(st) => {
                         sink.push(TypeError {
                             id: "type-match-subject",
@@ -1201,29 +1225,40 @@ pub(super) fn check_view(nodes: &[Node], scope: &Scope, shapes: &Shapes, sink: &
 /// One element attribute's value.
 fn check_attr(a: &Attr, scope: &Scope, shapes: &Shapes) -> Result<(), TypeError> {
     if a.name == "class" {
-        // `class=Name` names a `style`, resolved at lowering; `class=(cond ?
-        // A : B)` chooses between two, and only its condition is typed here.
-        return match &a.value {
-            Expr::Ident(..) => Ok(()),
-            Expr::Ternary(cond, yes, no, _)
-                if matches!((&**yes, &**no), (Expr::Ident(..), Expr::Ident(..))) =>
-            {
-                let tc = infer(cond, scope, shapes)?;
-                if tc != Ty::Bool {
-                    return err(
+        // `class=Name`, `class=none`, or a nested ternary tree of styles / `none`
+        // (resolved at lowering); only its conditions are typed here.
+        if let Err(error) = contract_syntax::class::leaves(&a.value) {
+            return match error {
+                contract_syntax::class::ClassError::Invalid(_) => err(
+                    "type-class-name",
+                    "`class=` names a style declared with `style Name`, `none`, or chooses among styles: `class=(cond ? A : B)`",
+                    a.span,
+                ),
+                contract_syntax::class::ClassError::TooManyLeaves { count, limit, span } => err(
+                    "type-class-limit",
+                    format!("`class=` chooses among {count} style arms; at most {limit} are allowed"),
+                    span,
+                ),
+            };
+        }
+        let mut first_error = None;
+        contract_syntax::class::for_each_cond(&a.value, &mut |cond| {
+            if first_error.is_some() {
+                return;
+            }
+            match infer(cond, scope, shapes) {
+                Ok(Ty::Bool) => {}
+                Ok(tc) => {
+                    first_error = Some(err(
                         "type-condition",
                         format!("a condition must be a bool, given `{tc}`"),
                         cond.span(),
-                    );
+                    ));
                 }
-                Ok(())
+                Err(e) => first_error = Some(Err(e)),
             }
-            _ => err(
-                "type-class-name",
-                "`class=` names a style declared with `style Name`, or chooses between two: `class=(cond ? A : B)`",
-                a.span,
-            ),
-        };
+        });
+        return first_error.unwrap_or(Ok(()));
     }
     if a.name == "dataTransfer" {
         return transfer::check(&a.value, scope, shapes);
@@ -1318,12 +1353,12 @@ fn handler_action(
         _ => return None,
     };
     match scope.lookup(name) {
-        Some((Ref::Action(_) | Ref::Prop(_), Ty::Action(params))) => {
+        Some((target @ (Ref::Action(_) | Ref::Prop(_)), Ty::Action(params))) => {
             // A call with any count of arguments, `pick()` too: `infer`
             // would type it as the fn.
             if matches!(value, Expr::Call(..)) && shapes.fns.contains_key(name) {
                 let checked =
-                    super::component::action_call(name, params, args, span, scope, shapes);
+                    super::component::action_call(name, target, params, args, span, scope, shapes);
                 return Some(checked.map(|_| ()));
             }
             None
@@ -1362,7 +1397,7 @@ fn glass_group_value(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, Typ
             match ta.unify(&tb) {
                 Some(t) => Ok(t),
                 None if either(&ta, &tb) => Ok(Ty::Unknown),
-                None => Err(disagree(e, &ta, &tb)),
+                None => Err(disagree(e, &ta, &tb, shapes)),
             }
         }
         Expr::Let {
@@ -1423,7 +1458,7 @@ fn style_value(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeError
     match ta.unify(&tb) {
         Some(t) => Ok(t),
         None if dimension(&ta) && dimension(&tb) => Ok(Ty::Unknown),
-        None => Err(disagree(e, &ta, &tb)),
+        None => Err(disagree(e, &ta, &tb, shapes)),
     }
 }
 

@@ -4,7 +4,7 @@
 // mounts (rt.js `c2`), as the wasm host fetches its glue; an app without one
 // never loads it (LLP 1047).
 //
-// `canvas2d-glue.js` is the wasm host's file, unchanged: it watches each
+// `canvas2d-glue.js` is shared with the wasm host. It watches each
 // canvas's content box with a ResizeObserver and replays stamped lists into
 // the element's CanvasRenderingContext2D. It talks to "the wasm" by name
 // (`exact.wasm.exact_canvas_geometry`, `exact_advance`, `exact_canvas_fonts`,
@@ -32,6 +32,7 @@ function client(logic) {
   const call = fill => {
     const w = writer(); w.u32(ABI); w.u8(5); fill(w);
     const { exports: e, session } = logic, bytes = w.done(), p = e.exact_logic_alloc(bytes.length);
+    if (!p && bytes.length) throw new Error(`Rust module refused to allocate ${bytes.length} bytes for draw`);
     new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes);
     const rc = e.exact_logic_draw(session, p, bytes.length);
     e.exact_logic_dealloc(p, bytes.length);
@@ -237,7 +238,11 @@ export function engine(rt) {
     width: r.backing?.w ?? null, height: r.backing?.h ?? null, scale: r.backing?.scale ?? null, stretch: !!r.backing?.stretch,
     colorSpace: r.backing ? (r.backing.p3 ? 'display-p3' : 'srgb') : null, colorType: r.backing ? (r.backing.float16 ? 'float16' : 'unorm8') : null, error: r.error ?? undrawn, refused: r.refused ?? null }));
   if (clock.agent && x.advance) { const advance = x.advance; x.advance = (to, wall, stop) => { const r = advance(to, wall, stop); frame(); return r; }; }
-  const glue = x.canvas2dGlue({ views: rt.views, now: () => clock.now });
+  const glue = x.canvas2dGlue({
+    views: rt.views, now: () => clock.now,
+    appURL: path => import(new URL('./picker-glue.js', import.meta.url).href).then(() => x.appURL(path, data.appId)),
+    track: promise => { inflight.n++; promise.finally(() => inflight.n--); },
+  });
   // A capture's canvas (ts-data.js `captureCanvas`): the runner's checks
   // (runner/src/runner/canvas2d.rs `capture`), then the glue's encoding.
   x.canvas2dCapture = (surface, targets) => {
@@ -315,8 +320,8 @@ export function engine(rt) {
       for (const [id, r] of records) if (r.c === c) {
         records.delete(id);
         glue.op({ id, forget: true });
-        module?.retire(r.lifetime);
         if (r.waiting) inflight.n--;
+        module?.retire(r.lifetime);
       }
     },
   };

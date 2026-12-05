@@ -53,13 +53,15 @@ package struct OwnerUpdateWire: Equatable {
         package init(distance: CGFloat, start: CGFloat, end: CGFloat) { (self.distance, self.start, self.end) = (distance, start, end) }
     }
 
-    /// The owner's chrome (D6): UIKit's vertical bar edge and sidebar availability, and AppKit's auxiliary areas beside
-    /// the screen's camera housing in the owner's space, each `nil` where the toolkit has none.
+    /// The owner's chrome (D6): UIKit's vertical bar edge and sidebar availability, AppKit's auxiliary areas beside the
+    /// screen's camera housing in the owner's space, and tvOS's overscan compensation by its raw value, each `nil` where
+    /// the toolkit has none.
     package struct Chrome: Equatable {
         package var verticalBarEdge: Int?, sidebarAvailable: Bool?, auxiliaryTopLeft: CGRect?, auxiliaryTopRight: CGRect?
-        package init(verticalBarEdge: Int?, sidebarAvailable: Bool?, auxiliaryTopLeft: CGRect? = nil, auxiliaryTopRight: CGRect? = nil) {
+        package var overscan: Int?
+        package init(verticalBarEdge: Int?, sidebarAvailable: Bool?, auxiliaryTopLeft: CGRect? = nil, auxiliaryTopRight: CGRect? = nil, overscan: Int? = nil) {
             (self.verticalBarEdge, self.sidebarAvailable) = (verticalBarEdge, sidebarAvailable)
-            (self.auxiliaryTopLeft, self.auxiliaryTopRight) = (auxiliaryTopLeft, auxiliaryTopRight)
+            (self.auxiliaryTopLeft, self.auxiliaryTopRight, self.overscan) = (auxiliaryTopLeft, auxiliaryTopRight, overscan)
         }
     }
 
@@ -85,13 +87,21 @@ package struct OwnerUpdateWire: Equatable {
     package var windowMap: CGAffineTransform?
     package var configuration: UInt64?
     package var regions: [Region]?
+    /// Where a paired search receives in the owner (LLP 1127.000 D2): the eligible search field's frame in the owner's
+    /// block space, or `.some(nil)` where none is eligible; `nil` where no paired search receives there.
+    package var paired: CGRect??
+    /// Whether the owner holds the keyboard's editor, whose keyboard toolbars ride the keys (LLP 1123 D7).
+    package var holdsEditor = false
+    /// The owner view's bounds that `keyboard` was converted into, where reported (LLP 1123 D2, D7).
+    package var bounds: CGSize?
 
     package init() {}
 
     package static func == (a: Self, b: Self) -> Bool {
         a.band == b.band && a.contributions == b.contributions && a.margins == b.margins && a.keyboard == b.keyboard
             && a.segments == b.segments && a.barRegions == b.barRegions && a.chrome == b.chrome && a.windowMap == b.windowMap
-            && a.configuration == b.configuration && a.regions == b.regions
+            && a.configuration == b.configuration && a.regions == b.regions && a.paired == b.paired && a.holdsEditor == b.holdsEditor
+            && a.bounds == b.bounds
             && a.chain.map(\.target) == b.chain.map(\.target) && a.chain.map(\.kinds) == b.chain.map(\.kinds)
             && a.relations.map(\.relation) == b.relations.map(\.relation) && a.relations.map(\.target) == b.relations.map(\.target)
     }
@@ -104,7 +114,9 @@ package struct OwnerUpdateWire: Equatable {
     /// each edge's bar region, the chrome, its vertical bar edge, its sidebar's availability and its auxiliary areas each
     /// optional, the
     /// window map, its six terms in `CGAffineTransform`'s order, the configuration's identity (`u64`) and the reserved
-    /// regions after their count, each its identity, kind, frame, margins and an active byte.
+    /// regions after their count, each its identity, kind, frame, margins and an active byte; then the paired search
+    /// after a presence byte, its field after another, whether the owner holds the keyboard's editor, 0 or 1, and the
+    /// owner view's bounds after a presence byte, width and height.
     package func encode() -> Data {
         var w = WireOut()
         w.optional(band) { $0.edges($1) }
@@ -135,10 +147,14 @@ package struct OwnerUpdateWire: Equatable {
             w.optional(c.sidebarAvailable) { $0.u8($1 ? 1 : 0) }
             w.optional(c.auxiliaryTopLeft) { $0.rect($1) }
             w.optional(c.auxiliaryTopRight) { $0.rect($1) }
+            w.optional(c.overscan) { $0.u8(UInt8($1)) }
         }
         w.windowMap(windowMap)
         w.optional(configuration) { $0.u64($1) }
         w.regions(regions)
+        w.optional(paired) { w, field in w.optional(field) { $0.rect($1) } }
+        w.u8(holdsEditor ? 1 : 0)
+        w.optional(bounds) { w, s in w.f32(s.width); w.f32(s.height) }
         return w.out
     }
 
@@ -174,19 +190,22 @@ package struct SessionUpdateWire: Equatable {
     package var windowMap: CGAffineTransform?
     package var configuration: UInt64?
     package var regions: [OwnerUpdateWire.Region]?
+    /// The session's margins (LLP 1123 D13, "The session's margins"): the view's safe-area inset on each edge D1's
+    /// fitting sets the page's area in by.
+    package var margins: OwnerUpdateWire.Edges = .zero
 
     package init() {}
 
     package static func == (a: Self, b: Self) -> Bool {
         a.band == b.band && a.keyboard == b.keyboard && a.keyboardPolicy == b.keyboardPolicy && a.windowMap == b.windowMap
-            && a.configuration == b.configuration && a.regions == b.regions
+            && a.configuration == b.configuration && a.regions == b.regions && a.margins == b.margins
             && a.chain.map(\.target) == b.chain.map(\.target) && a.chain.map(\.kinds) == b.chain.map(\.kinds)
             && a.relations.map(\.relation) == b.relations.map(\.relation) && a.relations.map(\.target) == b.relations.map(\.target)
     }
 
     /// The kernel's encoding: the band, top, right, bottom, left; the targets and the keyboard as an owner update's;
     /// the policy, a byte, 0 for none and else 1 more than its index; the window map, the configuration and the
-    /// reserved regions as an owner update's.
+    /// reserved regions as an owner update's; the margins, top, right, bottom, left.
     package func encode() -> Data {
         var w = WireOut()
         w.edges(band)
@@ -196,6 +215,7 @@ package struct SessionUpdateWire: Equatable {
         w.windowMap(windowMap)
         w.optional(configuration) { $0.u64($1) }
         w.regions(regions)
+        w.edges(margins)
         return w.out
     }
 }

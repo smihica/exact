@@ -9,9 +9,10 @@ import { Readable } from 'node:stream';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { encodePng } from './png.mjs';
-import { join } from 'node:path';
-import { failureMark, backendFetchPrefixes, churnLines, disabledExpectation, focusedExpectation, layoutExpectation, nativeFetchOrigins, NO_FAILURES, perfExpectation, pickHint, propertyHolds, testMutationClock, refusalExpectation, refuseDisabled, reloadWeb, runTests, serverRequest, testScope, textExpectation, treeExpectation, unarranged } from './agent-test.mjs';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { failureMark, backendFetchPrefixes, churnLines, disabledExpectation, focusedExpectation, layoutExpectation, nativeFetchOrigins, NO_FAILURES, perfExpectation, pickHint, testMutationClock, refusalExpectation, refuseDisabled, reloadWeb, runTests, serverRequest, testScope, textExpectation, treeExpectation, unarranged } from './agent-test.mjs';
 import { axFindings } from './agent-ax.mjs';
+import { cargoEnvironment } from './cargo-check.mjs';
 import { withEpoch } from './agent-launch.mjs';
 import { serveBuildTree } from '../host/web/serve.mjs';
 import { sitePages } from '../host/web-js/render.mjs';
@@ -23,26 +24,6 @@ const engineTest = await engineTests();
 const scratches = [];
 const scratch = (prefix) => { const dir = mkdtempSync(join(tmpdir(), prefix)); scratches.push(dir); return dir; };
 afterAll(() => { for (const dir of scratches) rmSync(dir, { recursive: true, force: true }); });
-
-test('always predicates preserve JSON types, option kinds and the previous state', () => {
-  const state = { slots: { n: 2, flag: false, absent: null, answer: { ok: true }, empty: [], text: '2' }, derives: { doubled: 4 } };
-  const check = (name, test, rest = {}, previous) => propertyHolds({ name, test, ...rest }, state, previous);
-  expect(check('n', 'whole')).toBe(true);
-  expect(check('text', 'whole')).toBe(false);
-  expect(check('doubled', 'at-least', { number: 4 })).toBe(true);
-  expect(check('doubled', 'at-most', { number: 3 })).toBe(false);
-  expect(check('text', 'at-least', { number: 1 })).toBe(false);
-  expect(check('n', 'in', { values: [{ kind: 'number', value: 2 }] })).toBe(true);
-  expect(check('text', 'in', { values: [{ kind: 'number', value: 2 }] })).toBe(false);
-  expect(check('absent', 'in', { values: [{ kind: 'none' }] })).toBe(true);
-  expect(check('answer', 'in', { values: [{ kind: 'some' }] })).toBe(true);
-  expect(check('absent', 'in', { values: [{ kind: 'some' }] })).toBe(false);
-  expect(check('empty', 'equal', { value: { kind: 'empty-list' } })).toBe(true);
-  expect(check('missing', 'in', { values: [{ kind: 'some' }] })).toBe(false);
-  expect(check('flag', 'stays', { value: { kind: 'bool', value: true } }, { slots: { flag: true } })).toBe(false);
-  expect(check('flag', 'stays', { value: { kind: 'bool', value: true } }, { slots: { flag: false } })).toBe(true);
-  expect(check('flag', 'stays', { value: { kind: 'bool', value: true } })).toBe(true);
-});
 
 test('device properties see boot, typing and clock changes, and reset stays between tests', async () => {
   const dir = scratch('exact-properties-'), contract = join(dir, 'app.contract'), file = join(dir, 'app.test.contract');
@@ -176,11 +157,13 @@ test "wrong paint"
   } finally { server.close(); rmSync(dir, { recursive: true, force: true }); }
 }, 180_000);
 
-test('the fetch-loading-error recipe passes its own test', async () => {
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  const dir = mkdtempSync(join(root, 'target/fetch-recipe-'));
-  const previousApp = process.env.EXACT_APP_DIR;
-  const dist = join(dir, 'dist'), file = join(dir, 'app.test.contract');
+engineTest.chromium.each([
+  ['docs/recipes/fetch-loading-error.md', 2],
+  ['docs/recipes/feature-sources.md', 0],
+])('%s passes its own test', async (recipeFile, expectedRequests) => {
+  const root = fileURLToPath(new URL('..', import.meta.url)), name = basename(recipeFile, '.md');
+  const dir = mkdtempSync(join(root, `target/${name}-recipe-`));
+  const dist = join(dir, 'dist'), testFiles = [];
   const posts = Array.from({ length: 10 }, (_, i) => ({ title: `Post ${i}` }));
   let requests = 0;
   const server = createServer((req, res) => {
@@ -193,29 +176,41 @@ test('the fetch-loading-error recipe passes its own test', async () => {
   try {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const origin = `http://127.0.0.1:${server.address().port}`;
-    const recipe = readFileSync(join(root, 'docs/recipes/fetch-loading-error.md'), 'utf8')
-      .replaceAll('https://jsonplaceholder.typicode.com', origin);
-    for (const [language, name] of [['contract', 'app.contract'], ['ts', 'app.ts'], ['contract-test', 'app.test.contract']]) {
-      const blocks = [...recipe.matchAll(new RegExp('^```' + language + '\\n([\\s\\S]*?)^```$', 'gm'))];
-      expect(blocks.length, language).toBe(1);
-      writeFileSync(join(dir, name), blocks[0][1]);
+    const recipe = readFileSync(join(root, recipeFile), 'utf8').replaceAll('https://jsonplaceholder.typicode.com', origin);
+    const defaults = { contract: 'app.contract', ts: 'app.ts', 'contract-test': 'app.test.contract' };
+    const files = new Map(), conflicts = [];
+    for (const match of recipe.matchAll(/^```(contract-test|contract|ts)(?:[ \t]+([^\n]*))?\n([\s\S]*?)^```$/gm)) {
+      const [, language, name, body] = match;
+      const at = `${recipeFile}:${recipe.slice(0, match.index).split('\n').length}`;
+      const path = resolve(dir, name?.trim() || defaults[language]);
+      expect(path.startsWith(dir + sep), `${at}: recipe file must stay inside the fixture: ${name}`).toBe(true);
+      const previous = files.get(path);
+      if (previous) conflicts.push(`${at} and ${previous.at} both write ${relative(dir, path)}`);
+      else files.set(path, { at, body });
+      if (language === 'contract-test') testFiles.push(path);
     }
+    expect(conflicts, conflicts.join('\n')).toEqual([]);
+    for (const name of [defaults.contract, defaults.ts]) {
+      expect(files.has(join(dir, name)), `${recipeFile}: missing ${name}`).toBe(true);
+    }
+    for (const [path, { body }] of files) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, body);
+    }
+    expect(testFiles).toHaveLength(1);
     writeFileSync(join(dir, 'app.json'), JSON.stringify({
-      name: 'Fetch Recipe', app: { id: 'test.fetch-recipe', name: 'Fetch Recipe' }, host: { web: {} }, rust: false,
+      name, app: { id: `test.${name}`, name }, host: { web: {} }, rust: false,
     }));
-    const build = spawnSync(process.execPath, ['host/web-js/build.mjs', 'fetch-recipe', '--out', dist, '--render', 'none'], {
+    const build = spawnSync(process.execPath, ['host/web-js/build.mjs', name, '--out', dist, '--render', 'none'], {
       cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8',
     });
     expect(build.status, build.stdout + build.stderr).toBe(0);
     const result = await runTests({
-      host: 'web', app: dir, file, webDist: dist, url: `${origin}/`, env: { XDG_CACHE_HOME: join(dir, 'cache') },
+      host: 'web', app: dir, file: testFiles[0], webDist: dist, url: `${origin}/`, env: { XDG_CACHE_HOME: join(dir, 'cache') },
     });
-    expect(result.results.map(t => t.failures)).toEqual([[]]);
-    expect([result.passed, result.failed]).toEqual([1, 0]);
-    expect(requests).toBe(2);
+    expect(result).toMatchObject({ passed: 1, failed: 0, results: [{ failures: [] }] });
+    expect(requests).toBe(expectedRequests);
   } finally {
-    if (previousApp === undefined) delete process.env.EXACT_APP_DIR;
-    else process.env.EXACT_APP_DIR = previousApp;
     await new Promise(resolve => server.close(resolve));
     rmSync(dir, { recursive: true, force: true });
   }
@@ -412,7 +407,7 @@ component App
       });
     };
     if (how === 'rust') {
-      const child = Bun.spawn(['cargo', 'build', '--profile', 'host-dev', '-p', 'caltrain-linux', '--bin', 'caltrain-render'], {cwd: root, stdout: 'pipe', stderr: 'pipe'});
+      const child = Bun.spawn(['cargo', 'build', '--profile', 'host-dev', '-p', 'caltrain-linux', '--bin', 'caltrain-render'], {cwd: root, env: cargoEnvironment(), stdout: 'pipe', stderr: 'pipe'});
       const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
       expect(status, stdout + stderr).toBe(0);
     }
@@ -1229,6 +1224,10 @@ test('expect perf reads a resource\'s asks and a component\'s or a view\'s work'
   expect(perfExpectation({ ...measured, whole: { sites: [] } }, { subject: 'query', target: 'a', compare: '==', value: 0 })).toContain('counts no resource asks');
   measured.whole.resources = [1, 5].map((asked, i) => ({ name: 'channelList', member: `channelList[${i + 1}]`, asked }));
   expect(at('query', 'channelList', '==', 6)).toBeNull();
+  // A read past `perf`'s bounds (LLP 1079 D2) lists some sites only: asks still count, a count over its sites is refused.
+  measured.whole = { ...measured.whole, truncated: true, walked: 513 };
+  expect([at('query', 'channelList', '==', 6), at('built', 'member-sheet', '==', 5)]).toEqual([null, null]);
+  expect(at('built', 'Rail', '==', 3)).toBe('`expect perf built "Rail"` cannot be counted: the `perf` block at line 3 read the whole page past a `perf` read\'s bounds (500 sites, 20000 views; 513 walked), which leaves sites out; name the `testId` of a view that holds fewer');
 });
 
 test('a test scoped on macos runs under the mac alias and the sample host too', () => {
@@ -1301,14 +1300,23 @@ test('a fault on a path is armed under the API, and fails that API\'s absolute U
   } finally { delete globalThis.__exactFaults; }
 });
 
+// The head of a child script that runs `runTests` over a stand-in session: `stubOpen` replaces `open` over the real
+// `agent.mjs`, so a name that module gains still links.
+const AGENT_MODULE = JSON.stringify(fileURLToPath(new URL('./agent.mjs', import.meta.url)));
+const AGENT_TEST_MODULE = JSON.stringify(fileURLToPath(new URL('./agent-test.mjs', import.meta.url)));
+const stubAgentHeader = `
+    import assert from 'node:assert/strict';
+    import { mock } from 'bun:test';
+    import * as agent from ${AGENT_MODULE};
+    const stubOpen = (open) => mock.module(${AGENT_MODULE}, () => ({ ...agent, open }));
+`;
+
 // Run with a private module registry: only the carrier is stubbed, not compilation or backend resets.
 test('fresh resets Snapback beside an owned app server, with file and test seeds', () => {
   const dir = mkdtempSync(join(tmpdir(), 'exact-mixed-fresh-'));
-  const script = join(dir, 'check.mjs'), module = fileURLToPath(new URL('./agent-test.mjs', import.meta.url));
-  writeFileSync(script, `
-    import assert from 'node:assert/strict';
+  const script = join(dir, 'check.mjs');
+  writeFileSync(script, stubAgentHeader + `
     import { mkdirSync, writeFileSync } from 'node:fs';
-    import { mock } from 'bun:test';
     const dir = ${JSON.stringify(dir)};
     writeFileSync(dir + '/app.contract', 'component App\\n  view\\n    text \"Test\"\\n');
     const resets = [], probes = [];
@@ -1323,11 +1331,11 @@ test('fresh resets Snapback beside an owned app server, with file and test seeds
     const file = dir + '/app.test.contract';
     writeFileSync(file, 'fresh\\ntest "file reset"\\n  expect state ready == true\\ntest "seeded reset"\\n  fresh "seed.json"\\n  expect state ready == true\\n');
     let starts = 0, opens = 0;
-    mock.module(${JSON.stringify(fileURLToPath(new URL('./agent.mjs', import.meta.url)))}, () => ({open: async () => {
+    stubOpen(async () => {
       assert.equal(resets.length, ++opens, 'reset precedes opening');
       return {host:'linux', now:0, op:async()=>({clock:0, lines:[]}), clock:async()=>({}), state:async()=>({mutationRequests:0,slots:{ready:true}}), logs:async()=>({lines:[]}), close:async()=>{}};
-    }}));
-    const {runTests} = await import(${JSON.stringify(module)});
+    });
+    const {runTests} = await import(${AGENT_TEST_MODULE});
     try {
       const r = await runTests({host:'linux', app:dir, file, webDist:dir + '/dist', running:{beforeTest:async()=>{starts++}, check(){}}});
       assert.equal(r.failed, 0, JSON.stringify(r));
@@ -1350,11 +1358,10 @@ test('fresh resets Snapback beside an owned app server, with file and test seeds
 test('a missing build stops a test run at its first test', () => {
   const dir = mkdtempSync(join(tmpdir(), 'exact-test-nobuild-')), script = join(dir, 'check.mjs');
   writeFileSync(join(dir, 'app.contract'), 'component App\n  view\n    text "Test"\n'); writeFileSync(join(dir, 'app.test.contract'), 'test "one"\n  expect state ready == true\ntest "two"\n  expect state ready == true\n');
-  writeFileSync(script, `
-    import assert from 'node:assert/strict'; import {mock} from 'bun:test';
+  writeFileSync(script, stubAgentHeader + `
     let opens = 0, missing = true;
-    mock.module(${JSON.stringify(fileURLToPath(new URL('./agent.mjs', import.meta.url)))}, () => ({open: async (o) => { opens++; assert.equal(o.ax, true, 'the launch asks for the accessibility runtime (D15)'); throw Object.assign(new Error('run bun exact.mjs android first'), {missingBuild: missing}); }}));
-    const {runTests} = await import(${JSON.stringify(fileURLToPath(new URL('./agent-test.mjs', import.meta.url)))});
+    stubOpen(async (o) => { opens++; assert.equal(o.ax, true, 'the launch asks for the accessibility runtime (D15)'); throw Object.assign(new Error('run bun exact.mjs android first'), {missingBuild: missing}); });
+    const {runTests} = await import(${AGENT_TEST_MODULE});
     const run = () => runTests({host:'linux', app:${JSON.stringify(dir)}, file:${JSON.stringify(join(dir, 'app.test.contract'))}, running:{beforeTest:async()=>{}, check(){}}, ax:true});
     await assert.rejects(run(), /run bun exact.mjs android first/); assert.equal(opens, 1);
     missing = false; opens = 0;
@@ -1368,15 +1375,13 @@ test('replay selects the original ordinal among duplicate names and host variant
   const dir = mkdtempSync(join(tmpdir(), 'exact-test-ordinal-')), script = join(dir, 'check.mjs');
   writeFileSync(join(dir, 'app.contract'), 'component App\n  view\n    text "Test"\n');
   writeFileSync(join(dir, 'app.test.contract'), 'test "same" on web\n  expect state ready == false\ntest "same" on linux\n  expect state ready == true\ntest "same"\n  expect state ready == false\n');
-  writeFileSync(script, `
-    import assert from 'node:assert/strict';
-    import {mock} from 'bun:test';
+  writeFileSync(script, stubAgentHeader + `
     let opened = 0;
-    mock.module(${JSON.stringify(fileURLToPath(new URL('./agent.mjs', import.meta.url)))}, () => ({open: async () => {
+    stubOpen(async () => {
       opened++;
       return {host:'linux', now:0, op:async()=>({clock:0,lines:[]}), clock:async()=>({}), state:async()=>({mutationRequests:0,slots:{ready:true}}), logs:async()=>({lines:[]}), close:async()=>{}};
-    }}));
-    const {runTests} = await import(${JSON.stringify(fileURLToPath(new URL('./agent-test.mjs', import.meta.url)))});
+    });
+    const {runTests} = await import(${AGENT_TEST_MODULE});
     const r = await runTests({host:'linux', app:${JSON.stringify(dir)}, file:${JSON.stringify(join(dir, 'app.test.contract'))}, testIndex:1,
       atEnd:async(s,t)=>{assert.equal(t.index,1);return {keep:true};}});
     assert.equal(r.failed,0,JSON.stringify(r));
@@ -1395,15 +1400,13 @@ test('at keeps the origin of a remote web test', () => {
   const dir = mkdtempSync(join(tmpdir(), 'exact-remote-at-')), script = join(dir, 'check.mjs');
   writeFileSync(join(dir, 'app.contract'), 'component App\n  view\n    text "Test"\n');
   writeFileSync(join(dir, 'app.test.contract'), 'test "remote route"\n  at "/settings?panel=account#name"\n  expect state ready == true\n');
-  writeFileSync(script, `
-    import assert from 'node:assert/strict';
-    import { mock } from 'bun:test';
+  writeFileSync(script, stubAgentHeader + `
     const urls = [];
-    mock.module(${JSON.stringify(fileURLToPath(new URL('./agent.mjs', import.meta.url)))}, () => ({ open: async options => {
+    stubOpen(async options => {
       urls.push(options.url);
       return {host:'web',now:0,op:async()=>({clock:0,lines:[]}),clock:async()=>({}),state:async()=>({mutationRequests:0,slots:{ready:true}}),logs:async()=>({lines:[]}),close:async()=>{}};
-    }}));
-    const {runTests} = await import(${JSON.stringify(fileURLToPath(new URL('./agent-test.mjs', import.meta.url)))});
+    });
+    const {runTests} = await import(${AGENT_TEST_MODULE});
     const result = await runTests({host:'web',app:${JSON.stringify(dir)},file:${JSON.stringify(join(dir, 'app.test.contract'))},url:'http://fixture.invalid:4321/'});
     assert.equal(result.failed, 0, JSON.stringify(result));
     assert.deepEqual(urls, ['http://fixture.invalid:4321/settings?panel=account#name']);
@@ -1417,15 +1420,13 @@ test('the APK carrier skips a test that names a size, saying why, and refuses a 
   const dir = mkdtempSync(join(tmpdir(), 'exact-test-apk-size-')), script = join(dir, 'check.mjs');
   writeFileSync(join(dir, 'app.contract'), 'component App\n  view\n    text "Test"\n');
   writeFileSync(join(dir, 'app.test.contract'), 'test "wide"\n  size 1280x800\n  expect state ready == true\ntest "phone"\n  expect state ready == true\n');
-  writeFileSync(script, `
-    import assert from 'node:assert/strict';
-    import {mock} from 'bun:test';
+  writeFileSync(script, stubAgentHeader + `
     const sizes = [];
-    mock.module(${JSON.stringify(fileURLToPath(new URL('./agent.mjs', import.meta.url)))}, () => ({open: async (o) => {
+    stubOpen(async (o) => {
       sizes.push(o.size);
       return {host:'android', now:0, op:async()=>({clock:0,lines:[]}), clock:async()=>({}), state:async()=>({mutationRequests:0,slots:{ready:true}}), logs:async()=>({lines:[]}), close:async()=>{}};
-    }}));
-    const {runTests} = await import(${JSON.stringify(fileURLToPath(new URL('./agent-test.mjs', import.meta.url)))});
+    });
+    const {runTests} = await import(${AGENT_TEST_MODULE});
     const file = ${JSON.stringify(join(dir, 'app.test.contract'))};
     const r = await runTests({host:'android', reader:true, app:${JSON.stringify(dir)}, file});
     assert.equal(r.failed, 0, JSON.stringify(r));
@@ -1449,18 +1450,16 @@ test('single-value page facts replay by canonical name and drive-only forms are 
   const pageFacts = {frozen:'false', 'visibility-state':'hidden', online:'false', 'can-share':'false', 'can-share-files':'false', 'can-share-pictures':'false', 'can-open-files':'false', 'iframe-partition':'false', 'has-focus':'false', 'keyboard-navigation':'true', 'bold-text':'true', 'root-font-size':'24px', 'display-scale':'2', 'gpu-tier':'low'};
   const driveOnly = {posture:'folded', segments:'2x1', gap:'40', mode:'density=compact', Segments:'2x1', Mode:'density=compact'};
   writeFileSync(join(dir, 'app.test.contract'), `test "page facts"\n${Object.entries(pageFacts).map(([name,value]) => `  prefer ${name} ${JSON.stringify(value)}\n`).join('')}  expect state ready == true\n  prefer Online true\n  prefer rootFontSize "28px"\n  reload\n  expect state ready == true\n${Object.entries(driveOnly).map(([name,value]) => `test "refuse ${name}"\n  prefer ${name} ${JSON.stringify(value)}\n`).join('')}`);
-  writeFileSync(script, `
-    import assert from 'node:assert/strict';
-    import {mock} from 'bun:test';
+  writeFileSync(script, stubAgentHeader + `
     import {preferGroups} from ${JSON.stringify(fileURLToPath(new URL('./agent-prefer.mjs', import.meta.url)))};
     let page, opens = 0, calls = [];
-    mock.module(${JSON.stringify(fileURLToPath(new URL('./agent.mjs', import.meta.url)))}, () => ({open: async () => {
+    stubOpen(async () => {
       opens++; page = {};
       return {host:'linux', now:0, prefer:async facts=>{calls.push(facts); Object.assign(page,preferGroups(facts).page); return {};},
         op:async()=>({clock:0,lines:[]}), clock:async()=>({}), state:async()=>({mutationRequests:0,slots:{ready:true}}),
         logs:async()=>({lines:[]}), close:async()=>{}};
-    }}));
-    const {runTests} = await import(${JSON.stringify(fileURLToPath(new URL('./agent-test.mjs', import.meta.url)))});
+    });
+    const {runTests} = await import(${AGENT_TEST_MODULE});
     const expected = {...preferGroups(${JSON.stringify(pageFacts)}).page, online:true, 'root-font-size':28};
     const r = await runTests({host:'linux', app:${JSON.stringify(dir)}, file:${JSON.stringify(join(dir, 'app.test.contract'))},
       atEnd:async(s,t)=>{if(t.name === 'page facts') {assert.deepEqual(page,expected); assert.deepEqual(t.launch.media,expected);} return {};}});

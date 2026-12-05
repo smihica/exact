@@ -14,7 +14,7 @@ use crate::error::{KernelError, LayoutError};
 use crate::generated::SafeAreaBar;
 use crate::id::IdMap;
 use crate::sorted::SlotSet;
-use crate::{Display, PositionType, ViewId};
+use crate::{Display, ViewId};
 
 /// The bars a document has, which D9's area and the solve read.
 #[derive(Debug, Clone, Default)]
@@ -89,7 +89,7 @@ pub(crate) fn edge(arena: &NodeArena, slot: u32) -> Option<usize> {
     let style = arena.style(slot);
     let parent = arena.parent(slot)?;
     let position = crate::style::top_layer::layout_position(arena, slot);
-    let out_of_flow = position == PositionType::Absolute || style.display == Display::None;
+    let out_of_flow = position.is_out_of_flow() || style.display == Display::None;
     // A replaced box that holds children lays out none
     let holder = arena.node_type(parent).is_replaced()
         || !arena.observations.owner_layout && super::area::scroll_view(arena, parent);
@@ -156,7 +156,7 @@ impl crate::Kernel {
     /// `Kernel::set_owner_layout` turned a scroller's bars on or off: on, they lie on its
     /// scrollport (D12); off, they stay in its flow, as no bars. The next layout applies it.
     pub(super) fn restyle_scrollport_bars(&mut self) {
-        let (arena, Some(layout)) = (&self.arena, self.layout.as_deref_mut()) else {
+        let (arena, Some(layout)) = (&mut self.arena, self.layout.as_deref_mut()) else {
             return;
         };
         let styled: Vec<u32> = arena.observations.bars.styled.iter().collect();
@@ -195,7 +195,11 @@ impl crate::Kernel {
 
 /// Restyles `parent`, whose children may have become bars or stopped being ones, which moves its
 /// slots and its reservations (D11, D12).
-fn restyle_bars_of(arena: &NodeArena, layout: &mut dyn crate::layout::LayoutMirror, parent: u32) {
+fn restyle_bars_of(
+    arena: &mut NodeArena,
+    layout: &mut dyn crate::layout::LayoutMirror,
+    parent: u32,
+) {
     if let Some(node) = arena.taffy(parent) {
         layout.restyle(arena, parent, node);
         layout.mark_dirty(node);
@@ -390,7 +394,7 @@ impl crate::Kernel {
     /// is none of them, nor a parent in a content region's branch, which the region lays out
     /// apart from the frames the solve measures, as it does a reader there; a parent without a
     /// layout box keeps what it had.
-    pub(super) fn check_slots(&mut self, root: u32, keep: bool) -> Vec<u32> {
+    pub(super) fn check_slots(&mut self, root: u32, keep: &dyn Fn(u32) -> bool) -> Vec<u32> {
         let arena = &self.arena;
         if arena.observations.bars.styled.is_empty() {
             return Vec::new();
@@ -421,9 +425,7 @@ impl crate::Kernel {
             .collect();
         let held = &mut self.arena.observations.bars.observed;
         held.retain(|p, _| parents.binary_search(p).is_ok());
-        if keep {
-            held.extend(moved.iter().copied());
-        }
+        held.extend(moved.iter().copied().filter(|(p, _)| keep(*p)));
         moved.into_iter().map(|(p, _)| p).collect()
     }
 }

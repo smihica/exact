@@ -1,7 +1,7 @@
 //! Host-owned viewport answers; never baked or carried device data.
 //! @ref LLP 1039 D1–D3; LLP 1061 D4; LLP 1078 D2
 use super::{DataError, DataSource, Runner, RunnerError};
-use crate::viewport::{Fold, Preferences, Viewport, SOURCE};
+use crate::viewport::{DisplayMode, Fold, Preferences, Viewport, SOURCE};
 use exact_kernel::CommitReceipt;
 use exact_plan::{TypeKind, Value};
 
@@ -19,7 +19,7 @@ impl<D: DataSource> Runner<D> {
         width: f64,
         height: f64,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
-        self.set_view(Some((width, height)), None, None)
+        self.set_view(Some((width, height)), None, None, None)
     }
 
     /// The software keyboard's overlap with the layout viewport, CSS's
@@ -29,30 +29,34 @@ impl<D: DataSource> Runner<D> {
         &mut self,
         height: f64,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
-        self.set_view(None, Some(height), None)
+        self.set_view(None, Some(height), None, None)
     }
 
-    /// The size, keyboard overlap and fold, with the kernel's insets
-    /// and segments as the host has just set them: what changes of a window
-    /// at once, one commit, so no reader sees the keys without the viewport
-    /// they shrank or a rotation's insets without its size (LLP 1039 D9).
+    /// The size, keyboard overlap, fold and display, with the kernel's
+    /// insets and segments as the host has just set them. Readers see a
+    /// window's changed facts together in one commit (LLP 1039 D7, D9).
     /// Anything invalid is journaled and refused, changing nothing.
     pub fn set_view(
         &mut self,
         size: Option<(f64, f64)>,
         keyboard: Option<f64>,
         fold: Option<Fold>,
+        display: Option<(DisplayMode, f32)>,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
         let fold = fold.unwrap_or(self.viewport.fold);
         fold.validate()?;
         let (width, height) = size.unwrap_or((self.viewport.width, self.viewport.height));
-        let viewport = Viewport {
+        let mut viewport = Viewport {
             width,
             height,
             keyboard_height: keyboard.unwrap_or(self.viewport.keyboard_height),
             fold,
             ..self.viewport
         };
+        if let Some((mode, scale)) = display {
+            viewport.preferences.display_mode = mode;
+            viewport.device_pixel_ratio = Some(f64::from(scale));
+        }
         if let Err(error) = viewport.validate() {
             let (width, height) = (exact_num::Shortest(width), exact_num::Shortest(height));
             let keyboard = exact_num::Shortest(viewport.keyboard_height);
@@ -61,8 +65,20 @@ impl<D: DataSource> Runner<D> {
             ));
             return Err(error);
         }
+        let previous_scale = self.kernel.reported_display_scale();
+        if let Some((_, scale)) = display {
+            self.kernel
+                .set_display_scale(scale)
+                .map_err(RunnerError::Kernel)?;
+        }
         let shown = !self.page.hidden;
-        self.as_shown(shown, |r| r.replace_viewport(viewport, "viewport"))
+        let result = self.as_shown(shown, |r| r.replace_viewport(viewport, "viewport"));
+        if display.is_some() && result.is_err() {
+            self.kernel
+                .restore_display_scale_report(previous_scale)
+                .expect("the previous display scale was valid");
+        }
+        result
     }
 
     /// The user's display preferences changed (LLP 1061 D4): re-answer
@@ -94,15 +110,23 @@ impl<D: DataSource> Runner<D> {
             viewport,
             SOURCE,
             |r, _, readers| {
+                let prev_window = r.ids.theme.window;
+                let contrast_moved = r.sync_contrast_window();
                 let result = r.recommit(readers, "preferences").and_then(|receipt| {
-                    if (bold || appearance) && receipt.is_none() {
+                    if (bold || appearance || contrast_moved) && receipt.is_none() {
                         r.commit_again(Vec::new(), "appearance").map(Some)
                     } else {
                         Ok(receipt)
                     }
                 });
-                if bold && result.is_err() {
-                    let _ = r.kernel.set_bold_text(!preferences.bold_text);
+                if result.is_err() {
+                    if bold {
+                        let _ = r.kernel.set_bold_text(!preferences.bold_text);
+                    }
+                    if contrast_moved {
+                        r.ids.theme.window = prev_window;
+                        r.ids.theme.moved = true;
+                    }
                 }
                 result
             },
@@ -130,12 +154,20 @@ impl<D: DataSource> Runner<D> {
     ) -> Result<Option<CommitReceipt>, RunnerError> {
         let geometry = crate::viewport::Geometry::of(&self.kernel);
         let changed = self.viewport_geometry != geometry;
+        let media_changed = self
+            .plan
+            .media_matches_differ(self.viewport.width, viewport.width);
+        let pixel_lengths_changed = self.viewport.device_pixel_ratio != viewport.device_pixel_ratio
+            && self.kernel.has_display_lengths();
         let previous = std::mem::replace(&mut self.viewport_geometry, geometry);
         let result = self.replace_fact(
             |r| &mut r.viewport,
             viewport,
             SOURCE,
             |r, _, mut readers| {
+                if media_changed {
+                    r.ids.media_changed = true;
+                }
                 if changed && readers.is_empty() {
                     readers = r
                         .resource_rows()
@@ -143,10 +175,16 @@ impl<D: DataSource> Runner<D> {
                         .filter_map(|(i, row)| (r.plan.str(row.source) == SOURCE).then_some(i))
                         .collect();
                 }
-                r.recommit(readers, why)
+                let receipt = r.recommit(readers, why)?;
+                if (media_changed || pixel_lengths_changed) && receipt.is_none() {
+                    r.commit_again(Vec::new(), why).map(Some)
+                } else {
+                    Ok(receipt)
+                }
             },
         );
         if result.is_err() {
+            self.ids.media_changed = false;
             previous.restore(&mut self.kernel);
             self.viewport_geometry = previous;
         }

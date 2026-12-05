@@ -104,6 +104,13 @@ test('a text scrolled under a control that stays is read where the control is no
   expect(contrast(add, { fg: [200, 200, 200, 1], room })).toEqual(['#ffffff']); // too light for the page, though its end is under Add
 });
 
+test('the label of a control observed by its slop alone runs into a text like any other', () => {
+  // A control with no `room` stays while a text with `room` scrolls under its label. This one has no box to stay.
+  const point = control(1, 100, 300, 0, 0, { owner: undefined, sized: 'author', tapAreaOnly: true, reach: [[78, 278, 122, 322]] });
+  const items = [point, text(2, 100, 300, 60, 20, { of: 1 }), text(3, 130, 304, 60, 20, { room: { bottom: 60 } })];
+  expect(judge({ viewport: OPEN, owners: [OPEN], items }, null, { host: 'ios' }).map((f) => `${f.kind} ${f.id}`)).toEqual(['overlap 2']);
+});
+
 test('the hinge through a part of more than one line after a scroller names an arrangement', () => {
   const node = (id, parent, type, children = [], props = {}) => [id, { id, parent, type, children, props }];
   const nodes = new Map([
@@ -116,6 +123,8 @@ test('the hinge through a part of more than one line after a scroller names an a
   expect(hints([text(10, 300, 520, 300, 20), control(11, 300, 560, 100, 44), control(12, 470, 560, 100, 44)]))
     .toEqual(['10 4 arrangement', '12 4 arrangement']); // the player's title and its Next, on two lines
   expect(hints([control(11, 300, 560, 100, 44), control(12, 470, 560, 100, 44)])).toEqual(['12  edges']); // one line: a bar
+  const point = control(10, 300, 500, 0, 0, { owner: undefined, tapAreaOnly: true, reach: [[278, 478, 322, 522]] });
+  expect(hints([point, control(11, 300, 560, 100, 44), control(12, 470, 560, 100, 44)])).toEqual(['12  edges']); // slop around an empty box draws no second line
   expect(hints([control(20, 16, 600, 700, 44), control(21, 730, 600, 100, 44)])).toEqual(['20  edges']); // a composer
   expect(hints([control(2, 300, 90, 400, 44), text(30, 300, 140, 400, 20, { of: 2 })])).toEqual(['2  edges']); // before the scroller
   const player = [text(10, 300, 520, 300, 20), control(11, 300, 560, 100, 44), control(12, 470, 560, 100, 44)];
@@ -174,4 +183,128 @@ test('items in distinct popover layers or hidden behind opaque sibling bars do n
     control(10, 20, 595, 100, 44, { on: 90 }),
     control(20, 60, 595, 200, 44, { beneath: bar }),
   ])).toHaveLength(1);
+});
+
+test('inline run foregrounds are checked for contrast even when the paragraph ink passes', () => {
+  const item = text(1, 16, 100, 200, 20, {
+    text: 'Lead DimDark',
+    fg: [255, 255, 255, 1],
+    bg: [0, 0, 0, 1],
+    fgRuns: [
+      { fg: [255, 255, 255, 1], size: 17, weight: 400, text: 'Lead ' },
+      { fg: [16, 16, 18, 1], size: 17, weight: 400, text: 'DimDark' },
+    ],
+  });
+  const findings = judge({ viewport: OPEN, owners: [OPEN], scheme: 'dark', items: [item] }, null, { host: 'ios' })
+    .filter((f) => f.kind === 'contrast');
+  expect(findings).toHaveLength(1);
+  expect(findings[0].text).toBe('DimDark');
+  expect(findings[0].detail.fg).toBe('#101012');
+});
+
+test('inline runs use their own role floor, skip invisible runs, and work over transparent or overridden paragraph ink', () => {
+  // Authored mid-gray inline run (~3.8:1 on black) inside a tertiary-label paragraph must fail the 4.5:1 floor
+  // rather than inheriting the paragraph's relaxed tertiary system-role floor.
+  const authoredUnderRole = text(1, 16, 100, 240, 20, {
+    text: 'Muted Custom',
+    fg: [235, 235, 245, 0.3],
+    fgRole: 'tertiaryLabel',
+    bg: [0, 0, 0, 1],
+    fgRuns: [
+      { fg: [235, 235, 245, 0.3], role: 'tertiaryLabel', size: 17, weight: 400, text: 'Muted ' },
+      { fg: [105, 105, 105, 1], size: 17, weight: 400, text: 'Custom' },
+    ],
+  });
+  const roleFindings = judge({ viewport: OPEN, owners: [OPEN], scheme: 'dark', items: [authoredUnderRole] }, null, { host: 'ios' })
+    .filter((f) => f.kind === 'contrast');
+  expect(roleFindings).toHaveLength(1);
+  expect(roleFindings[0].text).toBe('Custom');
+
+  // Transparent paragraph ink with a visible low-contrast inline run is still checked.
+  const transparentBase = text(2, 16, 140, 240, 20, {
+    text: 'Visible',
+    fg: [0, 0, 0, 0],
+    bg: [0, 0, 0, 1],
+    fgRuns: [{ fg: [24, 24, 24, 1], size: 17, weight: 400, text: 'Visible' }],
+  });
+  expect(judge({ viewport: OPEN, owners: [OPEN], scheme: 'dark', items: [transparentBase] }, null, { host: 'ios' })
+    .filter((f) => f.kind === 'contrast')).toHaveLength(1);
+
+  // Base paragraph ink fully overridden by visible passing runs produces no false positive,
+  // and a zero-opacity run in fgRuns is ignored.
+  const overriddenAndInvisible = text(3, 16, 180, 240, 20, {
+    text: 'Passing',
+    fg: [0, 0, 0, 1],
+    bg: [0, 0, 0, 1],
+    fgRuns: [
+      { fg: [255, 255, 255, 1], size: 17, weight: 400, text: 'Passing' },
+      { fg: [0, 0, 0, 0], size: 17, weight: 400, text: 'Hidden' },
+    ],
+  });
+  expect(judge({ viewport: OPEN, owners: [OPEN], scheme: 'dark', items: [overriddenAndInvisible] }, null, { host: 'ios' })
+    .filter((f) => f.kind === 'contrast')).toEqual([]);
+});
+
+test('inline run own background, fixed authored ink matching a system RGBA, and fitted run size are judged accurately', () => {
+  // White text on a white inline pill inside a black paragraph fails at 1:1 against the pill's own background.
+  const inlinePill = text(1, 16, 100, 240, 20, {
+    text: 'Before WhitePill',
+    fg: [255, 255, 255, 1],
+    bg: [0, 0, 0, 1],
+    fgRuns: [
+      { fg: [255, 255, 255, 1], size: 17, weight: 400, text: 'Before ' },
+      { fg: [255, 255, 255, 1], bg: [255, 255, 255, 1], fixed: true, size: 17, weight: 400, text: 'WhitePill' },
+    ],
+  });
+  const pillFindings = judge({ viewport: OPEN, owners: [OPEN], scheme: 'dark', items: [inlinePill] }, null, { host: 'ios' })
+    .filter((f) => f.kind === 'contrast');
+  expect(pillFindings).toHaveLength(1);
+  expect(pillFindings[0].text).toBe('WhitePill');
+  expect(pillFindings[0].detail.bg).toBe('#ffffff');
+
+  // Authored `#ebebf54d` in dark mode matches tertiaryLabel RGBA, but `fixed: true` prevents role exemption.
+  const authoredMatchesTertiary = text(2, 16, 140, 240, 20, {
+    text: 'FixedDim',
+    fg: [235, 235, 245, 0.3],
+    fgFixed: true,
+    bg: [0, 0, 0, 1],
+  });
+  expect(judge({ viewport: OPEN, owners: [OPEN], scheme: 'dark', items: [authoredMatchesTertiary] }, null, { host: 'ios' })
+    .filter((f) => f.kind === 'contrast')).toHaveLength(1);
+
+  // Fitted 24pt paragraph drawn at 18pt uses 18pt (4.5:1 floor), failing `#888888` on white (3.54:1).
+  const fittedSmall = text(3, 16, 180, 240, 24, {
+    text: 'Fitted',
+    size: 24,
+    fg: [136, 136, 136, 1],
+    bg: [255, 255, 255, 1],
+    fgRuns: [{ fg: [136, 136, 136, 1], fixed: true, size: 18, weight: 400, text: 'Fitted' }],
+  });
+  const fittedFindings = judge({ viewport: OPEN, owners: [OPEN], scheme: 'light', items: [fittedSmall] }, null, { host: 'ios' })
+    .filter((f) => f.kind === 'contrast');
+  expect(fittedFindings).toHaveLength(1);
+  expect(fittedFindings[0].detail.need).toBe(4.5);
+
+  // Inline pill does not inherit paragraph's `onAccentFill` 3:1 floor: 17pt `#888888` on white fails 4.5:1.
+  const pillOnAccent = text(4, 16, 220, 240, 20, {
+    text: 'Pill',
+    onAccentFill: true,
+    fg: [255, 255, 255, 1],
+    bg: [0, 122, 255, 1],
+    fgRuns: [{ fg: [136, 136, 136, 1], bg: [255, 255, 255, 1], fixed: true, size: 17, weight: 400, text: 'Pill' }],
+  });
+  const pillAccentFindings = judge({ viewport: OPEN, owners: [OPEN], scheme: 'light', items: [pillOnAccent] }, null, { host: 'ios' })
+    .filter((f) => f.kind === 'contrast');
+  expect(pillAccentFindings).toHaveLength(1);
+  expect(pillAccentFindings[0].detail.need).toBe(4.5);
+
+  // Shared group opacity applies once: black text on white pill at 0.5 group opacity over black renders 5.28:1 (passes 4.5:1).
+  const groupFadedPill = text(5, 16, 260, 240, 20, {
+    text: 'FadedPill',
+    fg: [0, 0, 0, 1],
+    bg: [0, 0, 0, 1],
+    fgRuns: [{ fg: [0, 0, 0, 1], bg: [255, 255, 255, 1], groupAlpha: 0.5, fixed: true, size: 17, weight: 400, text: 'FadedPill' }],
+  });
+  expect(judge({ viewport: OPEN, owners: [OPEN], scheme: 'dark', items: [groupFadedPill] }, null, { host: 'ios' })
+    .filter((f) => f.kind === 'contrast')).toEqual([]);
 });

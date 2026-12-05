@@ -115,6 +115,20 @@ test('mixed Rust receipts use source grants while artifact requirements retain t
   assert.throws(()=>rustReceipt(app,{inputs:{grantCeiling:rust}},plan,bytes,'wasm32-unknown-unknown','wasm'),/source grants/);
 });
 
+test('rustBundle retains binary sources and strips replaceable Rust sources', () => {
+  const app={id:'com.exact.test'},plan=Buffer.from('plan'),bytes=Buffer.from('module');
+  const compat={target:'aarch64-apple-ios',inputs:{rustMode:'wasm',grantCeiling:'',rustGrants:''}};
+  const receipt=rustReceipt(app,compat,plan,bytes,'wasm32-unknown-unknown','wasm');
+  const page={params:[],result:{kind:'Record',fields:[{name:'frozen',type:'Bool'}]}};
+  const pkg={params:[],result:'String'}, appSrc={params:[],result:'Number'};
+  const build={compat,graph:{replaceableSources:['appSrc'],artifacts:[{name:'app.plan',requires:{sources:{exactPage:page,pkg,appSrc}}}]}};
+  const result=rustBundle(app,{plan:{...rustCard('app.plan',plan),bytes:plan},assets:[]},build,{plan,variants:{wasm:{receipt,bytes}}});
+  assert.deepEqual(result.build.graph.artifacts[0].requires.sources,{exactPage:page,pkg});
+  const onlyApp={compat,graph:{replaceableSources:['appSrc'],artifacts:[{name:'app.plan',requires:{sources:{appSrc}}}]}};
+  const stripped=rustBundle(app,{plan:{...rustCard('app.plan',plan),bytes:plan},assets:[]},onlyApp,{plan,variants:{wasm:{receipt,bytes}}});
+  assert.equal(stripped.build.graph.artifacts[0].requires.sources,undefined);
+});
+
 test('publisher companion acquisition binds exact local bytes and isolates concurrent bakes', () => {
   const root=mkdtempSync(resolve(tmpdir(),'exact-rust-record-'));
   try {
@@ -342,9 +356,10 @@ for (const configuration of ['string', 'array', 'cfg', 'build', 'forced-encoded'
     assert.equal(instance.exports.probe(), 42);
     if (process.platform === 'darwin') assert.ok(built.variants.native.bytes.length > 0);
     for (const target of ['wasm32-unknown-unknown', ...(process.platform === 'darwin' ? [`${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-apple-darwin`] : [])]) {
-      const fingerprints = resolve(app.target, 'rust-modules', target, 'debug/.fingerprint');
-      const crate = readdirSync(fingerprints).find(name => name.startsWith('path-probe-'));
-      const flags = JSON.parse(readFileSync(resolve(fingerprints, crate, 'lib-path_probe.json'))).rustflags;
+      const units = resolve(app.target, 'rust-modules', target, 'debug/build/path-probe');
+      const fingerprint = readdirSync(units).map(hash => resolve(units, hash, 'fingerprint/lib-path_probe.json')).find(existsSync);
+      assert.ok(fingerprint);
+      const flags = JSON.parse(readFileSync(fingerprint)).rustflags;
       assert.ok(flags.includes(`--remap-path-prefix=${app.target}/rust-modules=/rust-modules`));
       assert.equal(flags.includes('-Clink-arg=-Wl,-install_name,@rpath/app.module.dylib'), target.includes('apple'));
       if (target.includes('apple')) assert.ok(flags.some(flag => flag.startsWith('--cfg=exact_apple_deployment_targets=')));

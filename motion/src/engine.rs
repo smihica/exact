@@ -16,6 +16,7 @@
 //! host's output is compared against.
 
 use crate::property::{Property, Value};
+use crate::transform_drag::{ReturnClamp, TransformClamp};
 use crate::transition::{Curve, Running, Transition, TransitionError, Transitions};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -199,6 +200,8 @@ pub struct SpringDescriptor {
     pub velocity: Value,
     /// Parameters captured when this curve began.
     pub config: crate::spring::SpringConfig,
+    /// Optional range clamp inherited from a confined 1-axis transform drag.
+    pub clamp: Option<ReturnClamp>,
 }
 
 /// A spring in flight, restated for a host that lowers it instead of
@@ -314,6 +317,8 @@ pub struct Engine {
     // Held presentations, by hold serial, for a release velocity where the
     // platform measures none (LLP 1057.001 §3). Only live holds keep one.
     held: BTreeMap<u64, crate::velocity::VelocityTracker>,
+    // Active 1-axis confinement for held transform pairs, keyed by hold serial.
+    held_clamps: BTreeMap<u64, hold::HeldClamp>,
     // Each node's `-exact-layout-transition` declaration (LLP 1063): the only thing
     // that moves `Property::Layout`, so `transition: all` never covers layout.
     layout: BTreeMap<u64, Transition>,
@@ -335,6 +340,9 @@ pub struct Engine {
     // Each box's `path()` clip, and its transition's ends (LLP 1003.003 D5);
     // the progress is the node's `Property::ClipPath` slot.
     clips: BTreeMap<u64, path::Track<crate::clip::ClipValue>>,
+    // While true, running transitions present their targets without moving the
+    // clock or retiring curves, for a picture or check at rest (LLP 1116.003 D8).
+    picture_hold: bool,
     // What plays: every animation, or nothing but settled values (LLP
     // 1047.001 D3), chosen once when the engine is made.
     links: &'static links::EngineLinks,
@@ -349,6 +357,31 @@ impl Engine {
     /// The clock.
     pub fn now(&self) -> f64 {
         self.now
+    }
+
+    /// Whether running transitions are currently held at their settled targets
+    /// for a picture or check at rest (LLP 1116.003 D8).
+    pub fn picture_held(&self) -> bool {
+        self.picture_hold
+    }
+
+    /// Hold every running non-height transition at its settled target without
+    /// advancing the clock or retiring curves, for a picture or check at rest
+    /// (LLP 1116.003 D8). Releasing restores the clock's presentation.
+    /// Returns whether any live presentation changed.
+    pub fn set_picture_hold(&mut self, held: bool) -> bool {
+        if self.picture_hold == held {
+            return false;
+        }
+        self.picture_hold = held;
+        let mut changed = false;
+        for &key in self.running.iter().chain(self.played.iter()) {
+            if key.1 != Property::Height {
+                self.dirty.insert(key);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Return the tables' spare room: they grow to the most nodes ever
@@ -776,11 +809,17 @@ impl Engine {
             .into_iter()
             .filter_map(|key| {
                 let slot = self.slots.get(&key);
-                let underlying = slot.map(Slot::presented);
                 // A sampling host paints an animation over the property's own
                 // value; a running transition is above animations in the CSS
                 // cascade, so it wins while it runs (LLP 1055 D5).
                 let transitioning = slot.is_some_and(|s| s.running().is_some());
+                let underlying = slot.map(|s| {
+                    if self.picture_hold && transitioning && key.1 != Property::Height {
+                        s.target
+                    } else {
+                        s.presented()
+                    }
+                });
                 let animated = (!self.lowered_for(key.0, key.1) && !transitioning)
                     .then(|| {
                         let base = underlying.or_else(|| base(key.1))?;
@@ -826,6 +865,7 @@ impl Engine {
             target: running.to,
             velocity: *velocity,
             config: *config,
+            clamp: running.clamp,
         })
     }
 
@@ -847,7 +887,9 @@ impl Engine {
         })
     }
 
-    /// The current presentation value of one property.
+    /// The current presentation value of one property, without the temporary
+    /// picture-hold override so timeline seeking and height layout always read
+    /// the clock's true sample.
     pub fn value(&self, node: u64, property: Property) -> Option<Value> {
         self.slots
             .get(&(node, property))
@@ -860,8 +902,15 @@ impl Engine {
     /// the slot's value. `frame` reports the same values as they change.
     pub fn sampled_value(&self, node: u64, property: Property) -> Option<Value> {
         let slot = self.slots.get(&(node, property));
-        let underlying = slot.map(Slot::presented);
-        if slot.is_some_and(|s| s.running().is_some()) || self.lowered_for(node, property) {
+        let transitioning = slot.is_some_and(|s| s.running().is_some());
+        let underlying = slot.map(|s| {
+            if self.picture_hold && transitioning && property != Property::Height {
+                s.target
+            } else {
+                s.presented()
+            }
+        });
+        if transitioning || self.lowered_for(node, property) {
             return underlying.map(|v| presentation(property, v));
         }
         let base = underlying.or_else(|| base(property))?;
@@ -1004,5 +1053,144 @@ mod tests {
         assert_eq!(engine.running.len(), 1);
         engine.remove_property(7, Property::Opacity);
         assert!(engine.running.is_empty());
+    }
+
+    #[test]
+    fn picture_hold_presents_transition_targets_without_moving_the_clock() {
+        let mut engine = Engine::new();
+        let light = Value::four(28.0, 28.0, 30.0, 255.0);
+        let dark = Value::four(242.0, 242.0, 247.0, 255.0);
+        engine
+            .set_transitions(
+                1,
+                Transitions(vec![Transition::new(
+                    TransitionProperty::Property(Property::Color),
+                    0.2,
+                    TimingFunction::Easing(Easing::Linear),
+                )]),
+            )
+            .unwrap();
+        engine
+            .observe(Change {
+                node: 1,
+                property: Property::Color,
+                value: light,
+                velocity: None,
+            })
+            .unwrap();
+        engine.frame();
+        engine
+            .observe(Change {
+                node: 1,
+                property: Property::Color,
+                value: dark,
+                velocity: None,
+            })
+            .unwrap();
+        engine.frame();
+        assert_eq!(engine.value(1, Property::Color), Some(light));
+        assert_eq!(engine.sampled_value(1, Property::Color), Some(light));
+
+        assert!(engine.set_picture_hold(true));
+        assert_eq!(engine.now(), 0.0);
+        // `value()` stays on the real clock sample for timeline and height bookkeeping,
+        // while rendering (`sampled_value()` and `frame()`) presents the target.
+        assert_eq!(engine.value(1, Property::Color), Some(light));
+        assert_eq!(engine.sampled_value(1, Property::Color), Some(dark));
+        assert_eq!(
+            engine.frame(),
+            vec![Presentation {
+                node: 1,
+                property: Property::Color,
+                value: dark,
+            }]
+        );
+
+        assert!(engine.set_picture_hold(false));
+        assert_eq!(engine.now(), 0.0);
+        assert_eq!(engine.value(1, Property::Color), Some(light));
+        assert_eq!(
+            engine.frame(),
+            vec![Presentation {
+                node: 1,
+                property: Property::Color,
+                value: light,
+            }]
+        );
+        // Restoring the original target cancels cleanly with no reverse curve.
+        engine
+            .observe(Change {
+                node: 1,
+                property: Property::Color,
+                value: light,
+                velocity: None,
+            })
+            .unwrap();
+        assert!(engine.quiescent());
+    }
+
+    #[test]
+    fn picture_hold_suppresses_played_transitions_and_keeps_height_out() {
+        let mut engine = Engine::new();
+        let trans = Transitions(vec![Transition {
+            property: TransitionProperty::All,
+            duration: 0.4,
+            timing: TimingFunction::Easing(Easing::Linear),
+            delay: 0.0,
+        }]);
+        engine.set_transitions(1, trans.clone()).unwrap();
+        engine
+            .observe(Change {
+                node: 1,
+                property: Property::Opacity,
+                value: Value::scalar(1.0),
+                velocity: None,
+            })
+            .unwrap();
+        engine
+            .observe(Change {
+                node: 1,
+                property: Property::Height,
+                value: Value::scalar(40.0),
+                velocity: None,
+            })
+            .unwrap();
+        engine.frame();
+        engine
+            .observe(Change {
+                node: 1,
+                property: Property::Opacity,
+                value: Value::scalar(0.2),
+                velocity: None,
+            })
+            .unwrap();
+        engine
+            .observe(Change {
+                node: 1,
+                property: Property::Height,
+                value: Value::scalar(120.0),
+                velocity: None,
+            })
+            .unwrap();
+        assert!(engine.play_transition(1, Property::Opacity).is_some());
+        assert!(engine.is_played(1, Property::Opacity));
+        engine.frame();
+
+        assert!(engine.set_picture_hold(true));
+        assert!(!engine.is_played(1, Property::Opacity));
+        assert_eq!(engine.value(1, Property::Height), Some(Value::scalar(40.0)));
+        assert_eq!(
+            engine.sampled_value(1, Property::Height),
+            Some(Value::scalar(40.0))
+        );
+        let held_frame = engine.frame();
+        assert!(held_frame.iter().all(|p| p.property != Property::Height));
+        assert!(held_frame
+            .iter()
+            .any(|p| p.property == Property::Opacity && p.value == Value::scalar(0.2)));
+
+        assert!(engine.set_picture_hold(false));
+        assert!(engine.is_played(1, Property::Opacity));
+        assert_eq!(engine.value(1, Property::Height), Some(Value::scalar(40.0)));
     }
 }

@@ -5,8 +5,7 @@
 use super::*;
 use crate::StyleId;
 
-/// `changed` with the rows a text style gives, when the size of `slot`
-/// moved and it named a style before (`named`) or does now.
+/// `changed` with the text-style rows a font change can affect.
 pub(super) fn with_style_rows(
     arena: &NodeArena,
     slot: u32,
@@ -17,6 +16,11 @@ pub(super) fn with_style_rows(
         changed
             .union(StyleMask::of(StyleId::FontWeight))
             .union(StyleMask::of(StyleId::LineHeight))
+    } else if crate::style::metrics::column() == crate::style::metrics::Column::Ios
+        && (changed.has(StyleId::FontSize) || changed.has(StyleId::FontFamily))
+    {
+        // A fixed-size descendant can inherit the body leading this font changes.
+        changed.union(StyleMask::of(StyleId::LineHeight))
     } else {
         changed
     }
@@ -54,7 +58,7 @@ pub(super) fn only_translates(arena: &NodeArena, slot: u32, mask: StyleMask) -> 
 
 /// Whether `slot` is effectively out of flow (absolute, fixed, or non-sticky popover).
 pub(super) fn is_out_of_flow(arena: &NodeArena, slot: u32) -> bool {
-    crate::style::top_layer::layout_position(arena, slot) == crate::PositionType::Absolute
+    crate::style::top_layer::layout_position(arena, slot).is_out_of_flow()
 }
 
 /// If `slot` flipped between in-flow and out-of-flow, revise any affected
@@ -62,6 +66,35 @@ pub(super) fn is_out_of_flow(arena: &NodeArena, slot: u32) -> bool {
 pub(super) fn flow_changed(arena: &mut NodeArena, slot: u32, was_out_of_flow: bool) {
     if was_out_of_flow != is_out_of_flow(arena, slot) {
         position_decoration_changed(arena, slot);
+    }
+}
+
+/// Revise the paragraph's paint source (and, when a decorating ancestor box
+/// changes its text decoration rows, any in-flow descendant paragraphs).
+pub(super) fn paint_changed(arena: &mut NodeArena, slot: u32, mask: StyleMask) {
+    if !mask.intersects(StyleMask::TEXT) && !only_translates(arena, slot, mask) {
+        arena.revise_text(slot, false);
+    }
+    if !matches!(arena.node_type(slot), NodeType::Text | NodeType::TextInput)
+        && (mask.has(StyleId::TextDecorationLine)
+            || (arena.style(slot).text_decoration_line != crate::TextDecorationLine::None
+                && (mask.has(StyleId::TextDecorationStyle)
+                    || mask.has(StyleId::TextDecorationColor)
+                    || mask.has(StyleId::TextDecorationThickness))))
+    {
+        let mut stack: Vec<u32> = arena.children(slot).to_vec();
+        while let Some(child) = stack.pop() {
+            if is_out_of_flow(arena, child) {
+                continue;
+            }
+            if matches!(arena.node_type(child), NodeType::Text | NodeType::TextInput)
+                && !arena.is_inline_run(child)
+            {
+                arena.revise_text(child, false);
+            } else {
+                stack.extend_from_slice(arena.children(child));
+            }
+        }
     }
 }
 
@@ -76,7 +109,7 @@ pub(super) fn position_decoration_changed(arena: &mut NodeArena, slot: u32) {
             decorated = true;
             break;
         }
-        if crate::style::top_layer::layout_position(arena, p) == crate::PositionType::Absolute {
+        if is_out_of_flow(arena, p) {
             break;
         }
         up = arena.parent(p);
@@ -92,7 +125,7 @@ pub(super) fn position_decoration_changed(arena: &mut NodeArena, slot: u32) {
     }
     let mut stack: Vec<u32> = arena.children(slot).to_vec();
     while let Some(child) = stack.pop() {
-        if crate::style::top_layer::layout_position(arena, child) == crate::PositionType::Absolute {
+        if is_out_of_flow(arena, child) {
             continue;
         }
         if matches!(arena.node_type(child), NodeType::Text | NodeType::TextInput)

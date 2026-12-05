@@ -13,7 +13,7 @@ import UIKit
 
 /// The catalogue's components, emitted by host/apple/assets.mjs so the host
 /// need not load Assets.car before UIApplicationMain.
-public let launchScreenColor = LaunchScreenColor.make(Bundle.main.object(forInfoDictionaryKey: "ExactLaunchColor"))
+public let launchScreenColor = LaunchScreenColor.make(Bundle.main.infoDictionary?["ExactLaunchColor"])
 
 enum LaunchScreenColor {
     /// `light` and, where it differs, `dark`: each sRGB components, or Display
@@ -39,22 +39,22 @@ public final class ExactView: UIView {
     private(set) var fitPending = false
     /// A fit owed when the presenter finishes applying its batch
     private var fitAfterBatch = false
-    private var fitting = false
+    private(set) var fitting = false
     /// The canvas's colour, which this view shows wherever the viewport does
     /// not reach (`paintUnderKeys`).
     private var canvas: UIColor?
     private var lastSize = CGSize.zero
     private var lastInsets = UIEdgeInsets.zero
-    /// The insets told before the boot in flight (`ExactSession.primeView`):
-    /// what its runner laid out with.
-    private var primedInsets: UIEdgeInsets?
+    /// Whether the runner already received the scene geometry for this boot.
+    private var primedGeometry = false
+    /// Whether the next fit tells the runner all this view reads, changed or not: a session already
+    /// running when the view was made (a scene that reconnects) holds what the view before it told.
+    private var needsGeometryReport: Bool
     /// The layout regions last told (LLP 1123 D10); `nil` until a booted
     /// runner has them.
     private var lastRegions: [CGFloat]?
     private var lastFold = ViewportFold.flat
     private var lastScreen: CGSize?
-    /// The keyboard's overlap last told (`exactViewport().keyboardHeight`).
-    private var lastKeyboard: CGFloat = 0
     /// The window's aspect-fit guide the first root claims, and its rectangle as last told (LLP 1123 D16).
     private let aspectFit = AspectFitIOS()
     private var lastAspectFit: CGRect?
@@ -72,17 +72,88 @@ public final class ExactView: UIView {
     private(set) var simulatorHingeAngle: CGFloat?
     #endif
     private var regionRereads = 0
+    /// The hinge change whose regions the fit has yet to settle, which the owners' telling then ends.
+    private var hingeAct: PersonAct?
     private static let regionRereadLimit = 5
     private var lastDisplayScale: CGFloat = 0
-    private var keyboardProbe: UIView?
+    #if !os(tvOS)
+    /// A leaf view filling `ExactView` that owns the `UIKeyboardLayoutGuide` constraint so UIKit's
+    /// `-[UIWindow layoutViewsForTrackedGuides]` lays out only this leaf view (never `ExactView`
+    /// and its `UISplitViewController` / `UINavigationController` descendants) during keyboard
+    /// animations.
+    private final class KeyboardGuideHost: UIView {
+        let probe = UIView()
+        var onLayout: (() -> Void)?
+        var laidCount = 0
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            accessibilityElementsHidden = true
+            autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            keyboardLayoutGuide.usesBottomSafeArea = false
+            probe.isHidden = true
+            probe.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(probe)
+            NSLayoutConstraint.activate([
+                probe.topAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor),
+                probe.leadingAnchor.constraint(equalTo: leadingAnchor),
+                probe.widthAnchor.constraint(equalToConstant: 0),
+                probe.heightAnchor.constraint(equalToConstant: 0),
+            ])
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            laidCount &+= 1
+            onLayout?()
+        }
+    }
+    private var keyboardGuideHost: KeyboardGuideHost?
+    #endif
+    private var keyboardProbe: UIView? {
+        #if !os(tvOS)
+        keyboardGuideHost?.probe
+        #else
+        nil
+        #endif
+    }
+    /// The leaf view owning the `UIKeyboardLayoutGuide`, if installed.
+    package var keyboardGuideOwner: UIView? {
+        #if !os(tvOS)
+        keyboardGuideHost
+        #else
+        nil
+        #endif
+    }
     var hasKeyboardGuide: Bool { keyboardProbe != nil }
+    var keyboardProbeAnimating: Bool { !(keyboardProbe?.layer.animationKeys()?.isEmpty ?? true) }
+    /// The docked keyboard guide's frame in this view's bounds, read from the leaf guide host.
+    package var keyboardGuideFrame: CGRect {
+        #if !os(tvOS)
+        guard let host = keyboardGuideHost else { return .zero }
+        return host.convert(host.keyboardLayoutGuide.layoutFrame, to: self)
+        #else
+        return .zero
+        #endif
+    }
     /// What this view adds beside the viewport, for `layout agree` (LLP 1080.001 D3).
-    var inspectionOwned: [UIView] { keyboardProbe.map { [$0] } ?? [] }
+    var inspectionOwned: [UIView] {
+        #if !os(tvOS)
+        keyboardGuideHost.map { [$0.probe, $0] } ?? []
+        #else
+        []
+        #endif
+    }
     private var editingObservers: [NSObjectProtocol] = []
     private var sceneGeometry: NSKeyValueObservation?
     private var sceneObservers: [NSObjectProtocol] = []
     /// The appearance traits `reportScheme` last told the session.
     private var reportedTraits: (UIUserInterfaceStyle, CGFloat, UIAccessibilityContrast)?
+    /// A report of the scheme waits for the main queue's next turn (`reportScheme`).
+    private var schemeOwed = false
     /// The adapter's hook for the first root's `viewport-fit` and its
     /// canvas colour (the window's background under the safe areas is the
     /// window's business).
@@ -119,6 +190,7 @@ public final class ExactView: UIView {
 
     public init(session: ExactSession) {
         self.session = session
+        needsGeometryReport = session.booted
         super.init(frame: .zero)
         // The launch screen's colour (the manifest's `background_color`) until the first
         // frame names the canvas; unset, the platform's (LLP 1115 D2).
@@ -126,12 +198,15 @@ public final class ExactView: UIView {
         canvas = backgroundColor
         addSubview(session.presenter.viewport)
         addSubview(session.presenter.documentMount)
+        addSubview(session.presenter.fixedOverlay.viewportHolder)
         session.view = self
         session.presenter.onViewportFit = { [weak self] in self?.setNeedsLayout(); self?.onViewportFit?() }
         session.presenter.onCanvasColor = { [weak self] color in self?.canvas = color; self?.paintUnderKeys(); self?.onCanvasColor?(color) }
         session.presenter.onTitle = { [weak self] title in self?.onTitle?(title) }
         #if os(iOS)
         session.presenter.onStatusBar = { [weak self] choice in self?.onStatusBarStyle?(choice.style) }
+        KeyboardWindow.watch() // before an editor in this view takes the keys (KeysCoverIOS.swift)
+        KeyboardGeometryCoordinatorIOS.shared.watch()
         #endif
         #if !os(tvOS)
         editingObservers = [UITextField.textDidBeginEditingNotification, UITextView.textDidBeginEditingNotification,
@@ -140,6 +215,9 @@ public final class ExactView: UIView {
                 MainActor.assumeIsolated {
                     // Reconcile after UIKit finishes handing focus to the next responder
                     self?.setNeedsLayout()
+                    DispatchQueue.main.async { [weak self] in
+                        self?.session.presenter.reconcileWriterHeldPinnedRoom()
+                    }
                 }
             }
         }
@@ -148,12 +226,18 @@ public final class ExactView: UIView {
         // container for the other display (the iPhone Duo's inner one while
         // its cover shows), and nothing lays it out again on return:
         // `fitOwner` puts it back. An activation alone already does
-        // (`PageFacts`). An appearance held in the background is told on return.
-        sceneObservers = [UIScene.willEnterForegroundNotification, UIScene.didActivateNotification].map { name in
+        // (`PageFacts`). An appearance held in the background is told on return,
+        // and each scroller takes back the offset it had as the scene left
+        // (`holdScrollPlaces`).
+        sceneObservers = [UIScene.didEnterBackgroundNotification, UIScene.willEnterForegroundNotification, UIScene.didActivateNotification].map { name in
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 MainActor.assumeIsolated {
                     guard let self, let scene = note.object as? UIScene, scene === self.window?.windowScene else { return }
-                    if name == UIScene.willEnterForegroundNotification { self.session.presenter.navigation.fitOwner() }
+                    if name == UIScene.didEnterBackgroundNotification { return self.session.presenter.holdScrollPlaces() }
+                    if name == UIScene.willEnterForegroundNotification {
+                        self.session.presenter.navigation.fitOwner()
+                        self.session.presenter.putScrollPlacesBack()
+                    }
                     self.appearanceTraitsChanged()
                 }
             }
@@ -180,7 +264,12 @@ public final class ExactView: UIView {
             #endif
             session.presenter.hingeReported = true
             if status != nil { session.presenter.hasFold = true }
-            if status != hingeStatus { hingeStatus = status; regionRereads = 0 }
+            if status != hingeStatus {
+                // The person's hinge moving (LLP 1123 D6), not its first reading, whose sample is the fit that
+                // settles the regions
+                if hingeStatus != nil { session.nativeChange { act in session.releaseAct(self.hingeAct); self.hingeAct = act } }
+                hingeStatus = status; regionRereads = 0
+            }
             setNeedsLayout()
         }
     }
@@ -188,8 +277,43 @@ public final class ExactView: UIView {
     /// UIKit can deliver any batch between resizing this view and laying it
     /// out. Resize the native container first: laying it out in the old frames
     /// can collapse a refreshing large title and strand its refresh inset.
-    public override var frame: CGRect { didSet { fitAheadOfLayout() } }
-    public override var bounds: CGRect { didSet { fitAheadOfLayout() } }
+    public override var frame: CGRect { didSet { resized() } }
+    public override var bounds: CGRect { didSet { resized() } }
+
+    /// UIKit's size transitions under way, counted once for each route told of one (`sizeTransitionBegins`)
+    private var sizeTransitions = 0
+
+    /// Whether the screen turned during a size transition, told as the last one under way ends
+    private var orientationOwed = false
+
+    /// UIKit's size transition (a fold, a rotation, a window resize) sets this view's frame before it changes the size
+    /// classes, then lays the view out in the same call, where nothing else can run between the two. A fit at the frame
+    /// would lay the app out for the old size classes: a split that UIKit collapsed for the new size expands and
+    /// collapses again, and the fit in UIKit's layout runs a second time. So a transition leaves the fit to that
+    /// layout, and the end of the last one under way fits whatever UIKit did not lay out.
+    package func sizeTransitionBegins(_ coordinator: any UIViewControllerTransitionCoordinator) {
+        sizeTransitions += 1
+        let queued = coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            guard let self else { return }
+            sizeTransitions -= 1
+            guard sizeTransitions == 0 else { return }
+            fitAheadOfLayout()
+            if orientationOwed { orientationOwed = false; session.tellPreferencesSoon() }
+        }
+        // Release the hold at once when UIKit queued nothing, since the completion then never runs
+        if !queued { sizeTransitions -= 1 }
+    }
+
+    private func resized() {
+        if sizeTransitions > 0 { setNeedsLayout() } else { fitAheadOfLayout() }
+    }
+
+    /// The screen turned (`screen.orientation`, LLP 1061 D4). A turn under a size transition, as a fold is, is told as
+    /// the transition ends: told at once, its batch, which lays navigation out again, ran ahead of the transition's
+    /// first frame whenever UIKit's next update came after it.
+    func orientationChanged() {
+        if sizeTransitions > 0 { orientationOwed = true } else { session.tellPreferencesSoon() }
+    }
 
     private func fitAheadOfLayout() {
         guard !fitting, session.booted, window != nil,
@@ -205,6 +329,18 @@ public final class ExactView: UIView {
     /// `prefers-color-scheme` is told again (LLP 1069.000 D1), and the bars'
     /// drawn items are drawn again in it.
     private func reportScheme() {
+        // A callback main serves for the owner can tell the runtime nothing (LLP 1072 T5): the report waits for the
+        // main queue's next turn, as a fit does, and tells the traits as they are then
+        if Owner.shared.isServingMain {
+            guard !schemeOwed else { return }
+            schemeOwed = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                schemeOwed = false
+                if window != nil, session.state != .destroyed { reportScheme() }
+            }
+            return
+        }
         reportedTraits = (traitCollection.userInterfaceStyle, traitCollection.displayScale, traitCollection.accessibilityContrast)
         fitAheadOfLayout()
         session.scheme(dark: traitCollection.userInterfaceStyle == .dark)
@@ -237,32 +373,41 @@ public final class ExactView: UIView {
         (editingObservers + sceneObservers).forEach(NotificationCenter.default.removeObserver)
     }
 
-    /// A zero-size dependent makes UIKit lay this view out as its keyboard
-    /// guide moves: frame notifications alone omit interactive drag frames.
+    /// A leaf view with a zero-size dependent makes UIKit lay that leaf out as
+    /// its keyboard guide moves (frame notifications alone omit interactive
+    /// drag frames) without laying out `ExactView` or its navigation hierarchy.
     /// It comes with the first keyboard, not before: a constraint anywhere in
     /// the window gives the window a layout engine, and every view added
     /// after joins it (`_switchToLayoutEngine:`), which a list pays for each
-    /// view of each row it builds. No node view uses a constraint. The window's
-    /// own keyboard sampler comes after it (`KeyboardSampleIOS`), so this probe's
-    /// constraint is still the one whose layout lays the view out at once.
+    /// view of each row it builds. No node view uses a constraint.
     #if !os(tvOS)
     func installKeyboardProbe() {
         defer { if let window { KeyboardSampleIOS.install(in: window) } }
-        guard keyboardProbe == nil else { return }
-        keyboardLayoutGuide.usesBottomSafeArea = false
-        let probe = UIView()
-        keyboardProbe = probe
-        probe.isHidden = true
-        probe.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(probe)
-        NSLayoutConstraint.activate([
-            probe.topAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor),
-            probe.leadingAnchor.constraint(equalTo: leadingAnchor),
-            probe.widthAnchor.constraint(equalToConstant: 0),
-            probe.heightAnchor.constraint(equalToConstant: 0),
-        ])
+        guard keyboardGuideHost == nil else { return }
+        let host = KeyboardGuideHost(frame: bounds)
+        keyboardGuideHost = host
+        insertSubview(host, at: 0)
+        if window != nil { host.layoutIfNeeded() }
+        host.onLayout = { [weak self] in self?.fit(layoutOwner: false) }
     }
     #endif
+
+    /// Reconciles keyboard geometry by laying out only the leaf guide host and fitting, without
+    /// calling `layoutIfNeeded()` on `ExactView` or its primary navigation owner.
+    func fitKeyboardGuide() {
+        #if !os(tvOS)
+        installKeyboardProbe()
+        guard let host = keyboardGuideHost else { fit(layoutOwner: false); return }
+        if host.frame != bounds { host.frame = bounds }
+        let before = host.laidCount
+        host.setNeedsLayout()
+        host.layoutIfNeeded()
+        if host.laidCount == before { fit(layoutOwner: false) }
+        #else
+        setNeedsLayout()
+        layoutIfNeeded()
+        #endif
+    }
 
     /// The first root's `viewport-fit` prop (`"cover"` or nothing).
     public var viewportFit: String? { session.presenter.viewportFit }
@@ -296,8 +441,14 @@ public final class ExactView: UIView {
     // no shortcut took reaches the first root's `keycapture`, `key` and
     // `keyup` handlers, and ⌘X, ⌘C and ⌘V its `cut`, `copy` and `paste`,
     // as the DOM's `window` listeners hear them at `<body>` (`keyRoot`).
+    // A Tab or Shift-Tab no handler prevented then takes the first or last
+    // stop: `NodeView`'s Tab commands are on a focused node's chain alone.
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if isFirstResponder, let key = presses.first?.key, let root = session.presenter.keyRoot, root.hardwareKey(key, down: true) { return }
+        if isFirstResponder, let key = presses.first?.key {
+            if let root = session.presenter.keyRoot, root.hardwareKey(key, down: true) { return }
+            let held = key.modifierFlags.intersection([.shift, .control, .alternate, .command])
+            if key.keyCode == .keyboardTab, held.isSubset(of: .shift), session.presenter.moveFocus(backward: held == .shift) { return }
+        }
         super.pressesBegan(presses, with: event)
     }
     public override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
@@ -378,11 +529,14 @@ public final class ExactView: UIView {
         ExactApp.shared.refreshDevPills() // in the window it joined, or another's (DevPill.swift)
         // The window it joined takes the accent; one it left has its own back
         session.presenter.accent.apply()
-        if window != nil { reportScheme() }
+        if window != nil { reportScheme(); session.presenter.revealWindowChanged() }
+        #if os(tvOS)
+        session.presenter.compensateOverscan()
+        #endif
         #if os(iOS)
         sceneGeometry = window?.windowScene?.observe(\.effectiveGeometry, options: [.initial, .old, .new]) { [weak self] _, change in
             guard change.oldValue?.interfaceOrientation != change.newValue?.interfaceOrientation else { return }
-            DispatchQueue.main.async { [weak self] in self?.session.tellPreferencesSoon() }
+            DispatchQueue.main.async { [weak self] in self?.orientationChanged() }
         }
         if window != nil { session.presenter.resolveOrientationLock() } // a lock told before there was a window
         session.presenter.dragIn?.sync() // a drag is heard through the window it joined, and none it left
@@ -407,6 +561,9 @@ public final class ExactView: UIView {
             // view. A retained session may return under a different controller.
             DispatchQueue.main.async { [weak self] in
                 guard let self, window != nil, session.state != .destroyed else { return }
+                #if !os(tvOS)
+                if session.presenter.hasKeyboardEditor || session.presenter.keyboardEndFrame != nil { installKeyboardProbe() }
+                #endif
                 fit()
                 session.presenter.navigation.mounted()
                 session.natives.setScreensMounted(true, in: self)
@@ -477,19 +634,28 @@ public final class ExactView: UIView {
         // What the keys cover of the page, whatever is presented over it: the
         // fact (`exactViewport().keyboardHeight`, LLP 1039 D9). Avoidance leaves
         // the page alone while a dialog sheet, which ends at the keys itself, is up.
+        #if DEBUG && os(iOS)
+        let covered: CGFloat
+        if let override = KeyboardGeometryCoordinatorIOS.shared.guideOverlapOverrideForTests?(session) {
+            covered = CGFloat(KeyboardGeometryState.normalize(override))
+        } else {
+            covered = top.map { min(max(0, frame.maxY - max($0, frame.minY)), frame.height) } ?? 0
+        }
+        #else
         let covered = top.map { min(max(0, frame.maxY - max($0, frame.minY)), frame.height) } ?? 0
+        #endif
         keyboardCovers = covered
         let overlap = presenter.dialogs.top == nil ? covered : 0
         presenter.setKeyboardInset(overlap)
         presenter.keyboardToolbars.ride(overlap: overlap)
-        if top == nil { presenter.pinnedRoom.release() }
+        if top == nil { presenter.pinnedRoom.release(writerHeld: !presenter.keyboardShownForEditor) }
         return (top, oldTop != presenter.keyboardTop || oldOverlap != presenter.keyboardInset)
     }
 
     /// Fit the session to its safe area and derive keyboard avoidance from its guide.
     /// Native containers stay full size; their editing route owns avoidance.
     /// An ordinary page resizes its viewport or insets its content.
-    package func fit(boot: Bool = true) {
+    package func fit(boot: Bool = true, layoutOwner: Bool = true) {
         guard !fitting else {
             // A keyboard-guide change can lay this view out synchronously.
             // Marking it dirty in that layout would keep UIKit in the same pass.
@@ -504,11 +670,12 @@ public final class ExactView: UIView {
             return
         }
         fitting = true
-        defer { fitting = false }
-        fitSession(boot: boot)
+        fitSession(boot: boot, layoutOwner: layoutOwner)
+        fitting = false
+        if session.state != .destroyed { session.presenter.owners.finishFitReveal() }
     }
 
-    private func fitSession(boot: Bool = true) {
+    private func fitSession(boot: Bool = true, layoutOwner: Bool = true) {
         guard session.state != .destroyed else { return }
         let presenter = session.presenter
         // A native callback served for the owner cannot resize the runtime
@@ -557,7 +724,8 @@ public final class ExactView: UIView {
         // covers (LLP 1075.003 §3.5); `env()` stays what the page authored.
         // The agent's explicit size is drawn inside the safe area, where nothing of the device's overlaps the page.
         let explicit = Self.agentSize
-        let whole = explicit == nil && (cover || presenter.navigation.wantsWholeView)
+        let whole = explicit == nil && (cover || presenter.navigation.wantsWholeView
+            || (!session.booted && !ExactEnv.authoredChrome && session.launchWantsWholeView))
         var frame = whole ? bounds : bounds.inset(by: safe)
         var insets = whole && cover ? safe : .zero
         let keyboard = fitKeyboard(in: frame)
@@ -618,10 +786,11 @@ public final class ExactView: UIView {
             regions = LayoutRegionsIOS.insets(of: self, viewport: cover ? frame : frame.intersection(bounds.inset(by: safe)))
         }
         presenter.placeDocumentMount()
-        // Establish UIKit's containing bounds before sampling route blocks.
+        // Establish UIKit's containing bounds before sampling route blocks, except while UIKit
+        // moves a split's columns or during a keyboard-only guide update.
         if let owner = presenter.navigation.primaryOwner ?? presenter.navigation.bootHolder {
             presenter.navigation.fitOwner()
-            owner.view.layoutIfNeeded()
+            if layoutOwner, !presenter.navigation.columnsLayoutHeld { owner.view.layoutIfNeeded() }
         }
         guard size.width > 0, size.height > 0 else { return }
         // The fold (LLP 1078 D5): the container's active division regions,
@@ -645,21 +814,55 @@ public final class ExactView: UIView {
         if ReservedRegions.available, hingeStatus != nil, bent != (fold.activeDivisions > 0), regionRereads < Self.regionRereadLimit {
             regionRereads += 1
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.setNeedsLayout() }
+        } else if let act = hingeAct {
+            // The regions agree with the hinge, or the rereads have run out and the hinge's posture stands
+            hingeAct = nil
+            presenter.owners.awaitSample(act)
         }
         if !session.booted {
             fitDisplay()
             // A refused boot is terminal (LLP 1031 D8): the session says why
-            // in `bootError`, and a layout does not ask again.
-            if case .failed = session.state { return }
+            // in `bootError`, and a layout does not ask again, until the
+            // session is given another launch plan.
+            if case .failed = session.state, session.launchPlan == nil { return }
+            if boot, let pre = session.launchPreboot {
+                // Record the geometry the preboot laid out with; `fitSession()`
+                // immediately below reconciles any difference (regions, fold, resize).
+                lastSize = pre.size
+                lastScreen = pre.size
+                lastInsets = .zero
+                presenter.insets = .zero
+                lastRegions = []
+                presenter.regions = nil
+                lastFold = .flat
+                presenter.fold = .flat
+                primedGeometry = true
+                if session.finishPreboot() != nil {
+                    if session.booted { fitSession() }
+                    return
+                }
+            }
             lastSize = size
+            lastScreen = screen
             lastInsets = insets
             presenter.insets = insets
+            lastRegions = regions ?? []
+            presenter.regions = regions
             lastFold = segments
+            presenter.fold = segments
             // The boot lays out with these, a refused plan's fallback with
             // what its own fit primes again.
-            session.primeView(insets: (insets.top, insets.right, insets.bottom, insets.left), displayScale: PageFacts.displayScale(self))
-            primedInsets = insets
+            let geometry = Runtime.ViewChange(screen: .some(screen),
+                                              insets: (insets.top, insets.right, insets.bottom, insets.left),
+                                              regions: .some(regions))
+            primedGeometry = session.primeView(geometry, fold: segments, displayScale: PageFacts.displayScale(self))
             guard boot else { return }
+            // The session keeps the budget of geometry corrections where its window marks the person's acts
+            // (LLP 1123 D6, `WindowActs`): not under the agent, whose input is none of the person's, nor in an
+            // embedder's own window, nor on tvOS, whose window marks none yet
+            #if os(iOS)
+            session.runtime.setMarksInputs(window is ExactWindow && !ExactEnv.agentMode)
+            #endif
             session.boot(size: size, fallbackSize: {
                 // Refusal can change the root policy before the bake settles.
                 self.fitSession(boot: false)
@@ -667,60 +870,71 @@ public final class ExactView: UIView {
             })
             // The first batch made the roots: one that covers the screen is
             // framed to it now, before anything is drawn. A refused boot made
-            // none, and fitting it again would boot again, without end.
+            // none.
             if session.booted { fitSession() }
             return
         }
         // The window's size, the insets, the regions and the viewport in one
         // batch: after a boot under a tab bar all four change at once.
+        let reportAll = needsGeometryReport
+        needsGeometryReport = false
         var change = Runtime.ViewChange()
-        if screen != lastScreen {
+        if reportAll || screen != lastScreen {
             lastScreen = screen
             change.screen = .some(screen)
         }
-        if insets != lastInsets {
+        if reportAll || insets != lastInsets {
             lastInsets = insets
             presenter.insets = insets
             change.insets = (insets.top, insets.right, insets.bottom, insets.left)
         }
-        if regions ?? [] != lastRegions {
+        if reportAll || regions ?? [] != lastRegions {
             lastRegions = regions ?? []
             presenter.regions = regions
             change.regions = .some(regions)
         }
-        let resized = size != lastSize
+        let resized = reportAll || size != lastSize
         if resized { lastSize = size; change.size = size }
-        // LLP 1039 D9: what the keys cover, a dialog sheet's editor's too.
-        if keyboardCovers != lastKeyboard {
-            lastKeyboard = keyboardCovers
-            change.keyboard = lastKeyboard
+        // LLP 1039 D9 & D11: what the keys cover, or the agent's synthetic overlap;
+        // recorded in `keyboardGeometry.acceptedOverlap` only once `session.view` accepts it.
+        let effectiveKeyboard = session.keyboardGeometry.effectiveOverlap(host: keyboardCovers)
+        if reportAll || Double(effectiveKeyboard) != session.keyboardGeometry.acceptedOverlap {
+            change.keyboard = effectiveKeyboard
+        } else {
+            session.keyboardGeometry.clearSupersededPendingCommit(matching: Double(effectiveKeyboard))
         }
         // Rects that change on the same grid (a keyboard ending the
         // segments, a resize) are told with the viewport, in its one layout;
         // a new posture or grid goes through `segments`. The kernel refuses
         // only rects off its grid, which this one, `lastFold`'s, never is.
         var keyed: ViewportFold?
-        if segments != lastFold, (segments.posture, segments.cols, segments.rows) == (lastFold.posture, lastFold.cols, lastFold.rows) {
+        if !reportAll, segments != lastFold, (segments.posture, segments.cols, segments.rows) == (lastFold.posture, lastFold.cols, lastFold.rows) {
             keyed = segments; lastFold = segments
         }
         // The first root is the runner's for its life (Contract admits the fit on no branch's root), and a new runner is told it again (`rebooted`)
         let fit = aspectFit.rectangle(for: self)
-        if fit != lastAspectFit {
+        if reportAll || fit != lastAspectFit {
             lastAspectFit = fit
             change.aspectFit = .some(fit)
         }
         change.blocks = presenter.owners.takeChanges()
-        session.view(change, fold: keyed)
+        // The runtime took none of the blocks a refused change carried
+        if session.view(change, fold: keyed) { presenter.owners.callRefused() }
+        else { presenter.owners.callCommitted() }
         // Scale reports also lay out the native container, so size goes first.
         fitDisplay()
         if change.insets != nil || resized { session.natives.scopesChanged() }
-        if segments != lastFold {
+        if reportAll || segments != lastFold {
             lastFold = segments
             session.segments(segments)
         }
         if keyboard.changed || resized {
             presenter.menus.rehostPopovers()
-            presenter.revealEditorAsTheKeysMove()
+            #if os(iOS)
+            if session.ownerLayout { presenter.dialogs.refreshFittedSheets() }
+            #endif
+            if session.fillInFlight { presenter.owners.revealOnceTold() }
+            if presenter.revealEditorAsTheKeysMove() { presenter.owners.clearDeferredTermsChanged() }
         }
         paintUnderKeys()
     }
@@ -778,20 +992,17 @@ public final class ExactView: UIView {
         return (Segments.split(viewport: size, dividers: active, hingeBent: hingeBent), !divisions.isEmpty, active.count)
     }
 
-    /// After a restart from a new plan (the dev loop): the new runner knows
-    /// nothing of the insets or the fold — hand them over again (the fold
-    /// always: the bake's flat answer must never stand in for the device's,
-    /// LLP 1078 D5), and fit the root.
+    /// A replacement runner needs the current geometry (LLP 1078 D5).
     func rebooted() {
-        // A new runner has no screen: tell it again first (Grok's review).
-        if let screen = lastScreen { session.view(Runtime.ViewChange(screen: .some(screen))) }
-        // A new runner holds the insets told before its boot, or none.
-        if lastInsets != (primedInsets ?? .zero) { session.insets(top: lastInsets.top, right: lastInsets.right, bottom: lastInsets.bottom, left: lastInsets.left) }
-        primedInsets = nil
-        lastRegions = nil  // the next fit tells the new runner
-        lastKeyboard = 0  // as the new runner holds
+        // A view that has told no runner anything tells this one everything at its next fit.
+        if !primedGeometry, !needsGeometryReport {
+            if let screen = lastScreen { session.view(Runtime.ViewChange(screen: .some(screen))) }
+            if lastInsets != .zero { session.insets(top: lastInsets.top, right: lastInsets.right, bottom: lastInsets.bottom, left: lastInsets.left) }
+            lastRegions = nil
+            session.segments(lastFold)
+        }
+        primedGeometry = false
         lastAspectFit = nil  // the new runner fits no root: the next fit tells it the guide
-        session.segments(lastFold)
         reportScheme()
         fit()
     }

@@ -13,6 +13,7 @@ const localDateFormatter = new Intl.DateTimeFormat("en-US", localTimeOptions);
 const localDateFormat = localDateFormatter.format;
 const calls: Record<string, () => unknown> = {
   host: () => exactHost(),
+  process: () => exactProcess().id,
   idle: () => "idle",
   now: () => Date.now(),
   new: () => new Date(),
@@ -63,6 +64,12 @@ function answer(source: string, args: any[]): unknown {
   switch (source) {
     case "host": return exactHost();
     case "hostLater": return Promise.resolve().then(() => globalThis.exactHost());
+    case "process": return exactProcess().id;
+    case "processLater": return Promise.resolve().then(() => globalThis.exactProcess().id);
+    case "processFrozen": {
+      const p = exactProcess();
+      return String(Object.isFrozen(p)) + ":" + typeof p.id;
+    }
     case "atInit": return atInit[args[0]];
     case "ambient": return String(calls[args[0]]());
     case "ambientLater": return fetch("https://fixture.exact.test/value").then(() => String(calls[args[0]]()));
@@ -87,6 +94,14 @@ function answer(source: string, args: any[]): unknown {
         dateFormatter.format(epochMs), format(epochMs),
         parts(epochMs).map((part) => part.value).join(""),
         Intl.DateTimeFormat.prototype.formatToParts.call(dateFormatter, epochMs).map((part) => part.value).join(""),
+      ].join("/");
+    }
+    case "hour12": {
+      const midnight = Date.UTC(2020, 0, 1, 0, 5);
+      const formatter = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", hour12: false, timeZone: "UTC" });
+      return [
+        formatter.format(midnight), formatter.resolvedOptions().hourCycle,
+        new Date(midnight).toLocaleTimeString("en-US", { hour12: false, timeZone: "UTC" }),
       ].join("/");
     }
     case "localDates": {

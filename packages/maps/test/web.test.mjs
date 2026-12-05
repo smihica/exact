@@ -2,7 +2,10 @@ import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { engineTests } from '../../../scripts/coverage.mjs';
-import { roster } from '../web/index.js';
+import { accessibleMarkerName, parseCssColor, roster } from '../web/index.js';
+
+const mapSource = readFileSync(new URL('../web/index.js', import.meta.url), 'utf8');
+const hostStyle = readFileSync(new URL('../../../host/web/index.html', import.meta.url), 'utf8').match(/<style>([\s\S]*?)<\/style>/)[1];
 
 for (const [longitude, zoom, dx, dy, expected] of [
   [-122.404, 15, 0, 0, -122.404],
@@ -48,8 +51,8 @@ for (const [longitude, marker, zoom, expected] of [
 
 async function mapPage(browser, options = {}) {
   const page = await browser.newPage({ viewport: { width: 600, height: 600 }, ...options });
-  await page.setContent('<div id="map" style="position:absolute;left:100px;top:100px;width:400px;height:400px"></div>');
-  await page.addStyleTag({ content: readFileSync(new URL('../../../host/web/index.html', import.meta.url), 'utf8').match(/<style>([\s\S]*?)<\/style>/)[1] });
+  await page.setContent('<exact-map id="map" style="position:absolute;left:100px;top:100px;width:400px;height:400px"></exact-map>');
+  await page.addStyleTag({ content: hostStyle });
   await page.evaluate(async source => {
     const { roster, implementation } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
     window.moves = [];
@@ -68,7 +71,7 @@ async function mapPage(browser, options = {}) {
         emit: (name, camera) => moves.push({ name, camera }),
       },
     });
-  }, readFileSync(new URL('../web/index.js', import.meta.url), 'utf8'));
+  }, mapSource);
   await page.waitForFunction(() => map.size.w === 400);
   await page.clock.setFixedTime(1000);
   await page.clock.pauseAt(1000);
@@ -183,7 +186,112 @@ for (const key of ['Enter', 'Space']) {
 }
 
 const engineTest = await engineTests();
+
+async function mapLayoutPage(browser, columns, styles, moduleFirst = false) {
+  const page = await browser.newPage({ viewport: { width: 800, height: 1000 } });
+  // The web host emits a flex column and custom element with authored rows in classes.
+  await page.setContent(`<main id="exact-root">${columns.map(maps => `<div class="c1">${maps.map(name =>
+    `<exact-map class="${name}" aria-label="Map"></exact-map>`).join('')}</div>`).join('')}</main>`);
+  await page.addStyleTag({ content: hostStyle });
+  await page.evaluate(async ({ source, styles, moduleFirst }) => {
+    const app = document.createElement('style');
+    app.textContent = `.c1 { display: flex; flex-direction: column; position: relative; width: 480px; height: 300px; }
+      :where(exact-map) { display: block; }
+      ${styles}`;
+    if (!moduleFirst) document.head.append(app);
+    const { roster, implementation } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+    const tile = document.createElement('canvas');
+    tile.width = tile.height = 256;
+    const ctx = tile.getContext('2d');
+    ctx.fillStyle = '#43865c';
+    ctx.fillRect(0, 0, tile.width, tile.height);
+    const impl = implementation({ config: { tiles: `${tile.toDataURL()}#{z}/{x}/{y}` } });
+    document.querySelectorAll('exact-map').forEach((element, view) => {
+      new roster['exact-map'].view({
+        element, view, implementation: impl,
+        props: { latitude: '37.7946', longitude: '-122.404', zoomLevel: '14' },
+        events: { load() {} },
+      });
+    });
+    if (moduleFirst) document.head.append(app);
+  }, { source: mapSource, styles, moduleFirst });
+  return page;
+}
+
+function mapLayout(hosts) {
+  return hosts.evaluateAll(maps => maps.map(host => {
+    const box = el => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return { x, y, width, height };
+    };
+    return {
+      position: getComputedStyle(host).position,
+      host: box(host), surface: box(host.firstElementChild), column: box(host.parentElement),
+    };
+  }));
+}
+
 for (const engine of ['chromium', 'firefox', 'webkit']) {
+  engineTest[engine].each([['app before module', false], ['module before app', true]])(
+    `${engine}: authored map positions win with styles in order %s`, async (_order, moduleFirst) => {
+      const browser = await suiteBrowser(engine);
+      try {
+        const page = await mapLayoutPage(browser, [['c2'], ['c3', 'c4', 'c5']], `
+          .c2 { position: absolute; inset: 0; }
+          .c3, .c4, .c5 { width: 200px; height: 70px; }
+          .c3 { position: fixed; top: 10px; left: 10px; }
+          .c4 { position: sticky; top: 0; }
+          .c5 { position: relative; top: 10px; }
+        `, moduleFirst);
+        const [absolute, ...others] = await mapLayout(page.locator('exact-map'));
+        expect(absolute.host).toEqual(absolute.column);
+        expect(absolute.surface).toEqual(absolute.column);
+        expect([absolute, ...others].map(map => map.position)).toEqual(['absolute', 'fixed', 'sticky', 'relative']);
+        for (const map of others) {
+          expect(map.host).toMatchObject({ width: 200, height: 70 });
+          expect(map.surface).toEqual(map.host);
+        }
+        const tile = page.locator('exact-map.c2 img.tile').first();
+        expect(await tile.evaluate(async image => {
+          await image.decode();
+          return [image.naturalWidth, image.naturalHeight];
+        }, undefined, { timeout: 3000 })).toEqual([256, 256]);
+      } finally {
+        await browser.close();
+      }
+    },
+  );
+
+  engineTest[engine](`${engine}: default-position maps keep their flex and explicit-size geometry`, async () => {
+    const browser = await suiteBrowser(engine);
+    try {
+      const page = await mapLayoutPage(browser, [['c2'], ['c3']], `
+        .c2 { flex: 1; }
+        .c3 { width: 100%; height: 300px; }
+      `);
+      const layout = await mapLayout(page.locator('exact-map'));
+      expect(layout).toEqual([0, 300].map(y => {
+        const box = { x: 0, y, width: 480, height: 300 };
+        return { position: 'relative', host: box, surface: box, column: box };
+      }));
+    } finally {
+      await browser.close();
+    }
+  });
+
+  engineTest[engine](`${engine}: an authored static map's surface fills its positioned ancestor`, async () => {
+    const browser = await suiteBrowser(engine);
+    try {
+      const page = await mapLayoutPage(browser, [['c2']], '.c2 { position: static; width: 200px; height: 70px; }');
+      const [map] = await mapLayout(page.locator('exact-map'));
+      expect(map.position).toBe('static');
+      expect(map.host).toMatchObject({ width: 200, height: 70 });
+      expect(map.surface).toEqual(map.column);
+    } finally {
+      await browser.close();
+    }
+  });
+
   engineTest[engine]('map zoom glyphs stay centred under the host reset at 390 px', async () => {
     const browser = await suiteBrowser(engine);
     try {
@@ -211,3 +319,77 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     }
   });
 }
+
+test('badge CSS color parser and WCAG 2.5.3 accessible marker names (#2576)', () => {
+  expect(parseCssColor('#fff')?.light).toEqual({ r: 255, g: 255, b: 255, a: 1, css: '#fff' });
+  expect(parseCssColor('#11223380')?.light.a).toBeCloseTo(128 / 255, 5);
+  expect(parseCssColor('rgba(10, 20, 30, 0.5)')?.light).toEqual({ r: 10, g: 20, b: 30, a: 0.5, css: 'rgba(10, 20, 30, 0.5)' });
+  const ld = parseCssColor('light-dark(#eef2ff, #1e1b4b)');
+  expect(ld?.css).toBe('light-dark(#eef2ff, #1e1b4b)');
+  expect(ld?.light.r).toBe(0xee);
+  expect(ld?.dark.r).toBe(0x1e);
+  expect(parseCssColor('not-a-color')).toBeNull();
+  expect(parseCssColor('light-dark(#fff)')).toBeNull();
+  expect(accessibleMarkerName({ id: 'a', title: 'Ocean View Loft', badge: { label: '$249' } })).toBe('Ocean View Loft, $249');
+  expect(accessibleMarkerName({ id: 'a', title: '$249', badge: { label: '$249' } })).toBe('$249');
+  expect(accessibleMarkerName({ id: 'a', title: null, badge: { label: '$249' } })).toBe('$249');
+  expect(accessibleMarkerName({ id: 'a', title: null, badge: null })).toBe('a');
+});
+
+test('badged markers adapt live to color-scheme, stack by zIndex, and preserve part identity on pin<->badge swap (#2576)', async () => {
+  const browser = await suiteBrowser();
+  try {
+    const page = await mapPage(browser, { colorScheme: 'light' });
+    await page.addStyleTag({ content: ':root { color-scheme: light dark; }' });
+    const markers = [
+      { id: 'low', latitude: 0, longitude: 0, title: 'Ocean View Loft', zIndex: 5, badge: { label: '$249' } },
+      { id: 'high', latitude: 0, longitude: 0, title: 'Sky Suite', zIndex: 20, badge: { label: '$399', backgroundColor: 'light-dark(#eef2ff, #1e1b4b)', color: 'light-dark(#312e81, #e0e7ff)' } },
+      { id: 'empty', latitude: 0, longitude: 0.002, title: 'Fallback Pin', badge: { label: '   ' } },
+    ];
+    await page.evaluate(list => {
+      map.setProps({ latitude: '0', longitude: '0', zoomLevel: '15', markers: JSON.stringify(list), selected: '' });
+    }, markers);
+
+    const lowEl = page.locator('[data-marker="low"]');
+    const highEl = page.locator('[data-marker="high"]');
+    const emptyEl = page.locator('[data-marker="empty"]');
+    expect(await lowEl.getAttribute('aria-label')).toBe('Ocean View Loft, $249');
+    expect(await lowEl.locator('.pill-body').textContent()).toBe('$249');
+    expect(await emptyEl.locator('svg').count()).toBe(1);
+
+    // Clicking the overlapping coordinate hits the higher zIndex marker first.
+    const box = await highEl.boundingBox();
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    expect(await page.evaluate(() => changes)).toEqual(['high']);
+    expect(await highEl.getAttribute('aria-pressed')).toBe('true');
+
+    // Switching colorScheme updates default & light-dark() pills live without re-setting markers.
+    const lightColors = await page.evaluate(() => ({
+      low: getComputedStyle(document.querySelector('[data-marker="low"] .pill-body')).backgroundColor,
+      high: getComputedStyle(document.querySelector('[data-marker="high"] .pill-body')).backgroundColor,
+    }));
+    await page.emulateMedia({ colorScheme: 'dark' });
+    const darkColors = await page.evaluate(() => ({
+      low: getComputedStyle(document.querySelector('[data-marker="low"] .pill-body')).backgroundColor,
+      high: getComputedStyle(document.querySelector('[data-marker="high"] .pill-body')).backgroundColor,
+    }));
+    expect(darkColors.low).not.toBe(lightColors.low);
+    expect(darkColors.high).not.toBe(lightColors.high);
+
+    // State reports badges, and swapping a marker between badge and pin preserves the DOM element.
+    const keptNode = await page.evaluate(() => {
+      const before = map.part('low');
+      const state = map.implementation.state().maps[0];
+      map.setProps({
+        latitude: '0', longitude: '0', zoomLevel: '15', selected: '',
+        markers: JSON.stringify([{ id: 'low', latitude: 0, longitude: 0, title: 'Ocean View Loft' }]),
+      });
+      return { same: map.part('low') === before, badges: state.badges };
+    });
+    expect(keptNode.same).toBe(true);
+    expect(keptNode.badges.low).toEqual({ label: '$249', zIndex: 5 });
+    expect(keptNode.badges.high).toEqual({ label: '$399', zIndex: 20 });
+  } finally {
+    await browser.close();
+  }
+});

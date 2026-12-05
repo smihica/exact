@@ -26,6 +26,7 @@ const LINKED_CODECS: &[(&str, &str)] = &[
     ("animations", "animations"),
     ("filter", "effects"),
     ("clip-path", "effects"),
+    ("lift-shape", "effects"),
     ("tracks", "grid"),
     ("placement", "grid"),
     ("transitions", "transitions"),
@@ -82,6 +83,17 @@ fn emit_grid_seam(w: &mut String, id: &str, seam: GridSeam) -> bool {
 }
 
 fn emit_style_encoding(w: &mut String, schema: &Schema) {
+    let is_grid = |id: &str| {
+        matches!(
+            id,
+            "GridAutoFlow"
+                | "GridTemplateColumns"
+                | "GridTemplateRows"
+                | "GridColumn"
+                | "GridRow"
+                | "JustifyItems"
+        )
+    };
     w.push_str(
         "    /// Encode value rows and the resulting declaration mask, taking patched values from `patch`.\n\
          pub(crate) fn encode_overlaid(&self, mask: StyleMask, written: StyleMask, patch: &StyleProps, w: &mut Writer) {\n\
@@ -91,21 +103,36 @@ fn emit_style_encoding(w: &mut String, schema: &Schema) {
                  let source = if patch.mask.has(id) { patch } else { self };\n\
                  match id {\n",
     );
-    for row in &schema.styles {
+    for row in schema.styles.iter().filter(|r| !r.rare && !r.cold) {
         let id = pascal(&row.field);
         // Keep grid's optional wasm codec behind its existing linked seam.
-        let encode = if matches!(
-            id.as_str(),
-            "GridAutoFlow" | "GridTemplateColumns" | "GridTemplateRows"
-                | "GridColumn" | "GridRow" | "JustifyItems"
-        ) {
+        let encode = if is_grid(&id) {
             "crate::style::encode_grid_rows(source, StyleMask::of(id), w);".into()
         } else {
             parse_codec(&row.codec).encode_stmt(&format!("source.{}", at(row)))
         };
         writeln!(w, "                    StyleId::{id} => {{ {encode} }}").unwrap();
     }
-    w.push_str("                }\n            }\n        }\n");
+    w.push_str(
+        "                    _ => source.encode_rare_cold_row(id, w),\n\
+                 }\n\
+             }\n\
+         }\n\
+         #[cold]\n\
+         #[inline(never)]\n\
+         fn encode_rare_cold_row(&self, id: StyleId, w: &mut Writer) {\n\
+             match id {\n",
+    );
+    for row in schema.styles.iter().filter(|r| r.rare || r.cold) {
+        let id = pascal(&row.field);
+        let encode = if is_grid(&id) {
+            "crate::style::encode_grid_rows(self, StyleMask::of(id), w);".into()
+        } else {
+            parse_codec(&row.codec).encode_stmt(&format!("self.{}", at(row)))
+        };
+        writeln!(w, "                StyleId::{id} => {{ {encode} }}").unwrap();
+    }
+    w.push_str("                _ => unreachable!(),\n            }\n        }\n");
 }
 
 enum Codec {
@@ -197,6 +224,12 @@ fn parse_codec(s: &str) -> Codec {
             variant: "ClipPath",
             error: "BadClipPath",
         },
+        // @ref LLP 1077 D20 — `auto` or one of `clip-path`'s shapes.
+        "lift-shape" => Codec::CssValue {
+            path: "crate::clip::LiftShape",
+            variant: "LiftShape",
+            error: "BadLiftShape",
+        },
         "aspect-ratio" => Codec::CssValue {
             path: "crate::ratio::AspectRatio",
             variant: "AspectRatio",
@@ -255,6 +288,11 @@ fn parse_codec(s: &str) -> Codec {
             variant: "TextShadow",
             error: "BadTextShadow",
         },
+        "text-decoration-thickness" => Codec::CssValue {
+            path: "crate::style::TextDecorationThickness",
+            variant: "TextDecorationThickness",
+            error: "BadTextDecorationThickness",
+        },
         "mask-image" => Codec::CssValue {
             path: "crate::gradient::BackgroundImage",
             variant: "MaskImage",
@@ -296,6 +334,11 @@ fn parse_codec(s: &str) -> Codec {
             path: "crate::position_try::PositionTryFallbacks",
             variant: "PositionTryFallbacks",
             error: "BadPositionTryFallbacks",
+        },
+        "anchor-inset" => Codec::CssValue {
+            path: "crate::position_try::anchor::AnchorInset",
+            variant: "AnchorInset",
+            error: "BadAnchorInset",
         },
         "timeline-scope" => Codec::CssValue {
             path: "crate::timeline::TimelineScope",
@@ -488,7 +531,7 @@ impl Codec {
     }
     fn encode_stmt(&self, access: &str) -> String {
         match self {
-            Codec::Dimension => format!("w.dimension({access}.clone());"),
+            Codec::Dimension => format!("w.dimension_ref(&{access});"),
             Codec::LineHeight => format!("w.line_height({access});"),
             Codec::F32 => format!("w.f32({access});"),
             Codec::U8 => format!("w.u8({access});"),
@@ -639,7 +682,8 @@ pub fn write_color_roles(w: &mut String, colors: &[[String; 8]], rgba: impl Fn(&
 }
 /// A `textStyles` row: name, WebKit alias, UIFont's and NSFont's text
 /// style, the weight in each metric column, the size at each of
-/// `textStyleBodies`, the leading in each column (`None`: `normal`), and
+/// `textStyleBodies`, the leading in each column (an iOS pitch ramp,
+/// ratios or `None` for the other columns), and
 /// Material's: its `TypeScaleTokens` key, size and line height in sp, and
 /// weight.
 type TextStyleRow = (
@@ -649,7 +693,7 @@ type TextStyleRow = (
     String,
     [u16; 4],
     Vec<f32>,
-    [Option<f32>; 4],
+    (Option<f32>, Vec<f32>, Option<f32>, Option<f32>),
     (String, f32, f32, u16),
 );
 /// `textStyles` (LLP 1115 D3): the platform's type ramp.
@@ -671,8 +715,9 @@ pub fn write_text_styles(w: &mut String, bodies: &[f32], styles: &[TextStyleRow]
         "    /// Its weight, CSS's number, in each column of the metric table: the\n",
         "    /// web, iOS, the Mac, neutral (LLP 1115.000 D12.2) and Material (LLP 1115.001 D4).\n    pub weights: [u16; 5],\n",
         "    /// Its size at each of [`TEXT_STYLE_BODIES`].\n    pub sizes: &'static [f32],\n",
-        "    /// Its leading in each column, a line height over its size; `None` is\n",
-        "    /// `normal`, the face's own (LLP 1115.000 D12.2).\n    pub leadings: [Option<f32>; 5],\n",
+        "    /// Its iOS line pitch at each of [`TEXT_STYLE_BODIES`], in points.\n    pub ios_pitches: &'static [f32],\n",
+        "    /// Its leading as a ratio by metric column. iOS uses `ios_pitches`\n",
+        "    /// instead; elsewhere `None` means `normal` (LLP 1115.000 D12.2).\n    pub leadings: [Option<f32>; 5],\n",
         "    /// Material's size at a root of 16, in sp (LLP 1115.001 D4).\n    pub material_size: f32,\n",
         "}\n",
     ));
@@ -680,13 +725,14 @@ pub fn write_text_styles(w: &mut String, bodies: &[f32], styles: &[TextStyleRow]
         "/// The body sizes (root font sizes) the ramp is given at.\npub const TEXT_STYLE_BODIES: &[f32] = &{bodies:?};\n"
     ));
     w.push_str("/// Every text style, by id.\npub const TEXT_STYLES: &[TextStyle] = &[\n");
-    for (name, alias, ios, macos, weights, sizes, leadings, (_, size, line, weight)) in styles {
+    for (name, alias, ios, macos, weights, sizes, (web, pitches, mac, neutral), (_, size, line, weight)) in styles {
         assert_eq!(sizes.len(), bodies.len(), "schema: text style {name} has a size per body");
+        assert_eq!(pitches.len(), bodies.len(), "schema: text style {name} has an iOS pitch per body");
         assert!(*size > 0.0 && *line >= 0.0, "schema: text style {name} has a positive Material size and a nonnegative line height");
         let weights = [weights[0], weights[1], weights[2], weights[3], *weight];
-        let leadings = [leadings[0], leadings[1], leadings[2], leadings[3], Some(line / size)];
+        let leadings = [*web, None, *mac, *neutral, Some(line / size)];
         w.push_str(&format!(
-            "TextStyle {{ name: {name:?}, alias: {alias:?}, ios: {ios:?}, macos: {macos:?}, weights: {weights:?}, sizes: &{sizes:?}, leadings: {leadings:?}, material_size: {size:?} }},\n"
+            "TextStyle {{ name: {name:?}, alias: {alias:?}, ios: {ios:?}, macos: {macos:?}, weights: {weights:?}, sizes: &{sizes:?}, ios_pitches: &{pitches:?}, leadings: {leadings:?}, material_size: {size:?} }},\n"
         ));
     }
     w.push_str("];\n");

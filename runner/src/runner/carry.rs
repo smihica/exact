@@ -24,6 +24,12 @@ pub struct Carried {
     pub picked_count: u64,
     /// Shared-target tokens survive reloads so pending claims remain readable.
     pub shared_tokens: Vec<(String, Value)>,
+    /// Visit identities `(token, visit_id)` bound to live acknowledged share claims across reloads.
+    pub shared_visits: Vec<(String, u64)>,
+    /// Bound acknowledged share identifiers `(token, canonical_uuid)` survive reloads.
+    pub shared_ids: Vec<(String, String)>,
+    /// File member tokens associated with each acknowledged share UUID survive reloads for revocation.
+    pub shared_file_tokens: Vec<(String, Vec<String>)>,
     /// Shared-target claim counters survive reloads so token/file names never collide.
     pub shared_claims: Option<crate::share_in::Claims>,
     /// Router slot name and its value decoded through the old plan's shapes.
@@ -70,7 +76,9 @@ pub struct Carried {
     pub now_ms: f64,
     /// The store's kept values (LLP 1018): what the host has persisted.
     pub store: Vec<(String, Vec<u8>)>,
-    /// Each queue's waiting sends, by mutation name: never carried, only
+    /// What waited and is let go: each queue's waiting sends and each send
+    /// made before its source could answer, by mutation name, and each
+    /// statement waiting for its module, by its name. Never carried, only
     /// said once the new runner boots (LLP 1092 D4).
     pub forgot_waiting: Vec<(String, usize)>,
     /// The driver's fetch faults as they are (LLP 1103 D3, `Faults::spec`),
@@ -186,6 +194,18 @@ impl<D: super::DataSource> super::Runner<D> {
                 .router
                 .as_deref()
                 .map_or_else(Vec::new, |r| r.share_state().0),
+            shared_visits: self
+                .router
+                .as_deref()
+                .map_or_else(Vec::new, |r| r.share_id_state().0),
+            shared_ids: self
+                .router
+                .as_deref()
+                .map_or_else(Vec::new, |r| r.share_id_state().1),
+            shared_file_tokens: self
+                .router
+                .as_deref()
+                .map_or_else(Vec::new, |r| r.share_id_state().2),
             shared_claims: self.router.as_deref().and_then(|r| r.share_state().1),
             router: self.carry_router(),
             data_revision: self.data.revision().map(str::to_owned),
@@ -216,15 +236,14 @@ impl<D: super::DataSource> super::Runner<D> {
                     s.as_ref()
                         .is_none_or(|s| !s.placeholder && !self.holds_kept(*i, s))
                 })
-                .filter_map(|(_, (r, s))| {
-                    s.as_ref().map(|s| {
-                        (
-                            self.plan.str(r.name).to_string(),
-                            self.plan.str(r.source).to_string(),
-                            s.args.clone(),
-                            s.value.get(&self.plan).clone(),
-                        )
-                    })
+                .filter_map(|(i, (r, s))| {
+                    let (args, value) = self.saved_answer(i, s.as_ref()?)?;
+                    Some((
+                        self.plan.str(r.name).to_string(),
+                        self.plan.str(r.source).to_string(),
+                        args,
+                        value,
+                    ))
                 })
                 .collect(),
             waiting: self.carry_waiting(),
@@ -270,11 +289,25 @@ impl<D: super::DataSource> super::Runner<D> {
             epoch_at_zero: self.time.epoch_at_zero,
             now_ms: self.now_ms,
             store: self.store.snapshot(),
-            forgot_waiting: self.queued(),
+            forgot_waiting: self.forgot_waiting(),
             faults: (!self.faults.is_empty()).then(|| self.faults.spec()),
             modes: self.modes(),
             uploads: self.carried_uploads(),
         }
+    }
+
+    /// [`Carried::forgot_waiting`], one entry a name.
+    fn forgot_waiting(&self) -> Vec<(String, usize)> {
+        let mut forgot = self.queued();
+        let unsent = (self.unsent.iter().filter_map(|u| u.0.mutation()))
+            .map(|m| self.mutation_name(m).to_string());
+        for name in unsent.chain(self.waiting_statements()) {
+            match forgot.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, n)) => *n += 1,
+                None => forgot.push((name, 1)),
+            }
+        }
+        forgot
     }
 
     /// Restore carried share tokens and claim counters onto the router before
@@ -283,6 +316,11 @@ impl<D: super::DataSource> super::Runner<D> {
         if let Some(c) = carried {
             if let Some(router) = self.router.as_deref() {
                 router.restore_share_state(c.shared_tokens.clone(), c.shared_claims.clone());
+                router.restore_share_id_state(
+                    c.shared_visits.clone(),
+                    c.shared_ids.clone(),
+                    c.shared_file_tokens.clone(),
+                );
             }
         }
     }

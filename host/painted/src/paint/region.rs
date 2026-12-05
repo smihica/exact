@@ -177,24 +177,47 @@ impl ScrollBounds {
         scaled_presented: &std::collections::BTreeSet<ViewId>,
     ) -> Self {
         let axes = effective_overflow(node);
-        // Not a scroll container: nothing to measure; it never moves.
-        if axes == (Overflow::Visible, Overflow::Visible) && collection_max.is_none() {
+        // Not a scroll container: nothing to measure; it never moves (CSS Overflow 3 §3).
+        if matches!(axes.0, Overflow::Visible | Overflow::Clip)
+            && matches!(axes.1, Overflow::Visible | Overflow::Clip)
+            && collection_max.is_none()
+        {
             return Self {
                 axes,
                 min: (0., 0.),
                 max: (0., 0.),
             };
         }
-        let (min_x, width, height) =
+        let (min_x, min_y, width, height) =
             super::space::content_extent_with(node, kernel, presented, scaled_presented);
         // A claimed scroller's range is its content and its insets past its reached scrollport (LLP 1123 D14)
         let ([t, r, b, l], [it, ir, ib, il]) = presented(node.id)
             .scroll
             .map_or(([0.; 4], [0.; 4]), |c| (c.reach, c.insets));
-        let min = ((min_x - il + l).min(0.), 0.);
+        let [rev_x, rev_y] = node.content_reversed();
+        let min = (
+            if rev_x {
+                (min_x - il - ir + l + r).min(0.)
+            } else {
+                0.
+            },
+            if rev_y {
+                (min_y - it - ib + t + b).min(0.)
+            } else {
+                0.
+            },
+        );
         let mut max = (
-            (width - node.frame.width + il + ir - l - r).max(0.),
-            (height - node.frame.height + it + ib - t - b).max(0.),
+            if rev_x {
+                (width - node.frame.width).max(0.)
+            } else {
+                (width - node.frame.width + il + ir - l - r).max(0.)
+            },
+            if rev_y {
+                (height - node.frame.height).max(0.)
+            } else {
+                (height - node.frame.height + it + ib - t - b).max(0.)
+            },
         );
         match collection_max {
             Some(main) if node.style.display == exact_kernel::Display::Flex => max.0 = main,
@@ -956,12 +979,13 @@ impl<'a> Replay<'a> {
                             visible: n.visible,
                             projective: None,
                             affine: Some((parent, g.outer.rect)),
-                            unpress: Transform::identity(),
+                            unpress: None,
                             hit: None,
                             id: n.id,
                             rect: bbox(parent, g.outer.rect),
                             clip,
                             scroll: r.scroll,
+                            claim: None,
                         });
                     }
                     if n.opacity <= 0. {
@@ -1122,9 +1146,10 @@ mod hit_tests {
                 rect: bbox(ts, rect),
                 clip: None,
                 scroll: None,
+                claim: None,
                 projective: None,
                 affine: Some((ts, rect)),
-                unpress: Transform::identity(),
+                unpress: None,
                 hit: None,
             };
             assert!(b.contains(50.0, 50.0));

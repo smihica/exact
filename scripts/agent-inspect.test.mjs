@@ -2,7 +2,8 @@
 // reads by name, down a dotted path, as `expect state` does, even where a view carries the name; a plain view's is the record.
 import { test, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { render, renderTrace, renderFrameHealthReport, renderFrameHealthMetrics, perfOp, readTrack, renderPerf, stateOp, tapRefusal, nextCommitTasks, settleBound, planLocators, perfDelta, pidTrace, scaledScreenshot } from './agent-inspect.mjs';
+import { render, renderTrace, renderFrameHealthReport, renderFrameHealthMetrics, perfOp, readTrack, renderPerf, stateOp, tapRefusal, nextCommitTasks, settleBound, planLocators, perfDelta, pidTrace, scaledScreenshot, readBox, NO_FINITE_RECT, worldTells, lookPicture } from './agent-inspect.mjs';
+import { layoutExpectation } from './agent-test.mjs';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -780,7 +781,37 @@ test('work deltas retain scope and refuse reset measurement windows', () => {
   expect(delta.hostWork.counts.ownerSync).toBe(12);
   const reset = read(10); reset.hostWork.since = 9;
   expect(() => perfDelta(read(3), reset)).toThrow('measurement coverage changed');
+  // Counting that stopped and started again between the reads, with the same start, gives no host difference either
+  const resumed = read(10); resumed.hostWork.interval = 2;
+  const broken = perfDelta({ ...read(3), hostWork: { ...read(3).hostWork, interval: 1 } }, resumed);
+  expect(broken.work.counts.kernelLayouts).toBe(7);
+  expect(broken.hostWork.unmeasured).toContain('stopped and started again');
+  // One read says when host work is not being counted
+  expect(renderPerf({ ...read(3), hostWork: { ...read(3).hostWork, measured: false } })).toContain('hostWork (counting stopped; totals until then)');
+  expect(renderPerf({ ...read(3), hostWork: { ...read(3).hostWork, since: null, measured: false } })).toContain('hostWork: no host work measured');
   expect(() => perfDelta(read(9), read(3))).toThrow('seq went back');
+  // Host work a read did not count gives no difference, and the sites' work still does
+  const uncounted = read(9); uncounted.hostWork = { ...uncounted.hostWork, since: null, measured: false, counts: { ownerSync: 0 } };
+  const kept = perfDelta({ ...read(3), hostWork: { ...read(3).hostWork, since: null, measured: false, counts: { ownerSync: 0 } } }, uncounted);
+  expect(kept.work.counts.kernelLayouts).toBe(6);
+  expect(kept.hostWork.counts).toBeUndefined();
+  expect(kept.hostWork.unmeasured).toContain('EXACT_SAMPLE_FRAMES=0');
+  expect(renderPerf(kept)).toContain('hostWork: not counted at the first read');
+  // Zero-omitted timer counters that first fire between reads default to 0 (#3021);
+  // optional counters like kernelLayouts still refuse unmeasured first reads.
+  const firstTimer = perfDelta(read(3), {
+    ...read(9),
+    work: { ...read(9).work, counts: { kernelLayouts: 9, timersIdle: 2, frameTasks: 1 } },
+  });
+  expect(firstTimer.work.counts).toEqual({ kernelLayouts: 6, timersIdle: 2, frameTasks: 1 });
+  expect(() => perfDelta(
+    { ...read(3), work: { ...read(3).work, counts: { timersIdle: 2 } } },
+    { ...read(9), work: { ...read(9).work, counts: {} } },
+  )).toThrow('work.timersIdle went backwards');
+  expect(() => perfDelta(
+    { ...read(3), work: { ...read(3).work, counts: {} } },
+    read(9),
+  )).toThrow('work.kernelLayouts was not measured in the first read');
 });
 
 test('resource declarations require the state reply’s own plan digest', async () => {
@@ -834,6 +865,22 @@ test('perf … during subtracts each resource\'s asks', () => {
   expect(perfDelta(read(2), read(8)).resources).toEqual([{ name: 'channels', asked: 6 }]);
   const bare = { plan: 'p', incarnation: 1, seq: 1, clock: 0, sites: [] };
   expect(perfDelta(bare, bare).resources).toBeUndefined();
+});
+
+// LLP 1079 D2: a read past its bounds lists some sites only, so a difference from one is refused. A test's `perf`
+// block (LLP 1146 D3) takes the part both reads cover, with the counts no bound touches.
+test('a partial first read is refused, or differenced over the sites both reads list', () => {
+  const read = (seq, sites, truncated) => ({ plan: 'p', incarnation: 1, seq, clock: 0, walked: 513, truncated, resources: [{ name: 'hit', asked: seq }],
+    sites: sites.map(([site, created]) => ({ site, created })), handlers: sites.map(([site]) => ({ site, event: 'press', dispatched: seq, committed: seq })) });
+  const before = read(1, [[1, 2]], true), after = read(3, [[1, 5], [2, 9]], false);
+  expect(() => perfDelta(before, after)).toThrow('the first read was partial (513 walked)');
+  const delta = perfDelta(before, after, { partial: true });
+  // Site 2 is in the second read alone: its 9 may be its lifetime's.
+  expect([delta.sites, delta.handlers]).toEqual([[{ site: 1, created: 3 }], [{ site: 1, event: 'press', dispatched: 2, committed: 2 }]]);
+  expect([delta.resources, delta.truncated]).toEqual([[{ name: 'hit', asked: 2 }], true]);
+  const whole = perfDelta({ ...before, truncated: false }, { ...after, truncated: true }, { partial: true });
+  expect([whole.sites.map(x => x.site), whole.truncated]).toEqual([[1, 2], true]);
+  expect(perfDelta({ ...before, truncated: false }, after).truncated).toBe(false);
 });
 
 test('perf deltas match list members through reordering and removal', () => {
@@ -1012,4 +1059,186 @@ test('logs retain session tags and read a replacement journal from its start', a
   expect(reply.epoch).toBe(2);
   expect(reply.lines).toEqual(lines);
   expect(calls.map(c => c.since)).toEqual([0, 2, 0]);
+});
+
+test('readBox, layoutExpectation and render handle null box coordinates without computing with NaN', async () => {
+  const finite = { id: 1, x: 10, y: 20, w: 30, h: 40 };
+  expect(readBox(finite, 1)).toBe(finite);
+  expect(readBox([10, 20, 30, 40], 1)).toEqual([10, 20, 30, 40]);
+  expect(readBox({ id: 2, type: 'Button' }, 2)).toBeNull();
+  expect(readBox({ id: 3, x: null, y: 0, w: 10, h: 10 })).toBeNull();
+  expect(readBox([0, null, 10, 10])).toBeNull();
+  for (const bad of [
+    { id: 7, x: null, y: 0, w: 10, h: 10 },
+    { id: 7, x: 0, y: 0, w: NaN, h: 10 },
+    [0, 0, Infinity, 10],
+  ]) {
+    expect(() => readBox(bad, 7)).toThrow(`#7: ${NO_FINITE_RECT}`);
+  }
+  const listed = render('layout', {
+    viewport: { w: 390, h: 844 }, clock: 0,
+    nodes: [
+      { id: 4, testId: 'wide', type: 'View', x: null, y: null, w: null, h: null },
+      { id: 5, testId: 'sibling', type: 'Button', x: 60, y: 240, w: 120, h: 44 },
+      { id: 6, testId: 'scroller', type: 'ScrollView', x: 0, y: 0, w: 390, h: 400, sx: 0, sy: 0, rx: 0, ry: 200, port: [null, null, null, null] },
+    ],
+    nonFinite: { reason: 'non-finite number', paths: [['nodes', 0, 'x'], ['nodes', 2, 'port', 0]], more: 0, counts: { nodes: 2 } },
+  });
+  expect(listed).toContain('#4 [wide] View unavailable (non-finite number)');
+  expect(listed).toContain('#5 [sibling] Button 60,240 120×44');
+  expect(listed).toContain('#6 [scroller] ScrollView 0,0 390×400 scroll 0,0 of 0,200 port unavailable (non-finite number)');
+  expect(listed).not.toContain('NaN');
+  const detail = render('layout', {
+    viewport: { w: 390, h: 844 }, clock: 0, nodes: [],
+    node: {
+      id: 4, testId: 'wide', type: 'View', epoch: 1, incarnation: 1,
+      frame: { x: 0, y: 0, w: 750, h: 131 },
+      space: {
+        viewport: { x: null, y: null, w: null, h: null },
+        window: { x: null, y: null, w: null, h: null },
+        screen: { x: null, y: null, w: null, h: null },
+        capture: { scale: 3 },
+      },
+      native: { subviews: { root: '#4', count: 1, depth: 0, entries: [{ depth: 0, class: 'NodeView', node: 4, alpha: 1, frame: { x: null, y: null, w: null, h: null } }] } },
+    },
+    nonFinite: { reason: 'non-finite number', paths: [['node', 'space', 'viewport', 'x']], more: 0, counts: { node: 1 } },
+  });
+  expect(detail).toContain('space viewport unavailable · frame 0,0 750×131 (kernel, in the parent or containing block) · window unavailable · screen unavailable · scale 3 · unavailable: non-finite number');
+  expect(detail).toContain('view NodeView #4 unavailable (non-finite number)');
+  const testNodes = [
+    { id: 4, props: { testId: 'wide' }, depth: 1, type: 'View' },
+    { id: 5, props: { testId: 'sibling' }, depth: 1, type: 'Button' },
+  ];
+  const testSession = {
+    layout: async (id) => ({
+      node: {
+        id,
+        space: {
+          viewport: id === 4 ? { x: null, y: null, w: null, h: null } : { x: 60, y: 240, w: 120, h: 44 },
+        },
+      },
+    }),
+  };
+  const badExp = await layoutExpectation(testSession, testNodes, { target: 'wide', dimension: 'width', comparison: 'equal', value: 0 });
+  expect(badExp?.message).toContain(`#4: ${NO_FINITE_RECT}`);
+  expect(await layoutExpectation(testSession, testNodes, { target: 'sibling', dimension: 'width', comparison: 'equal', value: 120 })).toBeNull();
+});
+
+test('targeted layout scopes nonFinite paths and remainder count after deleting reply.nodes', async () => {
+  const treeNodes = [
+    { id: 1, props: { testId: 'wide' }, depth: 1, type: 'View' },
+    { id: 2, props: { testId: 'sibling' }, depth: 1, type: 'Button' },
+  ];
+  let nextNonFinite = { paths: [['nodes', 0, 'x'], ['nodes', 0, 'y']], more: 0, counts: { nodes: 2 } };
+  const carrier = {
+    host: 'ios', browser: 'chrome', launchFacts: launchFacts({}), reset() {},
+    async ask(req) {
+      if (req.op === 'tree') return { nodes: treeNodes };
+      if (req.op === 'layout') return {
+        viewport: { w: 390, h: 844 }, clock: 0,
+        statusBar: { style: 'default', source: null, hidden: false, hiddenSource: null },
+        nodes: [{ id: 1, x: null, y: null, w: null, h: null }, { id: 2, x: 60, y: 240, w: 120, h: 44 }],
+        ...(req.id ? { node: { id: req.id, type: req.id === 1 ? 'View' : 'Button', props: { testId: req.id === 1 ? 'wide' : 'sibling' }, bare_reason: null, space: { viewport: req.id === 1 ? { x: null, y: null, w: null, h: null } : { x: 60, y: 240, w: 120, h: 44 } } } } : {}),
+        nonFinite: nextNonFinite,
+      };
+      return {};
+    },
+  };
+  const s = await open({ reuse: carrier });
+  const sibling = await s.layout('sibling');
+  expect(sibling.nodes).toBeUndefined();
+  expect(sibling.nonFinite).toBeUndefined();
+
+  // 17 unprojectable boxes in `nodes` overflow the 64-path cap (more = 4), while `statusBar` carries ordinary nulls.
+  nextNonFinite = { paths: Array.from({ length: 64 }, (_, i) => ['nodes', Math.floor(i / 4), ['x', 'y', 'w', 'h'][i % 4]]), more: 4, counts: { nodes: 68 } };
+  const siblingCapped = await s.layout('sibling');
+  expect(siblingCapped.nonFinite).toBeUndefined();
+
+  // A targeted node with its own path keeps exact remainder 0 and preserves reason despite `nodes` overflow and `statusBar` nulls.
+  nextNonFinite = {
+    reason: 'non-finite number',
+    paths: [['node', 'space', 'viewport', 'x'], ...Array.from({ length: 63 }, (_, i) => ['nodes', i, 'x'])],
+    more: 5,
+    counts: { node: 1, nodes: 68 },
+  };
+  const wide = await s.layout('wide');
+  expect(wide.nonFinite).toEqual({ reason: 'non-finite number', paths: [['node', 'space', 'viewport', 'x']], more: 0, counts: { node: 1 } });
+
+  // Omitted replacements in another kept top-level key (`viewport`) are preserved accurately.
+  nextNonFinite = {
+    reason: 'non-finite number',
+    paths: [['node', 'space', 'viewport', 'x'], ...Array.from({ length: 63 }, (_, i) => ['nodes', i, 'x'])],
+    more: 7,
+    counts: { node: 1, nodes: 68, viewport: 2 },
+  };
+  const wideWithViewport = await s.layout('wide');
+  expect(wideWithViewport.nonFinite).toEqual({ reason: 'non-finite number', paths: [['node', 'space', 'viewport', 'x']], more: 2, counts: { node: 1, viewport: 2 } });
+
+  // When `node` itself overflowed the 64-path cap, dropping `nodes` subtracts only `nodes`'s count.
+  nextNonFinite = {
+    paths: Array.from({ length: 64 }, (_, i) => ['node', 'native', 'subviews', 'entries', i, 'frame', 'x']),
+    more: 16,
+    counts: { node: 70, nodes: 10 },
+  };
+  const wideOverflow = await s.layout('wide');
+  expect(wideOverflow.nonFinite.paths).toHaveLength(64);
+  expect(wideOverflow.nonFinite.more).toBe(6);
+  expect(wideOverflow.nonFinite.counts).toEqual({ node: 70 });
+});
+
+test('nonFinite diagnostics never collide with existing unavailable flags in renderPerf, worldTells and lookPicture', async () => {
+  const diag = { reason: 'non-finite number', paths: [['records', 0, 'offset']], more: 0, counts: { records: 1 } };
+  expect(renderPerf({ unavailable: true, reason: 'no display link', nonFinite: diag })).toBe('this host observes no presented frames: no display link');
+  const rendered = renderPerf({
+    period: { ms: 8.33, source: 'display' },
+    lifetime: { presented: 3, late: 0, missed: 0, segments: 1 },
+    window: { from: 0, to: 100, samples: 3, dropped: 0, p50: 8.3, p95: 8.4, p99: 8.4, max: 8.4 },
+    nonFinite: diag,
+  });
+  expect(rendered).toContain('presented 3');
+  expect(rendered).not.toContain('observes no presented frames');
+
+  const told = await worldTells({
+    op: async () => ({ look: { tells: [{ line: 'look: ok' }] }, nonFinite: diag }),
+  }, { world: [{ canvas: 3 }] });
+  expect(told.look).toEqual(['look: ok']);
+  expect(told.lookGaps).toBeUndefined();
+
+  const dir = mkdtempSync(join(tmpdir(), 'exact-look-nonfinite-'));
+  try {
+    const out = join(dir, 'look.png');
+    const pic = await lookPicture({
+      target: async () => ({ id: 3 }),
+      op: async () => ({ width: 1, height: 1, w: 1, h: 1, data: Buffer.from([255, 0, 0, 255]).toString('base64'), tick: 1, hash: 'abc', look: {}, nonFinite: diag }),
+    }, out, 'world');
+    expect(pic.canvas).toBe(3);
+    expect(existsSync(out)).toBe(true);
+    await expect(lookPicture({
+      target: async () => ({ id: 3 }),
+      op: async () => ({ unavailable: 'no gpu', nonFinite: diag }),
+    }, out, 'world')).rejects.toThrow('look world: no gpu');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('renderPerf renders non-finite hatch timings as unavailable instead of 0 ms', () => {
+  const transcript = renderPerf({
+    seq: 1, plan: 'abcdef0123456789', measuring: true, truncated: false,
+    hatches: { 'element card': { calls: 1, ms: null, worst: 2.345 } },
+    calls: [{ hatch: 'element card', site: 7, moment: 'mount', calls: 1, ms: null }],
+    counters: {},
+    timings: {
+      module: {
+        huge: { count: 2, sum: null, max: 1e308, p50: 1e308, p95: 1e308, samples: 2, dropped: 0, measured: true },
+        missing: { count: 2, sum: null, max: null, p50: null, p95: null, samples: 2, dropped: 0 },
+      },
+    },
+    rejected: 0, abandoned: 0, limited: 0,
+    nonFinite: { reason: 'non-finite number', paths: [['timings', 'module', 'huge', 'sum']], more: 0, counts: { timings: 1 } },
+  });
+  expect(transcript).toContain('element card: 1 calls, unavailable, worst 2.35 ms');
+  expect(transcript).toContain('element card site 7 mount: 1 calls, unavailable');
+  expect(transcript).toContain('timing module huge: 2 samples, sum unavailable, max 1e+308 ms, p50 1e+308 ms, p95 1e+308 ms (measured)');
+  expect(transcript).toContain('timing module missing: 2 samples, sum unavailable, max unavailable, p50 unavailable, p95 unavailable');
+  expect(transcript).not.toContain('0 ms');
+  expect(transcript).not.toContain('Infinity ms');
 });

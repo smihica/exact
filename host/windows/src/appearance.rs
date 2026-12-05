@@ -22,9 +22,10 @@ use windows_sys::Win32::{
         Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            PostMessageW, SystemParametersInfoW, PBT_APMRESUMEAUTOMATIC, SPI_GETHIGHCONTRAST,
-            SPI_GETSCREENREADER, WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST, WM_SETTINGCHANGE,
-            WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMECHANGE,
+            PostMessageW, SystemParametersInfoW, PBT_APMRESUMEAUTOMATIC,
+            SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETSCREENREADER, WM_NCDESTROY,
+            WM_NULL, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+            WM_TIMECHANGE,
         },
     },
 };
@@ -40,6 +41,23 @@ pub(super) fn screen_reader() -> exact_runner::ScreenReader {
         (true, false) => exact_runner::ScreenReader::Off,
         (false, _) => exact_runner::ScreenReader::Unknown,
     }
+}
+
+/// Whether the person turned Windows' animation effects off, as browsers
+/// answer `prefers-reduced-motion`
+/// (<https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-systemparametersinfow>,
+/// `SPI_GETCLIENTAREAANIMATION`).
+pub(super) fn reduced_motion() -> bool {
+    let mut animates = 1i32;
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut animates as *mut i32).cast(),
+            0,
+        )
+    };
+    read != 0 && animates == 0
 }
 
 pub(super) fn contrast() -> Option<ContrastPalette> {
@@ -122,6 +140,10 @@ impl Changes {
             .map(|scale| scale as f32)
     }
 
+    pub(super) fn pending(&self) -> bool {
+        self.sent.get() || self.text_changed.load(Ordering::Acquire)
+    }
+
     pub(super) fn take(&self) -> bool {
         let sent = self.sent.replace(false);
         self.text_changed.swap(false, Ordering::AcqRel) || sent
@@ -198,16 +220,20 @@ mod tests {
                 SetWindowSubclass(window, Some(changed), 0, state as usize),
                 0
             );
+            assert!(!changes.pending());
             for (message, wparam, lparam) in [
                 (WM_SETTINGCHANGE, 0, w!("intl") as isize),
                 (WM_TIMECHANGE, 0, 0),
                 (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize, 0),
             ] {
                 SendMessageW(window, message, wparam, lparam);
+                assert!(changes.pending(), "message {message}");
                 assert!(changes.take(), "message {message}");
+                assert!(!changes.pending());
                 assert!(!changes.take());
             }
             SendMessageW(window, WM_NULL, 0, 0);
+            assert!(!changes.pending());
             assert!(!changes.take());
             assert_ne!(DestroyWindow(window), 0);
             assert_eq!(Rc::strong_count(&changes.sent), 1);

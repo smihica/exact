@@ -255,7 +255,12 @@ export function createFileStore(appId, timers = ownTimers) {
         if (trash.size) void reclaim(db, [...trash]).then(() => resolve(result), () => resolve(result));
         else resolve(result);
       };
-      transaction.onabort = () => reject(error || failure(transaction.error?.message || 'transaction aborted'));
+      transaction.onabort = () => {
+        if (error) { reject(error); return; }
+        const aborted = failure(transaction.error?.message || 'transaction aborted');
+        if (transaction.error?.name) aborted.domName = transaction.error.name;
+        reject(aborted);
+      };
       transaction.onerror = () => {}; // onabort reports once, including quota failures.
       const requests = [...new Set(Array.isArray(path) ? path : [path])].map(key => store.get(key));
       if (subtree) requests.push(store.getAll(descendants(subtree)));
@@ -316,6 +321,7 @@ export function createFileStore(appId, timers = ownTimers) {
       const previous = records.get(path);
       if (previous) file(records, path);
       let contents = copied;
+      let type;
       if (append && previous?.pool) return previous;
       if (append && previous) {
         if (previous.contents instanceof Blob) {
@@ -325,9 +331,10 @@ export function createFileStore(appId, timers = ownTimers) {
           joined.set(new Uint8Array(previous.contents));
           joined.set(new Uint8Array(copied), previous.contents.byteLength);
           contents = joined.buffer;
+          type = previous.type;
         }
       }
-      changes.put({ path, kind: 'file', contents, modifiedMs: now() });
+      changes.put({ path, kind: 'file', contents, ...(type ? { type } : {}), modifiedMs: now() });
       if (!previous) changes.touch(parentOf(path));
     }, [path, parentOf(path)], undefined, undefined, database, database ? [] : [path]);
     if (base) {
@@ -335,23 +342,60 @@ export function createFileStore(appId, timers = ownTimers) {
       await putBlobs([{ path, blob }]);
     }
   }
-  function putBlobs(entries, refusal = () => undefined) {
+  // WebKit private/ephemeral browsing refuses storing Blob/File objects in
+  // IndexedDB; fall back to ArrayBuffer bytes while preserving MIME type (#2960).
+  let noBlobs = false;
+  async function putBlobs(entries, refusal = () => undefined) {
     entries = entries.map(({ path, blob }) => {
       path = normalizePath(path);
       requireBelowRoot(path);
       return { path, blob };
     });
-    if (!entries.length) return Promise.resolve();
-    return run(true, (records, changes) => {
-      const refused = refusal(); if (refused) throw refused;
-      for (const { path, blob } of entries) {
-        directory(records, parentOf(path));
-        const previous = records.get(path);
-        if (previous) file(records, path);
-        changes.put({ path, kind: 'file', contents: blob, modifiedMs: now() });
-        if (!previous) changes.touch(parentOf(path));
+    if (!entries.length) return;
+    const keys = entries.flatMap(({ path }) => [path, parentOf(path)]);
+    const discard = entries.map(entry => entry.path);
+    const writeItems = items => {
+      let refusedByCaller = false;
+      return run(true, (records, changes) => {
+        const refused = refusal();
+        if (refused) { refusedByCaller = true; throw refused; }
+        for (const { path, contents, type } of items) {
+          directory(records, parentOf(path));
+          const previous = records.get(path);
+          if (previous) file(records, path);
+          changes.put({ path, kind: 'file', contents, ...(type ? { type } : {}), modifiedMs: now() });
+          if (!previous) changes.touch(parentOf(path));
+        }
+      }, keys, undefined, undefined, false, discard).catch(error => {
+        if (refusedByCaller) error = Object.assign(error, { __exactRefused: true });
+        throw error;
+      });
+    };
+    const asBuffers = async () => Promise.all(entries.map(async ({ path, blob }) => ({
+      path,
+      contents: blob instanceof Blob ? await blob.arrayBuffer() : blob,
+      ...(blob instanceof Blob && blob.type ? { type: blob.type } : {}),
+    })));
+    if (noBlobs) {
+      const items = await asBuffers();
+      const why = refusal(); if (why) throw why;
+      await writeItems(items);
+      return;
+    }
+    try {
+      await writeItems(entries.map(({ path, blob }) => ({ path, contents: blob })));
+    } catch (error) {
+      if (closed || error?.__exactRefused || error?.code
+          || error?.domName === 'QuotaExceededError' || error?.name === 'QuotaExceededError'
+          || !entries.some(({ blob }) => blob instanceof Blob)) {
+        throw error;
       }
-    }, entries.flatMap(({ path }) => [path, parentOf(path)]), undefined, undefined, false, entries.map(entry => entry.path));
+      const why = refusal(); if (why) throw why;
+      const items = await asBuffers();
+      const after = refusal(); if (after) throw after;
+      await writeItems(items);
+      noBlobs = true;
+    }
   }
   return Object.freeze({
     directories: roots,
@@ -409,7 +453,7 @@ export function createFileStore(appId, timers = ownTimers) {
       const size = typeof data === 'number' ? data : data.byteLength ?? data.size;
       if (size > maxBytes && !(bytesOnly && data instanceof Blob)) throw failure(`${label}: too-large: ${size} bytes is over ${maxBytes}`, 'too-large');
       // A stored Blob with no type (an `exactBodyTo` reply's) takes the caller's, as bytes do.
-      const blob = !(data instanceof Blob) ? new Blob([data], { type })
+      const blob = !(data instanceof Blob) ? new Blob([data], { type: value.type || type })
         : data.type || !type ? data : data.slice(0, data.size, type);
       // The namespace version survives SQL commits. The header's change counter
       // distinguishes images even when two writes share a clock tick.
@@ -517,7 +561,7 @@ export function createFileStore(appId, timers = ownTimers) {
             if (source.pool && (locked !== source.pool || image?.pool !== source.pool || image.version !== source.version)) return source;
             const data = source.pool ? image.contents : source.contents;
             const contents = data instanceof Blob ? data.slice(0, data.size, data.type) : data;
-            changes.put({ path: to, kind: 'file', contents, modifiedMs: now() });
+            changes.put({ path: to, kind: 'file', contents, ...(source.type ? { type: source.type } : {}), modifiedMs: now() });
             changes.touch(parentOf(to));
           }, [from, to, parentOf(to)], undefined, undefined, false, [to]);
           if (!pending) return;
@@ -600,19 +644,17 @@ export function createFileSystem(appId, grants, timers = ownTimers) {
   // `compressImage(from, to, {maxDimension, maxBytes, quality, type, rotate,
   // flip, crop})` (LLP 1069.002 A1, A1.12; LLP 1133.019 D15): both grants are checked and the
   // options too before anything is read; the codec runs outside the mutation
-  // lock, and only the write takes it.
-  fs.compressImage = async (from, to, options) => {
-    if (typeof from !== 'string' || typeof to !== 'string' || !from.startsWith('app:/') || !to.startsWith('app:/'))
-      throw failure('compressImage: needs app:/ paths', 'failed');
+  // lock, and only the write takes it. A `doc:` source comes with `open`, which
+  // gives its File once `to` is admitted (documents-glue.js `image`, A1.13).
+  fs.compressImage = async (from, to, options, open) => {
+    if (!imagePaths(from, to, open)) throw failure('compressImage: needs an app:/ destination and an app:/ or doc: source', 'failed');
     const image = await import('./storage-image.js');
     const { type, ...budget } = image.limits(options);
     const edit = image.editOptions('storage.fs.compressImage()', options, false);
-    from = authorize(grants, 'fs.read', from);
+    if (!open) from = authorize(grants, 'fs.read', from);
     to = authorize(grants, 'fs.write', to);
     requireBelowRoot(to);
-    // An entry is one IndexedDB record, read whole by any operation (`stat`
-    // too); its size is checked before it becomes a Blob or is decoded.
-    const { blob } = await store.blob(from, undefined, image.MAX_BYTES);
+    const blob = await imageSource(from, open, image.MAX_BYTES, 'compressImage');
     const out = await image.compress(blob, budget, undefined, type, edit);
     const size = out.bytes.byteLength;
     await mutate([to], () => store.atomicWriteOwnedFile(to, out.bytes));
@@ -620,23 +662,37 @@ export function createFileSystem(appId, grants, timers = ownTimers) {
   };
   // `transformImage(from, to, options)` (LLP 1133.019 D14), as `compressImage`
   // is run; a `to` with no extension gains the written type's, under its grant.
-  fs.transformImage = async (from, to, options) => {
-    if (typeof from !== 'string' || typeof to !== 'string' || !from.startsWith('app:/') || !to.startsWith('app:/'))
-      throw failure('transformImage: needs app:/ paths', 'failed');
+  fs.transformImage = async (from, to, options, open) => {
+    if (!imagePaths(from, to, open)) throw failure('transformImage: needs an app:/ destination and an app:/ or doc: source', 'failed');
     const image = await import('./storage-image.js');
     const checked = image.editOptions('storage.fs.transformImage()', options, true);
-    from = authorize(grants, 'fs.read', from);
+    if (!open) from = authorize(grants, 'fs.read', from);
     to = authorize(grants, 'fs.write', to);
     requireBelowRoot(to);
-    const { blob } = await store.blob(from, undefined, image.MAX_BYTES, 'transformImage');
+    const blob = await imageSource(from, open, image.MAX_BYTES, 'transformImage');
     const out = await image.transform(blob, checked);
     const path = /\.[^/]*$/.test(to) ? to : authorize(grants, 'fs.write', `${to}.${image.extension(out.type)}`);
     const { bytes, ...facts } = out, size = bytes.byteLength; // the write detaches the bytes
     await mutate([path], () => store.atomicWriteOwnedFile(path, bytes));
     return { path, size, ...facts };
   };
+  // An image's source: an app file, or, with `open`, a document's File.
+  // An entry is one IndexedDB record, read whole by any operation (`stat`
+  // too); either's size is checked before it becomes a Blob or is decoded.
+  const imageSource = async (from, open, maxBytes, label) => {
+    if (!open) return (await store.blob(from, undefined, maxBytes, label)).blob;
+    const file = await open();
+    if (file.size > maxBytes) throw failure(`${label}: too-large: ${file.size} bytes is over ${maxBytes}`, 'too-large');
+    return file;
+  };
   return Object.freeze(fs);
 }
+
+/** Whether an image call takes `from` and `to` (LLP 1069.002 A1.1, A1.13):
+ * an app file or, with `open`, a document as the source, an app file as the
+ * destination. */
+const imagePaths = (from, to, open) => typeof from === 'string' && typeof to === 'string' && to.startsWith('app:/')
+  && (open ? from.startsWith('doc:/') : from.startsWith('app:/'));
 
 /** `fetch(url, {exactBodyFrom})` (LLP 1108 D6 R2): the app file at `path` as
  * a request body, read by the host that sends it, under `fs.read`. A Blob,

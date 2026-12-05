@@ -119,7 +119,7 @@ impl<D: DataSource> Presenter<D> {
         let id = node.id;
         // An open popover is drawn in the top layer: it is walked after the
         // page, under no clip or scroll of its page ancestors.
-        if b.top == Some(id) {
+        if b.top.contains(&id) {
             return;
         }
         if self.access_excluded(&node) {
@@ -129,8 +129,10 @@ impl<D: DataSource> Presenter<D> {
         if let Some(said) = node.props.bool(PropId::AccessibilityDisabled) {
             scope.disabled = said;
         }
-        // A split's list route keeps the window's width; what shows of it is
-        // its column, the clip paint gave its box, which no scroll inside it moves.
+        // What shows of a split's list route is its column, the clip paint gave
+        // its box, which no scroll inside it moves: on the legacy layout the
+        // route keeps the page's width, and under the owner layout its block is
+        // the column.
         if self.host.navigation.split.active.as_ref().map(|s| s.root) == Some(id) {
             if let Some((x, y, w, h)) = b.boxes.get(&id).and_then(|p| p.clip) {
                 let column = (x + scope.shift.0, y + scope.shift.1, w, h);
@@ -248,6 +250,10 @@ impl<D: DataSource> Presenter<D> {
                 {
                     if let Some(own) = b.out.last_mut() {
                         own.view = target.id;
+                        if let Some(id) = target.props.str(PropId::TestId).filter(|s| !s.is_empty())
+                        {
+                            own.test_id = id.into();
+                        }
                         for action in self.access_actions(&target) {
                             if !own.actions.iter().any(|a| a.0 == action.0) {
                                 own.actions.push(action);
@@ -499,6 +505,11 @@ impl<D: DataSource> Presenter<D> {
                     else {
                         return;
                     };
+                    if dialog.is_some() {
+                        let emitted = b.out.last_mut().unwrap();
+                        debug_assert_eq!(emitted.id, own);
+                        emitted.test_id.clear();
+                    }
                     if let Some(painted) = painted {
                         // What is in it was painted at the offset it had then.
                         let was = painted.scroll.unwrap_or(s.offset);
@@ -547,6 +558,11 @@ impl<D: DataSource> Presenter<D> {
                     if let Some(own) =
                         self.access_emit(b, &scope, &node, role::GROUP, 0, [0.0; 3], || Some(words))
                     {
+                        if dialog.is_some() {
+                            let emitted = b.out.last_mut().unwrap();
+                            debug_assert_eq!(emitted.id, own);
+                            emitted.test_id.clear();
+                        }
                         scope.parent = own;
                     }
                 }
@@ -598,12 +614,13 @@ impl<D: DataSource> Presenter<D> {
                 .filter_map(|name| kernel.find_by_id(name).into_iter().next())
                 .filter_map(|key| kernel.node_by_key(key))
                 .filter_map(|n| {
-                    (!seen.contains(&n.id)).then(|| {
-                        own_access_label(&n).unwrap_or_else(|| {
-                            let include_hidden = !crate::paint::paints(kernel, n.id, None);
-                            self.access_words_in(&n, true, false, include_hidden, seen)
-                        })
-                    })
+                    if seen.contains(&n.id) {
+                        return None;
+                    }
+                    Some(own_access_label(&n).unwrap_or_else(|| {
+                        let include_hidden = !crate::paint::paints(kernel, n.id, None);
+                        self.access_words_in(&n, true, false, include_hidden, seen)
+                    }))
                 })
                 .filter(|words| !words.is_empty())
                 .collect::<Vec<_>>()
@@ -728,48 +745,44 @@ impl<D: DataSource> Presenter<D> {
                 _ => kernel.bar_text(node.id).unwrap_or_default(),
             };
         }
-        type RunLabel<'a> = (bool, Option<(ViewId, &'a str)>);
-        fn collect<'a>(
-            kernel: &Kernel,
-            node: &NodeRef<'a>,
-            hidden: bool,
-            include_hidden: bool,
-            label: Option<(ViewId, &'a str)>,
-            out: &mut Vec<RunLabel<'a>>,
-        ) {
-            let hidden = hidden
-                || node.style.display == Display::None
-                || node.props.bool(PropId::AccessibilityElementsHidden) == Some(true);
-            let visible = include_hidden || crate::paint::paints(kernel, node.id, None);
-            let label = label.or_else(|| {
-                visible
-                    .then(|| node.props.str(PropId::AccessibilityLabel))
-                    .flatten()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (node.id, s))
-            });
-            if node.props.str(PropId::Text).is_some() {
-                out.push((hidden || !visible, label));
-            } else {
-                for child in node.child_nodes().filter(|n| n.node_type == NodeType::Text) {
-                    collect(kernel, &child, hidden, include_hidden, label, out);
-                }
-            }
-        }
-        let mut semantics = Vec::new();
-        collect(kernel, node, false, include_hidden, None, &mut semantics);
+        // Each run with the node it is made from: silent when that node or a
+        // box around it is hidden, else the outermost label around it, said
+        // once, else its text. Without a label an image's run reads as
+        // nothing (LLP 1011.002 D4).
+        let visible = |id| include_hidden || crate::paint::paints(kernel, id, None);
         let runs = node.text_runs();
         let mut said = BTreeSet::new();
         let words: Vec<&str> = runs
             .iter()
-            .zip(semantics)
-            .map(|(run, (hidden, label))| {
-                if hidden {
+            .zip(node.text_leaves())
+            .map(|(run, leaf)| {
+                if !visible(leaf) {
                     return "";
+                }
+                let mut label = None;
+                let mut at = Some(leaf);
+                while let Some(current) = at.and_then(|id| kernel.node(id)) {
+                    if current.style.display == Display::None
+                        || current.props.bool(PropId::AccessibilityElementsHidden) == Some(true)
+                    {
+                        return "";
+                    }
+                    if let Some(text) = current
+                        .props
+                        .str(PropId::AccessibilityLabel)
+                        .filter(|text| !text.is_empty() && visible(current.id))
+                    {
+                        label = Some((current.id, text));
+                    }
+                    if current.id == node.id {
+                        break;
+                    }
+                    at = current.parent;
                 }
                 match label {
                     Some((id, label)) if said.insert(id) => label,
                     Some(_) => "",
+                    None if run.inline.is_some() => "",
                     None => &run.text,
                 }
             })

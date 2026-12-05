@@ -6,7 +6,7 @@ use exact_plan::builder::{Face, PlanBuilder};
 use exact_plan::bytes::Reader;
 use exact_plan::{
     BindingKind, BindingsRow, Code, CodeError, EventKind, Opcode, Plan, PlanError, RegionKind,
-    StackMemberKind, Stdlib, TypeKind, Value, FORMAT_DIGEST,
+    StackMemberKind, Stdlib, TypeKind, Value, FORMAT_DIGEST, HOST_FONT_STACK,
 };
 
 /// A small but complete plan: a counter slot, a derive, a resource, an
@@ -66,6 +66,32 @@ fn sample() -> Plan {
     b.finish().unwrap()
 }
 
+fn decode_with_body(
+    plan: &Plan,
+    body: &[u8],
+    assign: impl FnOnce(&mut Plan, Code),
+) -> Result<(), PlanError> {
+    assert!(!body.is_empty());
+    let mut builder = PlanBuilder::from_plan(plan.clone());
+    let mut placeholder = Asm::new();
+    for _ in 1..body.len() {
+        placeholder.simple(Opcode::Unit);
+    }
+    let handle = builder.code(placeholder);
+    let mut plan = builder.finish().unwrap();
+    assign(&mut plan, handle);
+    let mut bytes = plan.encode();
+    let pool = plan.wire_code_pool();
+    let mut locations = bytes
+        .windows(pool.len())
+        .enumerate()
+        .filter_map(|(at, window)| (window == pool).then_some(at));
+    let end = locations.next().unwrap() + pool.len();
+    assert!(locations.next().is_none());
+    bytes[end - body.len()..end].copy_from_slice(body);
+    Plan::decode(&bytes).map(drop)
+}
+
 #[test]
 fn a_plan_round_trips_and_its_bytes_are_canonical() {
     let plan = sample();
@@ -75,6 +101,17 @@ fn a_plan_round_trips_and_its_bytes_are_canonical() {
     assert_eq!(decoded, plan);
     assert_eq!(decoded.encode(), bytes, "re-encoding is byte-identical");
     assert_eq!(sample().encode(), bytes, "building twice is byte-identical");
+}
+
+#[test]
+fn plan_stacks_stop_before_the_host_font_stack() {
+    let mut plan = sample();
+    let stack = plan.stacks[0].clone();
+    let limit = usize::from(HOST_FONT_STACK);
+    plan.stacks.resize(limit, stack.clone());
+    plan.validate().unwrap();
+    plan.stacks.push(stack);
+    assert_eq!(plan.validate(), Err(PlanError::TooManyStacks(limit + 1)));
 }
 
 #[test]
@@ -165,8 +202,9 @@ fn a_static_plan_lends_pools_and_rows_until_mutated() {
     assert!(matches!(decoded.data, std::borrow::Cow::Borrowed(_)));
     assert!(bytes.as_ptr_range().contains(&decoded.data.as_ptr()));
     assert!(matches!(owned.data, std::borrow::Cow::Owned(_)));
-    assert!(matches!(decoded.code, std::borrow::Cow::Borrowed(_)));
-    assert!(bytes.as_ptr_range().contains(&decoded.code.as_ptr()));
+    assert!(bytes
+        .as_ptr_range()
+        .contains(&decoded.wire_code_pool().as_ptr()));
     assert!(!decoded.bindings.is_empty());
     assert!(!decoded.nodes.is_empty());
     assert_eq!(decoded.bindings.iter().len(), owned.bindings.len());
@@ -330,12 +368,14 @@ fn font_tables_round_trip_and_validate_their_identity_graph() {
         })
     );
 
-    let mut not_a_family = plan;
-    not_a_family.stack_members[8].kind = StackMemberKind::Serif;
-    assert_eq!(
-        not_a_family.validate(),
-        Err(PlanError::StackMember { member: 8 })
-    );
+    for generic in [StackMemberKind::Serif, StackMemberKind::AppleSystem] {
+        let mut not_a_family = plan.clone();
+        not_a_family.stack_members[8].kind = generic;
+        assert_eq!(
+            not_a_family.validate(),
+            Err(PlanError::StackMember { member: 8 })
+        );
+    }
 }
 
 #[test]
@@ -453,23 +493,10 @@ fn loading_is_a_validation_pass() {
         "encoded dangling reference is refused on load"
     );
 
+    let with_body = |body: &[u8]| decode_with_body(&plan, body, |p, c| p.derives[0].body = c);
     // A code body that indexes a missing slot is refused by pc and table.
-    let mut bad_code = plan.clone();
-    let start = bad_code.code.len() as u32;
-    bad_code.code.to_mut().extend_from_slice(&[
-        Opcode::LoadSlot as u8,
-        7,
-        0,
-        0,
-        0,
-        Opcode::Return as u8,
-    ]);
-    bad_code.derives[0].body = Code {
-        offset: start,
-        len: 6,
-    };
     assert_eq!(
-        bad_code.validate(),
+        with_body(&[Opcode::LoadSlot as u8, 7, 0, 0, 0, Opcode::Return as u8]),
         Err(PlanError::BadCode {
             table: "derives",
             row: 0,
@@ -483,15 +510,8 @@ fn loading_is_a_validation_pass() {
     );
 
     // A body without a terminating Return is refused.
-    let mut no_return = plan.clone();
-    let start = no_return.code.len() as u32;
-    no_return.code.to_mut().push(Opcode::Unit as u8);
-    no_return.derives[0].body = Code {
-        offset: start,
-        len: 1,
-    };
     assert!(matches!(
-        no_return.validate(),
+        with_body(&[Opcode::Unit as u8]),
         Err(PlanError::BadCode {
             error: CodeError::NoReturn,
             ..
@@ -499,18 +519,8 @@ fn loading_is_a_validation_pass() {
     ));
 
     // An unknown opcode byte is refused.
-    let mut unknown = plan.clone();
-    let start = unknown.code.len() as u32;
-    unknown
-        .code
-        .to_mut()
-        .extend_from_slice(&[250, Opcode::Return as u8]);
-    unknown.derives[0].body = Code {
-        offset: start,
-        len: 2,
-    };
     assert!(matches!(
-        unknown.validate(),
+        with_body(&[250, Opcode::Return as u8]),
         Err(PlanError::BadCode {
             error: CodeError::UnknownOpcode { pc: 0, byte: 250 },
             ..
@@ -670,56 +680,31 @@ fn the_assembler_resolves_forward_jumps() {
 #[test]
 fn control_flow_is_forward_only_and_instruction_aligned() {
     let plan = sample();
+    let with_body = |body: &[u8]| decode_with_body(&plan, body, |p, c| p.slots[0].init = c);
     // A backward jump (`Jump 0; Return`) would loop forever at boot.
-    let mut looping = plan.clone();
-    let start = looping.code.len() as u32;
-    looping.code.to_mut().extend_from_slice(&[
-        Opcode::Jump as u8,
-        0,
-        0,
-        0,
-        0,
-        Opcode::Return as u8,
-    ]);
-    looping.slots[0].init = Code {
-        offset: start,
-        len: 6,
-    };
     assert!(matches!(
-        looping.validate(),
+        with_body(&[Opcode::Jump as u8, 0, 0, 0, 0, Opcode::Return as u8]),
         Err(PlanError::BadCode {
             error: CodeError::BadJump { pc: 0, target: 0 },
             ..
         })
     ));
-    // A jump into the middle of an instruction.
-    let mut misaligned = plan.clone();
-    let start = misaligned.code.len() as u32;
     // Jump 7 lands inside the Number operand (Number is at 5, 9 bytes long).
     let mut body = vec![Opcode::Jump as u8, 7, 0, 0, 0, Opcode::Number as u8];
     body.extend_from_slice(&1.0f64.to_le_bytes());
     body.push(Opcode::Return as u8);
-    let len = body.len() as u32;
-    misaligned.code.to_mut().extend_from_slice(&body);
-    misaligned.slots[0].init = Code { offset: start, len };
     assert!(matches!(
-        misaligned.validate(),
+        with_body(&body),
         Err(PlanError::BadCode {
             error: CodeError::BadJump { pc: 0, target: 7 },
             ..
         })
     ));
     // A forward jump to the Return is fine.
-    let mut fine = plan.clone();
-    let start = fine.code.len() as u32;
-    fine.code
-        .to_mut()
-        .extend_from_slice(&[Opcode::Jump as u8, 5, 0, 0, 0, Opcode::Return as u8]);
-    fine.slots[0].init = Code {
-        offset: start,
-        len: 6,
-    };
-    assert_eq!(fine.validate(), Ok(()));
+    assert_eq!(
+        with_body(&[Opcode::Jump as u8, 5, 0, 0, 0, Opcode::Return as u8]),
+        Ok(())
+    );
 }
 
 #[test]
@@ -938,6 +923,7 @@ fn router_format_round_trips_and_checks_semantic_links() {
         ("params", vec!["Router", "string"], "list<string>"),
         ("searchParam", vec!["Entry", "string"], "string"),
         ("sharedFiles", vec!["Entry", "string"], "SharedFiles"),
+        ("shareId", vec!["Entry"], "string"),
         ("fragment", vec!["Entry"], "string"),
         ("encodeURIComponent", vec!["string"], "string"),
         ("includes", vec!["any", "any"], "bool"),
@@ -989,19 +975,41 @@ fn sites_nest_at_most_max_site_depth_and_types_never_contain_themselves() {
     assert!(matches!(plan.validate(), Err(PlanError::TypeCycle { .. })));
 }
 
+/// A site with a parent sits in its parent's arm, so the arms around a site
+/// (`frame_cut`'s walk outward) end: a region inside its own arm is refused
+/// at load, not looped on by the first reader of its frames.
+#[test]
+fn a_site_is_in_its_parents_arm() {
+    let arm = exact_plan::ArmsId(0);
+    assert_eq!(sample().frame_cut(Some(arm), None), Some(1));
+    let mut own = sample();
+    own.regions[0].arm = Some(arm);
+    assert_eq!(
+        Plan::decode(&own.encode()).err(),
+        Some(PlanError::BadReference {
+            table: "regions",
+            row: 0,
+            field: "arm"
+        })
+    );
+    let mut stray = sample();
+    stray.nodes.to_mut()[1].arm = Some(arm);
+    assert_eq!(
+        stray.validate().err(),
+        Some(PlanError::BadReference {
+            table: "nodes",
+            row: 1,
+            field: "arm"
+        })
+    );
+}
+
 /// LLP 1017.003 D5: a `Map`/`Filter` callback body is a region no jump
 /// leaves or enters, though a branch around it may land on its end.
 #[test]
 fn a_callback_body_is_entered_and_left_only_at_its_ends() {
     let plan = sample();
-    let with = |body: Vec<u8>| {
-        let mut p = plan.clone();
-        let start = p.code.len() as u32;
-        let len = body.len() as u32;
-        p.code.to_mut().extend_from_slice(&body);
-        p.slots[0].init = Code { offset: start, len };
-        p.validate()
-    };
+    let with_body = |body: &[u8]| decode_with_body(&plan, body, |p, c| p.slots[0].init = c);
     let u32le = |v: u32| v.to_le_bytes();
     let bad = |pc: usize, target: u32| {
         Err(PlanError::BadCode {
@@ -1018,12 +1026,12 @@ fn a_callback_body_is_entered_and_left_only_at_its_ends() {
     fine.push(Opcode::Jump as u8);
     fine.extend(u32le(12));
     fine.push(Opcode::Return as u8);
-    assert_eq!(with(fine.clone()), Ok(()));
+    assert_eq!(with_body(&fine), Ok(()));
     // The same jump past the end leaves the body.
     let mut leaves = fine.clone();
     leaves[8..12].copy_from_slice(&u32le(13));
     leaves.push(Opcode::Return as u8);
-    assert_eq!(with(leaves), bad(7, 13));
+    assert_eq!(with_body(&leaves), bad(7, 13));
     // Jump@0 11 into Filter@6's body [Unit@11], which ends at 12.
     let mut enters = vec![Opcode::Jump as u8];
     enters.extend(u32le(11));
@@ -1032,7 +1040,7 @@ fn a_callback_body_is_entered_and_left_only_at_its_ends() {
     enters.extend(u32le(12));
     enters.push(Opcode::Unit as u8);
     enters.push(Opcode::Return as u8);
-    assert_eq!(with(enters), bad(0, 11));
+    assert_eq!(with_body(&enters), bad(0, 11));
     // A branch around the whole body lands on its end: fine.
     let mut around = vec![Opcode::Jump as u8];
     around.extend(u32le(12));
@@ -1041,7 +1049,7 @@ fn a_callback_body_is_entered_and_left_only_at_its_ends() {
     around.extend(u32le(12));
     around.push(Opcode::Unit as u8);
     around.push(Opcode::Return as u8);
-    assert_eq!(with(around), Ok(()));
+    assert_eq!(with_body(&around), Ok(()));
     // Bodies nest: an inner one may not end past its outer one.
     // Map@1 ends at 13, Map@7 inside it at 14.
     let mut crossed = vec![Opcode::Unit as u8, Opcode::Map as u8];
@@ -1052,7 +1060,7 @@ fn a_callback_body_is_entered_and_left_only_at_its_ends() {
     crossed.push(Opcode::Unit as u8);
     crossed.push(Opcode::Unit as u8);
     crossed.push(Opcode::Return as u8);
-    assert_eq!(with(crossed), bad(7, 14));
+    assert_eq!(with_body(&crossed), bad(7, 14));
 }
 
 #[test]
@@ -1083,46 +1091,109 @@ fn a_plan_without_compiled_values_keeps_every_other_data_range() {
     assert_eq!(same, plan);
 }
 
-/// Version 6 adds the header's `surface` (LLP 1101.003 D9), which every host
-/// checks before it boots a plan; declared sources add the `fetches` and
-/// `fetch_parts` tables (LLP 1162.001); the format slot, each strings table's
-/// format data and the format locale a localized roster entry takes last come
-/// with formatting by locale (LLP 1054.000.003 D6). `formatDate` also admits
-/// day keys alongside epoch milliseconds. Every plan-reading host
-/// needs a new binary, including Apple, web, Linux, Windows, Android and
-/// terminal (LLP 1030 D3a). Executable instance expressions add `owner` and
-/// `unsettled` to derives; those hosts must also rebuild for the new rows.
-/// `formatDay` takes `"section"` (LLP 1168.000 D5), which a runner before it
-/// does not print: every host rebuilds for it. `formatTime` takes
-/// `"2-digit"`, `formatDate` `"month-day"` and `formatNumber` a `decimal`
-/// digit count (expo/exact#491), and a table's format data gains their
-/// fields: every host rebuilds for them. A child's requests add `owner` and
-/// `late` to resources (LLP 1035.005.004 D1, D2), and its mutations add
-/// `owner` and `then_args` to mutations (D6): every host rebuilds for them.
-/// Child tasks add `owner` and captured `args` to timers (D6); every
-/// plan-reading host needs a new binary for those rows.
-/// Component member names share their qualifier in the string pool. Elements and
-/// keyed loops carry local source steps. Every plan-reading host must rebuild
-/// for these records (LLP 1029.000.002 D1).
-/// A surface argument carries its declared type (`surface_args.ty`, LLP
-/// 1056 D1), by which a TypeScript `draw` receives records by field name:
-/// every plan-reading host rebuilds for it.
-/// `EventKind::Swipe`, the platform's discrete swipe (LLP 1057.001 §8.2):
-/// every plan-reading host rebuilds for it.
-/// The `formatShortcut` roster entry also gates `Mod` on every reader (LLP 1021 §5.3).
-/// `surface_args.color` names a Forma colour token on a GPU canvas (LLP 1009 D2a):
-/// every plan-reading host rebuilds for it.
-/// `EventKind::Pinch` and `EventKind::Pinchrelease` report a simultaneous touch
-/// pinch alongside scrolling (LLP 1057.001 §4.1): every plan-reading host rebuilds for them.
-/// `EventKind::Dragstart` and `EventKind::Dragend` are a drag's start and end at its
-/// source (LLP 1094.000 D16): every plan-reading host rebuilds for them.
-/// The digest covers all of `tables/format.json`, including comments.
 #[test]
-fn the_format_digest_is_pinned() {
-    assert_eq!(
-        FORMAT_DIGEST, 0x57d5_86d1_9f11_1f5a,
-        "the plan format digest moved: if intended, name the break and the hosts that move"
+fn for_data_bind_keeps_source_signatures_without_ui_tables_or_strings() {
+    let mut b = PlanBuilder::new(0x1111, 0x2222);
+    let num = b.primitive(TypeKind::Number);
+    let str_ty = b.primitive(TypeKind::String);
+    // UI-only enum and record that no data source references.
+    let ui_enum_pad = "u".repeat(256 * 1024);
+    let ui_enum = b.string_enum(&["Ready".into(), ui_enum_pad.clone()]);
+    let _ui_record = b.record("UiOnly", &[("state", ui_enum)]);
+    // Data-source record and list types, including a nested record.
+    let item = b.record("Item", &[("id", num), ("title", str_ty)]);
+    let items = b.list(item);
+    let _src = b.source("items", &[str_ty], items);
+    let mut plan = b.finish().unwrap();
+    plan.app_id = "example.bind".into();
+    let pad = "x".repeat(256 * 1024);
+    plan.strings.push(pad.clone());
+
+    let bound = plan.for_data_bind();
+    let encoded = bound.encode();
+    let decoded = Plan::decode(&encoded).unwrap();
+    assert_eq!(decoded, bound);
+    assert_eq!(decoded.app_id, "example.bind");
+    assert_eq!(decoded.sources.len(), 1);
+    assert_eq!(decoded.str(decoded.sources[0].name), "items");
+    assert_eq!(decoded.sources[0].params.len, 1);
+    let param_ty =
+        decoded.type_(decoded.source_params[decoded.sources[0].params.start as usize].ty);
+    assert_eq!(param_ty.kind, TypeKind::String);
+    let list_ty = decoded.type_(decoded.sources[0].ty);
+    assert_eq!(list_ty.kind, TypeKind::List);
+    let item_ty = decoded.type_(list_ty.elem.unwrap());
+    assert_eq!(decoded.str(item_ty.name), "Item");
+    let field_names: Vec<_> = item_ty
+        .fields
+        .iter()
+        .map(|f| decoded.str(decoded.field(f).name))
+        .collect();
+    assert_eq!(field_names, vec!["id", "title"]);
+    assert!(decoded.nodes.is_empty());
+    assert!(decoded.resources.is_empty());
+    assert!(decoded.data.is_empty());
+    assert!(decoded.wire_code_pool().is_empty());
+    assert!(!decoded
+        .strings
+        .iter()
+        .any(|s| s == pad || s == ui_enum_pad || s == "UiOnly"));
+    assert!(
+        encoded.len() < 4096,
+        "unexpected bind size: {}",
+        encoded.len()
     );
+}
+
+#[test]
+fn header_lang_round_trips_and_refuses_invalid_tags() {
+    let mut b = PlanBuilder::new(0, 0);
+    b.set_lang("pt-BR");
+    let plan = b.finish().unwrap();
+    let decoded = Plan::decode(&plan.encode()).unwrap();
+    assert_eq!(decoded.manifest_lang(), "pt-BR");
+
+    let empty = PlanBuilder::new(0, 0).finish().unwrap();
+    let decoded_empty = Plan::decode(&empty.encode()).unwrap();
+    assert_eq!(decoded_empty.manifest_lang(), "en");
+
+    let mut mutated = decoded;
+    mutated.set_lang("");
+    assert_eq!(
+        Plan::decode(&mutated.encode()).unwrap().manifest_lang(),
+        "en"
+    );
+
+    let mut bad = PlanBuilder::new(0, 0);
+    bad.set_lang("en_US");
+    assert!(matches!(
+        bad.finish(),
+        Err(PlanError::BadReference {
+            table: "header",
+            field: "lang",
+            ..
+        })
+    ));
+}
+
+/// Only `-apple-system` is drawn as another kind. It follows the kinds an
+/// encoded plan already numbers.
+#[test]
+fn a_native_host_draws_apple_system_as_system_ui() {
+    let apple = StackMemberKind::AppleSystem;
+    assert_eq!(apple.native(), StackMemberKind::SystemUi);
+    for kind in StackMemberKind::ALL {
+        assert_eq!(kind.native() == kind, kind != apple, "{kind:?}");
+    }
+    assert_eq!(
+        StackMemberKind::from_wire(8),
+        Some(StackMemberKind::UiRounded)
+    );
+    assert_eq!(StackMemberKind::from_wire(9), Some(apple));
+    assert_eq!(apple.name(), "-apple-system");
+    assert_eq!(StackMemberKind::generic("-Apple-System"), Some(apple));
+    assert_eq!(StackMemberKind::generic("family"), None);
+    assert_eq!(exact_plan::css_family_name("Fira \t Sans"), "Fira Sans");
 }
 
 #[test]

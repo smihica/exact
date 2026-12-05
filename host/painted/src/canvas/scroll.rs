@@ -107,7 +107,7 @@ pub(super) struct Painted {
 impl Painted {
     pub(super) fn capture<D: DataSource>(p: &Presenter<D>) -> Option<Self> {
         Some(Self {
-            still: p.still()?,
+            still: p.painted_still()?,
             scroll: p.scroll_offsets().clone(),
             groups: GROUPS.with(|g| g.borrow().clone()),
         })
@@ -121,6 +121,11 @@ impl Painted {
         reader_only: bool,
     ) -> Option<Vec<u32>> {
         if p.reader_selection_active() || (reader_only && !p.reader_moves_stand()) {
+            return None;
+        }
+        p.scroll_timelines();
+        #[cfg(any(target_os = "android", test))]
+        if p.bar_scroll_changed() {
             return None;
         }
         let still = p.still()?;
@@ -150,8 +155,7 @@ impl<D: DataSource + Default> CanvasHost<D> {
     /// the module under it (thirteen words), and each of those scrollers'
     /// snap ([`crate::presenter::Presenter::reader_snaps`]).
     pub fn under(&mut self, x: f32, y: f32) -> Vec<i32> {
-        let mut words = self.p.reader_under(x, y, self.scale);
-        words.extend(self.p.reader_module(x, y, self.scale));
+        let mut words = self.p.reader_under_and_module(x, y, self.scale);
         let ids: Vec<_> = (0..words[1] as usize)
             .map(|k| words[3 + 11 * k] as exact_kernel::ViewId)
             .collect();
@@ -332,6 +336,10 @@ impl<D: DataSource + Default> CanvasHost<D> {
 }
 
 #[cfg(test)]
+#[path = "scroll_timeline_tests.rs"]
+mod timeline_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{Painted, ScrollHold};
     use crate::presenter::{PainterChoice, Presenter};
@@ -345,7 +353,7 @@ mod tests {
       box height=400 flex-shrink=0
 "#;
 
-    fn boot(plan: &[u8]) -> Presenter<()> {
+    pub(super) fn boot(plan: &[u8]) -> Presenter<()> {
         let (p, error) = Presenter::boot_with(
             plan,
             (),
@@ -359,12 +367,12 @@ mod tests {
         p
     }
 
-    fn named(p: &Presenter<()>, name: &str) -> ViewId {
+    pub(super) fn named(p: &Presenter<()>, name: &str) -> ViewId {
         let k = p.host().kernel();
         k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
     }
 
-    fn paint(p: &mut Presenter<()>) -> Vec<u32> {
+    pub(super) fn paint(p: &mut Presenter<()>) -> Vec<u32> {
         let frame = p.display_frame().unwrap();
         assert!(p.display_complete(&frame));
         super::super::FINISHED
@@ -421,7 +429,9 @@ mod tests {
     /// LLP 1123 D14: a claimed scroller's statement carries its claim's record, as its recording is displaced: a
     /// 100-point port 50 down, reaching 20 above and 30 below with insets of 50 and 30, paints its content 30 short of
     /// its offset, so it is recorded at -30, and its reached port is 30 down and 150 tall. Released, its statement is
-    /// nine words again, recorded at its offset.
+    /// the picture's: the claim's record as painted until a picture shows the release, then that picture's record once,
+    /// at no displacement and its port as laid out, which the reader keeps in place of the reached one; then eleven
+    /// words again, recorded at its offset.
     #[test]
     fn a_claimed_scrollers_statement_carries_its_claims_record() {
         let mut p = boot(&crate::test_plan(
@@ -440,24 +450,37 @@ mod tests {
         let painted = Painted::capture(&p).unwrap();
         let words = p.reader_scrollers(&painted.groups, 1.).unwrap();
         let f = |i: usize| f32::from_bits(words[i] as u32);
-        assert_eq!(words.len(), 16);
+        assert_eq!(words.len(), 17);
         assert_eq!(words[0] as ViewId, port);
         assert_ne!(words[1] & 1024, 0, "claimed");
         assert_eq!((f(3), f(4)), (0., 0.), "its offset");
         assert_eq!(f(6), -30., "recorded where it is painted");
-        assert_eq!(f(9), 0., "min x");
-        assert_eq!((f(10), f(11)), (0., -30.), "the displacement");
+        assert_eq!((f(9), f(10)), (0., 0.), "min x and min y");
+        assert_eq!((f(11), f(12)), (0., -30.), "the displacement");
         assert_eq!(
-            [f(12), f(13), f(14), f(15)],
+            [f(13), f(14), f(15), f(16)],
             [0., 30., 200., 150.],
             "the reached port"
         );
         assert!(p.reader_places_group(port, 1.));
         assert!(p.set_scroll_claim(port, None));
+        // Until a picture shows the release, the statement is the picture's, which the reader already has
+        assert_eq!(p.reader_scrollers(&painted.groups, 1.), None);
         paint(&mut p);
         let painted = Painted::capture(&p).unwrap();
         let words = p.reader_scrollers(&painted.groups, 1.).unwrap();
-        assert_eq!(words.len(), 10);
+        let f = |i: usize| f32::from_bits(words[i] as u32);
+        assert_eq!(words.len(), 17, "and with the picture that shows it");
+        assert_eq!((f(11), f(12)), (0., 0.), "at no displacement");
+        assert_eq!(
+            [f(13), f(14), f(15), f(16)],
+            [0., 50., 200., 100.],
+            "the port as laid out"
+        );
+        paint(&mut p);
+        let painted = Painted::capture(&p).unwrap();
+        let words = p.reader_scrollers(&painted.groups, 1.).unwrap();
+        assert_eq!(words.len(), 11);
         assert_eq!(words[1] & 1024, 0);
         assert_eq!(f32::from_bits(words[6] as u32), 0.);
     }
@@ -843,6 +866,89 @@ component App
     fn id(p: &Presenter<()>, name: &str) -> exact_kernel::ViewId {
         let k = p.host().kernel();
         k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
+    }
+
+    const STICKY_EDGES: &str = r#"component App
+  view
+    scroll width=100 height=100 scrollbar-width="none" testId="port"
+      box width=100 height=20 position="sticky" top=0 background-color="red" testId="header"
+      box width=100 height=360 background-color="gray" testId="body"
+      box width=100 height=20 position="sticky" bottom=0 background-color="blue" testId="footer"
+"#;
+
+    fn sticky_edges(choice: PainterChoice) -> Option<Presenter<()>> {
+        let (p, error) = crate::test_device(Presenter::boot_with_fixture_fonts(
+            &crate::test_plan(STICKY_EDGES),
+            (),
+            (100., 100.),
+            1.,
+            std::path::PathBuf::new(),
+            choice,
+        ))?;
+        assert!(error.is_none(), "{error:?}");
+        Some(p)
+    }
+
+    #[test]
+    fn sticky_edges_draw_outside_reader_rows() {
+        use super::super::{stream, FINISHED, MATRIX, RRECT};
+
+        let mut p = sticky_edges(PainterChoice::Canvas).unwrap();
+        let port = id(&p, "port");
+        let drawn = [0., 150., 300.].map(|scroll| {
+            p.scroll_to(port, (0., scroll)).unwrap();
+            assert_eq!(p.scroll_of(port), (0., scroll));
+            p.frame();
+            let ops = FINISHED.with(|f| f.borrow_mut().take()).unwrap();
+            let mut bands = Vec::new();
+            let mut at = 0;
+            let mut matrix = (1., 0.);
+            while at < ops.len() {
+                let float = |i| f32::from_bits(ops[at + i]);
+                match ops[at] {
+                    MATRIX => matrix = (float(4), float(6)),
+                    RRECT if matches!(ops[at + 1], 0xffff0000 | 0xff0000ff) => {
+                        bands.push((ops[at + 1], matrix.0 * float(3) + matrix.1));
+                    }
+                    _ => {}
+                }
+                // ROW_BEGIN spans the recording, so only direct draws count.
+                at = stream::end(&ops, at).unwrap();
+            }
+            bands
+        });
+        assert_eq!(drawn, [[(0xffff0000, 0.), (0xff0000ff, 80.)]; 3]);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn sticky_edges_draw_outside_desktop_rows() {
+        for choice in [PainterChoice::Ink, PainterChoice::Gpu] {
+            let Some(mut p) = sticky_edges(choice) else {
+                continue;
+            };
+            let port = id(&p, "port");
+            for scroll in [0., 150., 300.] {
+                p.scroll_to(port, (0., scroll)).unwrap();
+                assert_eq!(p.scroll_of(port), (0., scroll));
+                let pixels = p.frame();
+                for (y, rgb) in [(10, [255, 0, 0]), (90, [0, 0, 255])] {
+                    let pixel = pixels.pixel(50, y).unwrap();
+                    assert_eq!(
+                        [pixel.red(), pixel.green(), pixel.blue()],
+                        rgb,
+                        "{choice:?}, scroll {scroll}, y {y}"
+                    );
+                }
+                let kernel = p.host().kernel();
+                for name in ["header", "footer"] {
+                    let key = kernel.find_by_test_id(name)[0];
+                    assert_eq!(p.brush.retained_row_id(key), None, "{choice:?}, {name}");
+                }
+                let body = kernel.find_by_test_id("body")[0];
+                assert!(p.brush.retained_row_id(body).is_some(), "{choice:?}");
+            }
+        }
     }
 
     #[test]

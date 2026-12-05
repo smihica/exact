@@ -4,9 +4,13 @@
 // security sandbox. Values cross as messages; the page's runner commits.
 // Loaded only after the page's first pixel, by module-glue.js.
 import { bindAnswerStorage, createStorage, finishLetGo } from './storage.js';
-import { agentStream, keyStore, refuseCodeFromStrings } from './storage-environment.js';
+import { keyStore, refuseCodeFromStrings } from './storage-environment.js';
+import { agentStream } from './agent-stream.js';
 import { sameGrantDeclaration } from './grant-admission.js';
 
+// Taken before `init` evaluates the prelude, which wraps `Promise.prototype.then` for app code.
+const rawThen = Promise.prototype.then;
+const then = (p, ok, no) => rawThen.call(p, ok, no);
 const checkpoint = () => new Promise(resolve => {
   const channel = new MessageChannel();
   channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); };
@@ -14,7 +18,7 @@ const checkpoint = () => new Promise(resolve => {
 });
 let pageBase;
 const hostDateNow = Date.now.bind(Date);
-let context = null, storage = null, admitted = null, tail = Promise.resolve(), stream = null, randomStream = null, randomInitStream = null, hasSeed = false, moduleClock = false, moduleEntropy = false;
+let context = null, storage = null, admitted = null, tail = Promise.resolve(), stream = null, randomStream = null, randomInitStream = null, hasSeed = false, processId = '', moduleClock = false, moduleEntropy = false;
 const pending = new Map();
 // Each request's owning call's map, so a withdrawal (door 16) reaches it from any turn (module-glue.js does the same).
 const requestMaps = new Map();
@@ -84,14 +88,17 @@ self.__exact_host = (op, name, value) => {
   if (op === 8) { context.entropy = true; return; }
   // Under the agent, the realm's repeatable random bytes (LLP 1069.005 D2b).
   if (op === 11) return stream ? Array.from(stream(Number(value)), b => b.toString(16).padStart(2, '0')).join('') : undefined;
-  // `authCallback()` is the page's; `openAuthSession` refuses here: its popup
-  // must open in the press's call stack, on the page (LLP 1069.006).
+  // What the prelude asks of this host by name, as module-glue.js answers it: the device's facts are reads the
+  // runner counts, and any other name (a render's `locale`) has no answer and reads nothing. `authCallback()` is
+  // the page's. `placement` has the prelude refuse `openAuthSession` here: its popup must open in the press's
+  // call stack, on the page (LLP 1069.006).
   if (op === 12) {
+    const device = answer => { context.externalRead = true; return answer; };
     if (name === 'placement') return 'worker';
-    if (name === 'bake') return undefined;
-    context.externalRead = true;
-    if (name === 'host') return 'web';
-    return `${location.origin}/.exact/auth/callback`;
+    if (name === 'host') return device('web');
+    if (name === 'process') return device(processId);
+    if (name === 'callback') return device(`${location.origin}/.exact/auth/callback`);
+    return;
   }
   if (op >= 18 && op <= 20) { context.externalRead = true; return presenceRead(context.store, op, name); }
   // The answer's write to the name it holds, or its request with effects, while
@@ -121,6 +128,7 @@ const evaluate = (indirect => source => indirect(source))(eval);
 function init(message) {
   admitted = message.admitted;
   pageBase = message.base;
+  processId = message.processId || '';
   // Remove browser-only I/O constructors across the prototype chain so
   // `typeof WebSocket === "undefined"` matches Hermes (LLP 1195.000 D1.4).
   for (const name of ['XMLHttpRequest', 'WebSocket', 'EventSource']) {
@@ -153,8 +161,9 @@ function init(message) {
       postMessage({ op: 'digest', id, bytes });
     });
   }
-  // Kept keys (LLP 1069.005 D1b): the CryptoKeyPair in this realm's IndexedDB.
-  self.__exact_keys = keyStore(message.storage, self.indexedDB);
+  // Kept keys (LLP 1069.005 D1b): the CryptoKeyPair in this realm's IndexedDB. The store's journal line goes to
+  // the page, which keeps this realm's journal (module-glue.js `prepareWorker`).
+  self.__exact_keys = keyStore(message.storage, self.indexedDB, line => postMessage({ op: 'journal', line }));
   evaluate(message.binary);
   self.__exact_browser_secrets = true;
   self.__exact_fetch_base = () => pageBase;
@@ -313,18 +322,18 @@ self.onmessage = ({ data }) => {
   // Drop any entry already waiting in an active `resettle()` before it starts, then finish after queued turns.
   if (data.op === 'forget') {
     if (resettling.length) resettling = dropParked(resettling, new Set(data.inFlight.map(key)));
-    tail = tail.then(() => forget(data.inFlight)).then(() => { if (parked.length || owed.size) return resettle(); }).catch(() => {});
+    tail = then(then(then(tail, () => forget(data.inFlight)), () => { if (parked.length || owed.size) return resettle(); }), undefined, () => {});
     return;
   }
   if (data.op !== 'turn') return;
   const done = deferred();
-  const run = tail.then(async () => {
+  const run = then(tail, async () => {
     pageBase = data.base;
     const before = deliveries;
     try { await turn(data.request, done); }
     catch (error) { storage?.retire(context?.owner); context = null; done.reject(error); }
-    if (deliveries !== before && (parked.length || owed.size)) { const again = tail.then(resettle); tail = again.catch(() => {}); }
+    if (deliveries !== before && (parked.length || owed.size)) { const again = then(tail, resettle); tail = then(again, undefined, () => {}); }
   });
-  tail = run.catch(() => {});
-  done.promise.then(result => postMessage({ token: data.token, result }), error => postMessage({ token: data.token, error: String(error?.message ?? error) }));
+  tail = then(run, undefined, () => {});
+  then(done.promise, result => postMessage({ token: data.token, result }), error => postMessage({ token: data.token, error: String(error?.message ?? error) }));
 };

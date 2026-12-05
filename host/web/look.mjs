@@ -1,6 +1,8 @@
 // The web's neutral presentation, composed after the shared browser resets.
 // @ref LLP 1115.000 D4 part B
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { parseColour, schemeColours } from '../../scripts/scheme-colours.mjs';
 
 /** The shell inputs recorded by a web build's freshness receipt. */
@@ -44,8 +46,14 @@ export function withInterfaceStyle(shell, style) {
 /** The head's `<meta name="color-scheme">` for a fixed `style`; nothing for none. */
 export const colorSchemeMeta = (style) => (style ? `<meta name="color-scheme" content="${style}">\n` : '');
 
-/** Restore the app's stored scheme before the runtime or the first paint. */
+/** The head's inline script: it marks the page with its primary pointer (`data-exact-input`, which the hover looks
+ * read; input-glue.js) and restores the app's stored scheme, both before the document has an element to restyle. */
 export const schemeHead = (key, { development = false, wasm = false } = {}) => `${key ? `<meta name="exact-scheme" content="${key}"${development ? ' data-development' : ''}${wasm ? ' data-wasm' : ''}>\n` : ''}<script data-exact-scheme>${readFileSync(new URL('./scheme.js', import.meta.url), 'utf8').trimEnd()}</script>\n`;
+
+/** The page before the app's first frame: a root with nothing in it that no runtime has marked `data-boot-ms`. A view
+ * that is only a `head` leaves the root with no element after boot too, a comment on the JS target and nothing on the
+ * wasm one, and `:empty` matches both. */
+const LAUNCHING = 'html:has(#exact-root:empty:not([data-boot-ms]))';
 
 /** The manifest's launch colour in each scheme it names one for (`schemeColours`, LLP 1163 D2), until the app paints
  * its root (LLP 1034 D2), and the shell's page (`--exact-background`, neutral.css, which is one colour in every engine
@@ -57,5 +65,34 @@ export function launchBackground(manifest) {
   for (const [scheme, text] of Object.entries({ light, dark })) if (text) parseColour(text, `the ${scheme} launch colour`);
   const page = 'var(--exact-background)';
   const color = light === dark ? light : `light-dark(${light ?? page},${dark ?? page})`;
-  return `html:has(#exact-root:empty){background-color:${color}}`;
+  return `${LAUNCHING}{background-color:${color}}`;
+}
+
+/** The manifest's `host.web.launchImage` copied into `outDir` under content-hashed filenames, returning `<link rel="preload">`
+ * tags (marked `data-exact-launch` so pre-rendered pages strip them) and pure-CSS `::before` rules that centre the
+ * picture at `width` CSS px on top of `launchBackground` until the app's first frame (`LAUNCHING`). */
+export function launchSplash(manifest, appDir, outDir, contentFiles = null) {
+  const launch = manifest?.host?.web?.launchImage;
+  if (!launch || typeof launch !== 'object' || !launch.src) return { preloads: '', css: '' };
+  const emit = (src) => {
+    const bytes = readFileSync(resolve(appDir, src));
+    const file = `launch-${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}.png`;
+    if (outDir) writeFileSync(resolve(outDir, file), bytes);
+    if (contentFiles) contentFiles[file] = file;
+    return file;
+  };
+  const fixed = interfaceStyle(manifest), width = Number(launch.width);
+  const darkSrc = launch.color_scheme_dark?.src;
+  const lightFile = fixed === 'dark' && darkSrc ? emit(darkSrc) : emit(launch.src);
+  const darkFile = fixed === null && darkSrc ? emit(darkSrc) : null;
+  const base = `${LAUNCHING}::before{content:"";position:fixed;inset:0;pointer-events:none;background:url(./${lightFile}) center/${width}px auto no-repeat}`;
+  if (!darkFile || darkFile === lightFile) {
+    return { preloads: `<link rel="preload" as="image" href="./${lightFile}" data-exact-launch>\n`, css: base };
+  }
+  const preloads = `<link rel="preload" as="image" href="./${lightFile}" media="(prefers-color-scheme: light)" data-exact-launch>\n`
+    + `<link rel="preload" as="image" href="./${darkFile}" media="(prefers-color-scheme: dark)" data-exact-launch>\n`;
+  const css = base
+    + `@media (prefers-color-scheme:dark){${LAUNCHING}:not([style*="color-scheme: light" i],[style*="color-scheme:light" i])::before{background-image:url(./${darkFile})}}`
+    + `${LAUNCHING}:is([style*="color-scheme: dark" i],[style*="color-scheme:dark" i])::before{background-image:url(./${darkFile})}`;
+  return { preloads, css };
 }

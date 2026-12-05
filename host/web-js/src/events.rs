@@ -2,7 +2,19 @@
 //! (`piece`, called with the element and the handler) and the event
 //! families `on` takes (`binder`), each imported only where a plan binds it.
 
-use exact_plan::{EventKind, HandlersRow, Plan};
+use exact_kernel::PropId;
+use exact_plan::{BindingKind, EventKind, HandlersRow, NodesRow, Plan};
+
+/// Whether `row` carries a dynamic (non-literal) `tabindex` binding emitted
+/// through `P` rather than static attributes.
+pub(crate) fn binds_tabindex(plan: &Plan, row: &NodesRow) -> bool {
+    row.bindings.iter().any(|b| {
+        let b = plan.binding(b);
+        b.kind == BindingKind::Prop
+            && b.id == PropId::TabIndex as u16
+            && crate::style::literal(plan, plan.code(b.expr)).is_none()
+    })
+}
 
 /// A package view's declared event (LLP 1133.021 §9 item 2): a `message`
 /// handler whose one bound argument is the literal `exact:event:<name>`
@@ -65,7 +77,7 @@ pub(crate) fn binder(event: EventKind) -> Option<&'static str> {
         EventKind::Contextmenu => Some("onContextmenu"),
         EventKind::Wheel => Some("onWheel"),
         EventKind::Drop => Some("onFileDrop"),
-        EventKind::Dragenter | EventKind::Dragleave => Some("onFileDrag"),
+        EventKind::Dragenter | EventKind::Dragover | EventKind::Dragleave => Some("onFileDrag"),
         EventKind::Dragstart | EventKind::Dragend => Some("onDragSource"),
         EventKind::Atompress => Some("onAtompress"),
         EventKind::Blur | EventKind::Focus => Some("onFocus"),
@@ -82,6 +94,8 @@ pub(crate) fn binder(event: EventKind) -> Option<&'static str> {
         | EventKind::Navigateerror => Some("onFrameNavigation"),
         // @ref LLP 1020.002 D7 — a capture's `FrameCapture`, always refused on the web.
         EventKind::Capture => Some("onFrameCapture"),
+        // @ref LLP 1039 D11 — the root `main` hears `keyboardgeometrychange` after D9 commits.
+        EventKind::Keyboardgeometrychange => Some("onKeyboardGeometry"),
         _ => None,
     }
 }
@@ -120,6 +134,7 @@ mod tests {
             Wheel,
             Drop,
             Dragenter,
+            Dragover,
             Dragleave,
             Dragstart,
             Dragend,
@@ -136,6 +151,7 @@ mod tests {
             Navigatesuccess,
             Navigateerror,
             Capture,
+            Keyboardgeometrychange,
             Load,
             Error,
         ] {
@@ -147,5 +163,7 @@ mod tests {
         // LLP 1094.000 D16: drag-out.js tells a draggable node its drag's start and end
         assert_eq!(binder(Dragstart), Some("onDragSource"));
         assert_eq!(binder(Dragend), Some("onDragSource"));
+        // LLP 1094.000 D18: the hover tells a node where a drag is, as it tells its enter and leave
+        assert_eq!(binder(Dragover), Some("onFileDrag"));
     }
 }

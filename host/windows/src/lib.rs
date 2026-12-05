@@ -23,6 +23,9 @@ mod displays;
 mod edit_menu;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod file_dialog;
+#[cfg(any(windows, test))]
+#[cfg_attr(windows, allow(unsafe_code))]
+mod fullscreen;
 #[cfg(windows)]
 mod icon;
 #[cfg(windows)]
@@ -46,6 +49,7 @@ mod placement;
 #[cfg(windows)]
 mod probe;
 pub mod screen_capture;
+pub mod show_file;
 #[cfg(windows)]
 mod timers;
 #[cfg(windows)]
@@ -60,6 +64,9 @@ mod url;
 mod wheel;
 #[cfg(windows)]
 mod window;
+#[cfg(all(test, not(windows)))]
+#[path = "window/agent.rs"]
+mod window_agent;
 
 #[cfg(windows)]
 fn shell_path(path: &std::path::Path) -> windows::core::Result<windows::core::HSTRING> {
@@ -166,8 +173,10 @@ pub fn run_baked<D: exact_runner::DataSource + Default + 'static, const DEVELOPM
     }
 }
 
-/// Match the Apple host's runner thread (`ExactCore/Owner.swift`).
-const DESKTOP_STACK: usize = 8 << 20;
+/// Owner-thread stack size (8 MiB), matching Apple (`host/apple/Sources/ExactCore/Owner.swift`)
+/// and Android (`host/android/canvas/src/main/java/dev/exact/canvas/Owner.kt`) so view nesting
+/// depth does not depend on the host.
+const DESKTOP_STACK: usize = exact_runner::OWNER_STACK_BYTES;
 
 /// Runs `body` on a thread with [`DESKTOP_STACK`] and answers what it
 /// returns, resuming its panic. A Windows main thread defaults to a 1 MiB
@@ -218,6 +227,9 @@ fn refuse() -> i32 {
 
 #[cfg(test)]
 extern crate self as exact_windows;
+
+#[cfg(test)]
+mod symbol_effect_tests;
 
 #[cfg(test)]
 mod clipboard_package {

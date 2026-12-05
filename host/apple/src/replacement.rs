@@ -14,14 +14,52 @@ impl Mirror {
         }
         match value {
             Some(value) => {
-                batch.props(id, &[(key, value.clone())], &[]);
+                batch.props_iter(id, [(key, value.as_str())], &[]);
                 self.props.insert(key, value);
             }
             None => {
-                batch.props(id, &[], &[key]);
+                batch.props_iter(id, [], &[key]);
                 self.props.remove(key);
             }
         }
+    }
+
+    pub(super) fn derived_prop_str(
+        &mut self,
+        id: ViewId,
+        key: &'static str,
+        value: Option<&str>,
+        batch: &mut Batch,
+    ) {
+        if self.props.get(key).map(String::as_str) == value {
+            return;
+        }
+        match value {
+            Some(value) => {
+                batch.props_iter(id, [(key, value)], &[]);
+                self.props.insert(key, value.to_owned());
+            }
+            None => {
+                batch.props_iter(id, [], &[key]);
+                self.props.remove(key);
+            }
+        }
+    }
+
+    pub(super) fn derived_prop_f32(
+        &mut self,
+        id: ViewId,
+        key: &'static str,
+        value: Option<f32>,
+        scratch: &mut String,
+        batch: &mut Batch,
+    ) {
+        let text = value.map(|v| {
+            scratch.clear();
+            crate::style::push_num(scratch, v);
+            scratch.as_str()
+        });
+        self.derived_prop_str(id, key, text, batch);
     }
 
     pub(super) fn update_props(
@@ -34,24 +72,31 @@ impl Mirror {
         // Cleared here as unauthored, a growing list's `flexGrows` went and
         // came back in every batch that touched the list: each row of a
         // scrolling list of tasks reconfigured its checkbox for it.
-        for key in super::layout::DERIVED_PROPS {
+        let route_title = self.props.contains_key(PropId::NavigationKey.name());
+        let derived = super::layout::DERIVED_PROPS
+            .iter()
+            .copied()
+            .chain(route_title.then_some(PropId::HeadTitle.name()));
+        for key in derived {
             if let (Some(value), false) = (self.props.get(key), props.contains_key(key)) {
                 props.insert(key, value.clone());
             }
         }
         if props != self.props {
-            let set: Vec<(&str, String)> = props
-                .iter()
-                .filter(|(k, v)| self.props.get(*k) != Some(*v))
-                .map(|(k, v)| (*k, v.clone()))
-                .collect();
             let clear: Vec<&str> = self
                 .props
                 .keys()
                 .filter(|k| !props.contains_key(*k))
                 .copied()
                 .collect();
-            batch.props(id, &set, &clear);
+            batch.props_iter(
+                id,
+                props
+                    .iter()
+                    .filter(|(k, v)| self.props.get(*k) != Some(*v))
+                    .map(|(k, v)| (*k, v.as_str())),
+                &clear,
+            );
             self.props = props;
         }
     }
@@ -64,10 +109,11 @@ impl<D: DataSource> Host<D> {
         order: &[ViewId],
         batch: &mut Batch,
     ) {
-        let handlers = self.runner.handlers();
+        let mut handlers = Vec::new();
         for &id in order {
             let old = previous.and_then(|h| h.mirror.get(&id)).map(Box::as_ref);
-            self.create_over(id, handlers.get(&id).map_or(&[], Vec::as_slice), old, batch);
+            self.handlers_into(id, &mut handlers);
+            self.create_over(id, &handlers, old, batch);
         }
         self.roots = self.runner.roots();
         let mut roots_changed = previous.is_none_or(|h| h.roots != self.roots);

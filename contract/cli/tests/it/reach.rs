@@ -14,7 +14,7 @@ use std::os::windows::fs::symlink_dir;
 use std::path::{Path, PathBuf};
 
 const SOURCE: &str = r#"use setAppShortcuts, clearAppShortcuts, requestPinShortcut, ShortcutItem, PinShortcutResult from "@exact/quick-actions"
-use addContentIndexEntry, deleteContentIndexEntry, setContentIndex, contentIndexEntries, ContentDescription from "@exact/search-index"
+use addContentIndexEntry, deleteContentIndexEntry, setContentIndex, contentIndexEntries, ContentDescription, ContentParents from "@exact/search-index"
 
 routes nav
   home "/"
@@ -28,6 +28,12 @@ component App
     setContentIndex(kind="book", entries=ids.map(i => ContentDescription(id=i, kind=none, title=`Bök ${i}`, description=some("Le Guin"), category=none, icons=none, url=`/book/${i}`, apple=none)))
   action add(i: string, url: string)
     addContentIndexEntry(description=ContentDescription(id=i, kind=some("author"), title=i, description=none, category=none, icons=none, url=url, apple=none))
+  action place(ids: string[], of: string, parent: string)
+    setContentIndex(kind="book", entries=ids.map(i => ContentDescription(id=i, kind=none, title=i, description=none, category=none, icons=none, url=`/book/${i}`, apple=none)), within=[ContentParents(id=of, within=[parent])])
+  action placeTwice(ids: string[], of: string, first: string, second: string)
+    setContentIndex(kind="book", entries=ids.map(i => ContentDescription(id=i, kind=none, title=i, description=none, category=none, icons=none, url=`/book/${i}`, apple=none)), within=[ContentParents(id=of, within=[first]), ContentParents(id=of, within=[second])])
+  action addWithin(i: string, parent: string)
+    addContentIndexEntry(description=ContentDescription(id=i, kind=some("author"), title=i, description=none, category=none, icons=none, url=`/book/${i}`, apple=none), within=[parent])
   action remove(i: string)
     deleteContentIndexEntry(id=i)
   action shortcut(url: string)
@@ -151,6 +157,46 @@ fn the_index_keeps_entries_by_kind_and_tells_its_readers() {
     assert_eq!(found.len(), 2);
     assert!(r.index_entities("book", Some("guin")).len() == 2);
     assert!(r.index_entities("book", Some("tolkien")).is_empty());
+}
+
+/// The parents of an entry are an option of the call (LLP 1126.005 D2): a
+/// publisher that names none is unchanged, and a parent list for an entry
+/// the call does not hold, or with an empty id, is refused `TypeError`.
+#[test]
+fn an_entrys_parents_name_an_entry_of_the_call_and_no_empty_id() {
+    let (_app, mut r) = boot("parents");
+    act(
+        &mut r,
+        "place",
+        vec![ids(&["a", "b"]), s("a"), s("reading")],
+    );
+    act(&mut r, "addWithin", vec![s("ursula"), s("fr")]);
+    let index = extension(&r, "search-index");
+    assert_eq!(
+        index["counts"],
+        json!({ "book": 2, "author": 1 }),
+        "{}",
+        logs(&r)
+    );
+    for (of, parent) in [("c", ""), ("z", "reading"), ("", "reading")] {
+        act(&mut r, "place", vec![ids(&["c"]), s(of), s(parent)]);
+    }
+    let twice = vec![ids(&["c"]), s("c"), s(""), s("reading")];
+    act(&mut r, "placeTwice", twice);
+    act(&mut r, "addWithin", vec![s("octavia"), s("")]);
+    let index = extension(&r, "search-index");
+    assert_eq!(
+        index["counts"],
+        json!({ "book": 2, "author": 1 }),
+        "a refused call keeps the index"
+    );
+    let logs = logs(&r);
+    assert_eq!(
+        logs.matches("within= names entries of the call by id=")
+            .count(),
+        5,
+        "{logs}"
+    );
 }
 
 /// An entry whose url the routes do not match is refused `TypeError`, and
@@ -546,5 +592,95 @@ component App
     refused(
         json!({ "drop": { "title": "Drop", "doors": ["mcp", "android"] } }),
         "intents-destroys-door",
+    );
+}
+
+#[test]
+fn an_alternate_entry_still_checks_reach_modules_it_uses() {
+    let app = App::new("alt-modules", SOURCE);
+    std::fs::write(
+        app.0.join("app.json"),
+        json!({ "app": { "id": "com.exact.alt", "name": "Alt" }, "lang": "pt-BR" }).to_string(),
+    )
+    .unwrap();
+    let alt_quick = app.0.join("alt-quick.contract");
+    std::fs::write(
+        &alt_quick,
+        "use clearAppShortcuts from \"@exact/quick-actions\"\ncomponent Alt\n  action clear\n    clearAppShortcuts()\n  view\n    text \"Alt\"\n",
+    )
+    .unwrap();
+    let without_app = contract::compile_path_all_with_warnings(&alt_quick, false)
+        .0
+        .err()
+        .expect("without --app must refuse quick-actions without navigate=");
+    assert!(
+        format!("{without_app:?}").contains("quick-actions-root"),
+        "without --app: {without_app:?}"
+    );
+    let with_app = contract::compile_path_in_app_with_warnings(&alt_quick, &app.0, false)
+        .0
+        .err()
+        .expect("with --app must refuse quick-actions without navigate=");
+    assert!(
+        format!("{with_app:?}").contains("quick-actions-root"),
+        "with --app: {with_app:?}"
+    );
+    let alt_search = app.0.join("alt-search.contract");
+    std::fs::write(
+        &alt_search,
+        "use deleteContentIndexEntry from \"@exact/search-index\"\ncomponent Alt\n  action remove\n    deleteContentIndexEntry(id=\"a\")\n  view\n    text \"Alt\"\n",
+    )
+    .unwrap();
+    let with_app_search = contract::compile_path_in_app_with_warnings(&alt_search, &app.0, false)
+        .0
+        .err()
+        .expect("with --app must refuse search-index without navigate=");
+    assert!(
+        format!("{with_app_search:?}").contains("search-index-root"),
+        "with --app: {with_app_search:?}"
+    );
+}
+
+#[test]
+fn an_alternate_entry_ignores_main_entry_manifest_declarations() {
+    let main_source = "routes nav\n  home \"/\"\ncomponent App\n  derive current = top(nav)\n  state n = 0\n  tool log writes \"Log.\" = log\n  action log\n    n = n + 1\n  action follow(url: string)\n    nav = go(nav, url)\n  view\n    main navigationKey=`${current.id}` navigate=follow\n      text `${n}`\n";
+    let app = App::new("alt-main-only", main_source);
+    std::fs::write(
+        app.0.join("app.json"),
+        json!({
+            "app": { "id": "com.exact.altmain", "name": "Alt Main" },
+            "lang": "pt-BR",
+            "shortcuts": [{ "name": "Home", "url": "/" }],
+            "intents": { "tools": { "log": { "title": "Log", "doors": ["apple"] } } },
+            "controls": [{ "kind": "log", "title": "Log", "symbol": "plus", "tool": "log" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let alt = app.0.join("alt.contract");
+    std::fs::write(&alt, "component Alt\n  view\n    text \"Alt\"\n").unwrap();
+    let (alt_plan, _) = contract::compile_path_in_app_with_warnings(&alt, &app.0, false)
+        .0
+        .unwrap_or_else(|e| panic!("alternate entry should ignore main-only declarations: {e:?}"));
+    assert_eq!(alt_plan.manifest_lang(), "pt-BR");
+    assert_eq!(alt_plan.app_id, "com.exact.altmain");
+    assert!(alt_plan.controls.is_empty());
+
+    let main_path = app.0.join("app.contract");
+    let (main_plan, _) = contract::compile_path_in_app_with_warnings(&main_path, &app.0, false)
+        .0
+        .unwrap_or_else(|e| panic!("main entry: {e:?}"));
+    assert_eq!(main_plan.manifest_lang(), "pt-BR");
+    assert!(!main_plan.str(main_plan.tools[0].face).is_empty());
+    assert_eq!(main_plan.controls.len(), 1);
+
+    std::fs::write(&main_path, main_source.replace(" navigate=follow", "")).unwrap();
+    let refused = contract::compile_path_in_app_with_warnings(&main_path, &app.0, false)
+        .0
+        .err()
+        .expect("main entry without navigate= must be refused");
+    assert!(
+        format!("{refused:?}").contains("quick-actions-root"),
+        "main entry without navigate=: {refused:?}"
     );
 }

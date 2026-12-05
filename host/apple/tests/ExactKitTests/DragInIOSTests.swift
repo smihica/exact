@@ -194,7 +194,7 @@ final class DragInIOSTests: XCTestCase {
         drops.dropInteraction(interaction, performDrop: session)
         drops.dropInteraction(interaction, sessionDidEnd: session)
         hear(2)
-        XCTAssertEqual(heard, ["1:55", #"1:38:[[],"Mount Fuji","https:\/\/example.com\/fuji"]"#])
+        XCTAssertEqual(heard, ["1:55", #"1:38:[[],"Mount Fuji","https:\/\/example.com\/fuji",[],[]]"#])
     }
 
     /// The tracker follows one drag: another session's reports and end are
@@ -213,7 +213,7 @@ final class DragInIOSTests: XCTestCase {
         drops.dropInteraction(interaction, performDrop: session)
         drops.dropInteraction(interaction, sessionDidEnd: session)
         hear(2)
-        XCTAssertEqual(heard, ["1:55", #"1:38:[[],"words",""]"#], "and the first drag drops")
+        XCTAssertEqual(heard, ["1:55", #"1:38:[[],"words","",[],[]]"#], "and the first drag drops")
         heard = []
         // Onto the field, whose text drop reports it, then the window's late exit
         let next = Session([provider(["next" as NSString])], at: point)
@@ -242,10 +242,10 @@ final class DragInIOSTests: XCTestCase {
         next.textDroppableView(editor, dropSessionDidEnter: session)
         drops.dropInteraction(interaction, sessionDidExit: session)
         drain()
-        XCTAssertEqual(heard, ["1:55", "1:56", "b1:55"], "the first lets it go as the second's field takes it")
+        XCTAssertEqual(heard, ["1:55", "b1:55", "1:56"], "the second's field takes it, then the first lets it go")
         next.textDroppableView(editor, dropSessionDidEnd: session)
         drops.dropInteraction(interaction, sessionDidEnd: session)
-        XCTAssertEqual(heard, ["1:55", "1:56", "b1:55", "b1:56"])
+        XCTAssertEqual(heard, ["1:55", "b1:55", "1:56", "b1:56"])
         let after = Session([provider(["next" as NSString])], at: try XCTUnwrap(a.views[1]).convert(below, to: nil))
         XCTAssertEqual(drops.dropInteraction(interaction, sessionDidUpdate: after).operation, .copy, "the first takes the next drag")
         XCTAssertEqual(heard.last, "1:55")
@@ -314,6 +314,87 @@ final class DragInIOSTests: XCTestCase {
         XCTAssertEqual(heard, ["1:55", "b1:55", "1:56"], "the drop's node is gone, and its replacement takes nothing")
     }
 
+    /// A drop on another presenter's zone than the one the drag was over:
+    /// the first's leave carries its record as the release took it, at the
+    /// release's point, before the second's enter moved the first's column.
+    func testADropAcrossPresentersLeavesWithTheRecordsOfItsRelease() throws {
+        let a = presenter(column: ["drop", "dragenter", "dragleave"], frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        let b = presenter(column: ["drop", "dragenter", "dragleave"], in: window, frame: CGRect(x: 0, y: 400, width: 400, height: 400), tag: "b")
+        let drops = try drops(a), next = try target(b)
+        a.onClipboard = { [unowned self] id, kind, line in heard.append("\(id):\(kind)" + (kind == 56 ? ":" + line : "")) }
+        b.onClipboard = { [unowned self] id, kind, _ in
+            heard.append("b\(id):\(kind)")
+            if kind == 55 { a.apply(wireBatch([["op": "frame", "id": 1, "x": 0.0, "y": 10.0, "w": 400.0, "h": 400.0]])) }
+        }
+        let session = Session([provider(["words" as NSString])], at: try XCTUnwrap(a.views[1]).convert(below, to: nil))
+        drops.dropInteraction(interaction, sessionDidEnter: session)
+        session.point = try XCTUnwrap(b.views[1]).convert(CGPoint(x: 120, y: 250), to: nil)
+        drops.dropInteraction(interaction, performDrop: session)
+        until { next.waiting.isEmpty }
+        XCTAssertEqual(Array(heard.prefix(3)), ["1:55", "b1:55", "1:56:120.0,650.0,120.0,650.0\n[]"])
+    }
+
+    /// LLP 1094.000 D16: a report's answer comes from the declarations before
+    /// any action runs: an enter that removes its presenter's last drag
+    /// listener leaves this report's copy, and the next report is refused.
+    func testAReportsAnswerComesBeforeItsEnters() throws {
+        let a = presenter(column: ["drop", "dragenter", "dragleave"], frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        let b = presenter(column: ["drop", "dragenter", "dragleave"], in: window, frame: CGRect(x: 0, y: 400, width: 400, height: 400), tag: "b")
+        let drops = try drops(a)
+        b.onClipboard = { [unowned self] id, kind, _ in
+            heard.append("b\(id):\(kind)")
+            if kind == 55 { b.apply(wireBatch([["op": "destroy", "id": 1]])) }
+        }
+        let session = Session([provider(["words" as NSString])], at: try XCTUnwrap(a.views[1]).convert(below, to: nil))
+        drops.dropInteraction(interaction, sessionDidEnter: session)
+        session.point = try XCTUnwrap(b.views[1]).convert(below, to: nil)
+        XCTAssertEqual(drops.dropInteraction(interaction, sessionDidUpdate: session).operation, .copy, "the answer before the enter ran")
+        XCTAssertEqual(heard, ["1:55", "b1:55", "1:56"])
+        XCTAssertEqual(drops.dropInteraction(interaction, sessionDidUpdate: session).operation, .forbidden, "nothing there takes it now")
+        drops.dropInteraction(interaction, sessionDidEnd: session)
+    }
+
+    /// LLP 1094.000 D18: a field's report is newer than a look still owed
+    /// for the drag over a gap: that look takes nothing up, and the field's
+    /// exit ends the drag.
+    func testAFieldsReportOutdatesALookOwedOverAGap() throws {
+        let a = presenter(column: ["drop", "dragenter", "dragleave"], frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        let drops = try drops(a), drag = try target(a), editor = try XCTUnwrap(a.views[2]?.textArea)
+        let session = Session([provider(["words" as NSString])], at: CGPoint(x: 150, y: 450))
+        XCTAssertEqual(drops.dropInteraction(interaction, sessionDidUpdate: session).operation, .forbidden, "over no presenter")
+        // The presenter moves under the still drag, its field there: its pass owes the gap a look
+        a.viewport.frame = CGRect(x: 0, y: 400, width: 400, height: 400)
+        a.apply(wireBatch([["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0]]))
+        drag.textDroppableView(editor, dropSessionDidEnter: session)
+        until(timeout: 0.3) { false } // the gap's look comes due
+        drag.textDroppableView(editor, dropSessionDidExit: session)
+        drain()
+        XCTAssertEqual(heard, ["1:55", "1:56"], "the field's exit ended the drag")
+    }
+
+    /// LLP 1094.000 D18: a field's drop after a look handed the drag to
+    /// another presenter, which moved away before the next frame, is the
+    /// release of the presenter under its point: its column hears the
+    /// enter, the second's its leave, then the column its own.
+    func testAFieldsDropIsTheReleaseOfThePresenterUnderIt() throws {
+        let a = presenter(column: ["drop", "dragenter", "dragleave", "dragover"], frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        let b = presenter(column: ["drop", "dragenter", "dragleave", "dragover"], in: window, frame: CGRect(x: 0, y: 400, width: 400, height: 400), tag: "b")
+        let first = try target(a), editor = try XCTUnwrap(a.views[2]?.textArea)
+        let session = Session([provider(["words" as NSString])], at: editor.convert(CGPoint(x: 20, y: 20), to: nil))
+        first.textDroppableView(editor, dropSessionDidEnter: session)
+        XCTAssertTrue(first.frameForTesting())
+        b.viewport.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        window.bringSubviewToFront(b.viewport)
+        b.apply(wireBatch([["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0]]))
+        XCTAssertTrue(first.frameForTesting())
+        XCTAssertEqual(Array(heard.suffix(3)), ["b1:55", "1:56", "b1:71"], "the look handed the drag to the second")
+        // The second moves away before its next frame, and the first's field takes the drop
+        b.viewport.frame = CGRect(x: 0, y: 400, width: 400, height: 400)
+        heard = []
+        first.textDroppableView(editor, willPerformDrop: TextDrop(session))
+        XCTAssertEqual(heard, ["1:55", "b1:56", "1:56"])
+    }
+
     /// A presenter moved to another window lets its drag go, since the old
     /// window's end no longer reaches it, and takes a drag in the new one.
     func testAPresenterMovedToAnotherWindowLetsItsDragGo() throws {
@@ -365,7 +446,7 @@ final class DragInIOSTests: XCTestCase {
         drops.dropInteraction(interaction, sessionDidUpdate: session)
         drops.dropInteraction(interaction, performDrop: session)
         hear(3)
-        XCTAssertEqual(heard, ["10:55", "20:55", #"20:38:[[],"words",""]"#])
+        XCTAssertEqual(heard, ["10:55", "20:55", #"20:38:[[],"words","",[],[]]"#])
     }
 
     /// A drag that carries nothing usable is forbidden over a drop.
@@ -379,6 +460,150 @@ final class DragInIOSTests: XCTestCase {
     /// A node a drop still loading its items was over holds a newer drag's
     /// enter until that drop lands, through the real delivery; a node gone
     /// while its items loaded takes nothing.
+    /// LLP 1094.000 D18: a column hearing `dragover` hears where a drag is at
+    /// the frame's look, which each report asks for, once for each change,
+    /// with the host's answer for it there (a text drag over the textarea is
+    /// the field's, a file drag goes past it); the release asks for none and
+    /// sends none; the agent's `dragenter` runs one hover frame of its own.
+    func testAColumnHearsWhereADragIsAtTheFrameOnlyWhenItChanges() throws {
+        let p = presenter(column: ["drop", "dragover"])
+        p.onClipboard = { [unowned self] id, kind, line in heard.append("\(id):\(kind):\(line)") }
+        let drops = try drops(p), drag = try target(p), column = try XCTUnwrap(p.views[1])
+        let session = Session([provider(["Fuji" as NSString])], at: column.convert(below, to: nil))
+        drops.dropInteraction(interaction, sessionDidEnter: session)
+        XCTAssertEqual(heard, [], "nothing before the frame")
+        XCTAssertTrue(drag.frameForTesting(), "the report asked for a frame")
+        XCTAssertEqual(heard.count, 1)
+        let first = try XCTUnwrap(heard.first)
+        XCTAssertTrue(first.hasPrefix("1:71:150.0,200.0,"), first)
+        XCTAssertTrue(first.hasSuffix("\ncopy\n[]"), first)
+        XCTAssertFalse(drag.frameForTesting(), "nothing asks while nothing moves")
+        _ = drops.dropInteraction(interaction, sessionDidUpdate: session)
+        XCTAssertTrue(drag.frameForTesting())
+        XCTAssertEqual(heard.count, 1, "nothing changed, nothing sent")
+        session.point = column.convert(overField, to: nil)
+        _ = drops.dropInteraction(interaction, sessionDidUpdate: session)
+        XCTAssertTrue(drag.frameForTesting())
+        XCTAssertEqual(heard.count, 2)
+        XCTAssertTrue(heard[1].hasSuffix("\nnone\n[]"), heard[1])
+        session.point = column.convert(below, to: nil)
+        _ = drops.dropInteraction(interaction, sessionDidUpdate: session)
+        drops.dropInteraction(interaction, performDrop: session)
+        XCTAssertFalse(drag.frameForTesting(), "the release owes no look")
+        XCTAssertFalse(heard.dropFirst(2).contains { $0.hasPrefix("1:71:") }, "the release sends no waiting dragover: \(heard)")
+        hear(3)
+        drops.dropInteraction(interaction, sessionDidEnd: session)
+        // A file drag over the textarea goes past the field to the column
+        heard = []
+        let file = Session([fileProvider(URL(fileURLWithPath: "/tmp/a.jpg"), type: .jpeg)], at: column.convert(overField, to: nil))
+        drops.dropInteraction(interaction, sessionDidEnter: file)
+        XCTAssertTrue(drag.frameForTesting())
+        XCTAssertTrue(heard.first?.hasSuffix("\ncopy\n[]") == true, "\(heard)")
+        drops.dropInteraction(interaction, sessionDidEnd: file)
+        heard = []
+        let reply = drag.agentDrag(["dragenter": [String](), "text": "Fuji", "at": [Double(below.x), Double(below.y)]], over: column)
+        XCTAssertEqual(reply["dragenter"] as? Int, 0, "\(reply)")
+        XCTAssertEqual(heard.count, 1, "the agent's step ran its hover frame: \(heard)")
+        XCTAssertTrue(heard.first?.hasPrefix("1:71:150.0,200.0,") == true, "\(heard)")
+        // Another payload ends the held drag first
+        heard = []
+        _ = drag.agentDrag(["dragenter": [String](), "text": "Rainier", "at": [Double(below.x), Double(below.y)]], over: column)
+        XCTAssertEqual(heard.count, 1, "a new visit's first dragover: \(heard)")
+        _ = drag.agentDrag(["dragleave": true], over: column)
+    }
+
+    /// LLP 1094.000 D18: a scroll or a pass under a still drag asks for a
+    /// frame; after an exit nothing asks until the drag is reported again,
+    /// and a node still under it keeps its visit.
+    func testAScrollAsksForAFrameAndAnExitLooksNoMore() throws {
+        let p = presenter(column: ["drop", "dragover"])
+        let drops = try drops(p), drag = try target(p), column = try XCTUnwrap(p.views[1])
+        let session = Session([provider(["Fuji" as NSString])], at: column.convert(below, to: nil))
+        drops.dropInteraction(interaction, sessionDidEnter: session)
+        XCTAssertTrue(drag.frameForTesting())
+        XCTAssertEqual(heard, ["1:71"])
+        drag.scrolled()
+        XCTAssertTrue(drag.frameForTesting(), "the scroll asked for a frame")
+        p.apply(wireBatch([["op": "frame", "id": 1, "x": 0.0, "y": 10.0, "w": 400.0, "h": 400.0]]))
+        XCTAssertTrue(drag.frameForTesting(), "the pass asked for a frame")
+        XCTAssertEqual(heard, ["1:71", "1:71"], "the column moved under the drag")
+        drops.dropInteraction(interaction, sessionDidExit: session)
+        XCTAssertFalse(drag.frameForTesting(), "no look after the exit")
+        drag.scrolled()
+        p.apply(wireBatch([["op": "frame", "id": 1, "x": 0.0, "y": 10.0, "w": 400.0, "h": 400.0]]))
+        XCTAssertFalse(drag.frameForTesting(), "nothing asks after the exit")
+        _ = drops.dropInteraction(interaction, sessionDidUpdate: session)
+        XCTAssertTrue(drag.frameForTesting())
+        XCTAssertEqual(heard, ["1:71", "1:71"], "the same record on the same visit")
+        drops.dropInteraction(interaction, sessionDidEnd: session)
+    }
+
+    /// LLP 1094.000 D18: a still drag whose content brings another
+    /// presenter of the window under it is handed to that presenter at the
+    /// next frame's look: the second's enter, the first's leave and the
+    /// second's `dragover` at that frame, its record taken before the enter
+    /// moved the column, with the offer the drag's report gave; a file whose
+    /// provider also offers its file URL goes past a field, which keeps text
+    /// and links only.
+    func testAStillDragIsHandedToThePresenterThatComesUnderIt() throws {
+        let a = presenter(column: ["drop", "dragenter", "dragleave", "dragover"], frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        let b = presenter(column: ["drop", "dragenter", "dragleave", "dragover"], in: window, frame: CGRect(x: 0, y: 400, width: 400, height: 400), tag: "b")
+        let drops = try drops(a), first = try target(a), next = try target(b), point = try XCTUnwrap(a.views[1]).convert(below, to: nil)
+        let session = Session([provider(["words" as NSString])], at: point)
+        drops.dropInteraction(interaction, sessionDidEnter: session)
+        XCTAssertTrue(first.frameForTesting())
+        XCTAssertEqual(heard, ["1:55", "1:71"])
+        // The second presenter slides over the first under the still drag; only the second passes
+        b.viewport.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        window.bringSubviewToFront(b.viewport)
+        b.apply(wireBatch([["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0]]))
+        // The second's enter moves its column down by 10
+        b.onClipboard = { [unowned self] id, kind, line in
+            heard.append("b\(id):\(kind)" + (kind == 71 ? ":" + line : ""))
+            if kind == 55 { b.apply(wireBatch([["op": "frame", "id": 1, "x": 0.0, "y": 10.0, "w": 400.0, "h": 400.0]])) }
+        }
+        let reads = session.reads
+        XCTAssertTrue(first.frameForTesting())
+        XCTAssertEqual(Array(heard.suffix(3).map { $0.prefix(11) }), ["b1:55", "1:56", "b1:71:150.0"], "the second takes it up at this frame: \(heard)")
+        XCTAssertTrue(heard.last?.hasPrefix("b1:71:150.0,200.0,") == true && heard.last?.hasSuffix("\ncopy\n[]") == true, "the record before the enter ran: \(heard)")
+        XCTAssertEqual(session.reads, reads, "a look reads no items: UIKit offers them in its reports")
+        XCTAssertTrue(next.frameForTesting(), "the enter's pass asked for a frame")
+        XCTAssertTrue(heard.last?.hasPrefix("b1:71:150.0,190.0,") == true, "the column moved under the drag: \(heard)")
+        drops.dropInteraction(interaction, sessionDidEnd: session)
+        // A PDF whose provider also offers its file URL is a file, which the field lets past to the column
+        heard = []
+        let pdf = fileProvider(URL(fileURLWithPath: "/tmp/a.pdf"), type: .pdf)
+        pdf.registerObject(NSURL(fileURLWithPath: "/tmp/a.pdf"), visibility: .all)
+        let editor = try XCTUnwrap(b.views[2]?.textArea)
+        b.onClipboard = { [unowned self] id, kind, line in heard.append("b\(id):\(kind):\(line)") }
+        let file = Session([pdf], at: editor.convert(CGPoint(x: 20, y: 20), to: nil))
+        drops.dropInteraction(interaction, sessionDidEnter: file)
+        XCTAssertTrue(try target(b).frameForTesting())
+        XCTAssertTrue(heard.last?.hasPrefix("b1:71:") == true && heard.last?.hasSuffix("\ncopy\n[]") == true, "\(heard)")
+        drops.dropInteraction(interaction, sessionDidEnd: file)
+    }
+
+    /// LLP 1094.000 D18: a drag a field reported, handed by a look to the
+    /// presenter that came under it, ends at that presenter when the field
+    /// reports its exit.
+    func testAFieldsExitReachesThePresenterItsDragWasHandedTo() throws {
+        let a = presenter(column: ["drop", "dragenter", "dragleave", "dragover"], frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        let b = presenter(column: ["drop", "dragenter", "dragleave", "dragover"], in: window, frame: CGRect(x: 0, y: 400, width: 400, height: 400), tag: "b")
+        let first = try target(a), editor = try XCTUnwrap(a.views[2]?.textArea)
+        let session = Session([provider(["words" as NSString])], at: editor.convert(CGPoint(x: 20, y: 20), to: nil))
+        first.textDroppableView(editor, dropSessionDidEnter: session)
+        XCTAssertTrue(first.frameForTesting())
+        b.viewport.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        window.bringSubviewToFront(b.viewport)
+        b.apply(wireBatch([["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0]]))
+        XCTAssertTrue(first.frameForTesting())
+        XCTAssertEqual(Array(heard.suffix(3)), ["b1:55", "1:56", "b1:71"], "the second took the drag up")
+        first.textDroppableView(editor, dropSessionDidExit: session)
+        drain()
+        XCTAssertEqual(heard.last, "b1:56", "the field's exit reached it")
+        XCTAssertFalse(try target(b).frameForTesting(), "and it looks no more")
+    }
+
     func testANewerDragsEnterWaitsForTheLoadingDropToLand() throws {
         let p = presenter(column: ["drop", "dragenter", "dragleave"])
         let drops = try drops(p), point = try XCTUnwrap(p.views[1]).convert(below, to: nil), gate = DispatchSemaphore(value: 0)
@@ -392,7 +617,7 @@ final class DragInIOSTests: XCTestCase {
         gate.signal()
         hear(3)
         // No session mints the file here, so the drop carries its text
-        XCTAssertEqual(heard, ["1:55", #"1:38:[[],"with a file",""]"#, "1:55"], "the drop, then the held enter")
+        XCTAssertEqual(heard, ["1:55", #"1:38:[[],"with a file","",[],[]]"#, "1:55"], "the drop, then the held enter")
         heard = []
         drops.dropInteraction(interaction, sessionDidEnd: next)
         let gone = Session([fileProvider(try fixture("b.pdf", "%PDF-1.4"), type: .pdf, gate: gate)], at: point)
@@ -426,7 +651,7 @@ final class DragInIOSTests: XCTestCase {
         XCTAssertEqual(heard, ["start", "1:55"])
         gate.signal()
         hear(4)
-        XCTAssertEqual(heard, ["start", "1:55", #"1:38:[[],"with a file",""]"#, "end true"])
+        XCTAssertEqual(heard, ["start", "1:55", #"1:38:[[],"with a file","",[],[]]"#, "end true"])
         // A drop whose node is gone by the time its items arrive was not delivered, though UIKit took it
         heard = []
         let next = OwnDrag { [unowned self] in heard.append("start") }, nextLocal = PointDragSession(at: point, in: window)
@@ -468,7 +693,7 @@ final class DragInIOSTests: XCTestCase {
         let at = { (q: CGPoint) in [Double(q.x), Double(q.y)] }
         let reply = drag.agentDrag(["drop": [String](), "text": "Mount Fuji", "url": "https://example.com/fuji", "at": at(below)], over: column)
         XCTAssertEqual(reply["tapped"] as? Int, 1, "\(reply)")
-        XCTAssertEqual(heard, ["1:55", #"1:38:[[],"Mount Fuji","https:\/\/example.com\/fuji"]"#])
+        XCTAssertEqual(heard, ["1:55", #"1:38:[[],"Mount Fuji","https:\/\/example.com\/fuji",[],[]]"#])
         heard = []
         let photo = try fixture("photo.heic", "heic")
         let field = drag.agentDrag(["drop": [photo.path], "text": "words", "at": at(overField)], over: column)
@@ -498,7 +723,7 @@ final class DragInIOSTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(p.views[30]).frame.contains(zone.convert(at, from: nil)), "not in the nested zone: \(descriptor.point)")
         try drops(p).dropInteraction(interaction, performDrop: Session([provider(["words" as NSString])], at: at))
         hear(1)
-        XCTAssertEqual(heard, [#"1:38:[[],"words",""]"#])
+        XCTAssertEqual(heard, [#"1:38:[[],"words","",[],[]]"#])
     }
 
     func testAZoneAndTheElementsInsideItOfferTheZonesDropPoint() throws {
@@ -547,11 +772,26 @@ final class DragInGroupedIOSTests: GroupedListFixture {
 }
 
 /// A drop session at a window point, carrying `providers`.
+/// The drop a field's text drop is asked to perform.
+private final class TextDrop: NSObject, UITextDropRequest {
+    let dropSession: UIDropSession
+    init(_ session: UIDropSession) { dropSession = session }
+    var dropPosition: UITextPosition { UITextPosition() }
+    var suggestedProposal: UITextDropProposal { UITextDropProposal(operation: .copy) }
+    var isSameView: Bool { false }
+}
+
 private final class Session: NSObject, UIDropSession {
-    let items: [UIDragItem]
+    private let stored: [UIDragItem]
+    /// How many times the tracker read the items, which UIKit offers only in its reports
+    var reads = 0
+    var items: [UIDragItem] {
+        reads += 1
+        return stored
+    }
     var point: CGPoint
     init(_ providers: [NSItemProvider], at point: CGPoint) {
-        items = providers.map(UIDragItem.init(itemProvider:))
+        stored = providers.map(UIDragItem.init(itemProvider:))
         self.point = point
     }
     func location(in view: UIView) -> CGPoint { view.convert(point, from: nil) }

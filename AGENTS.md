@@ -95,10 +95,11 @@ section binds (`rules/RULES.md`, "Agents").
 - Tooling runs on Bun (pinned in `package.json`); `bun install --frozen-lockfile`.
   Rolldown remains the app bundler. Node and npm are not required.
 - The web artifacts (`app.wasm`, the Markdown editor, text flow) build with a pinned
-  nightly (`WEB_TOOLCHAIN` in `scripts/app.mjs`) that builds std for size; everything
+  nightly (`WEB_TOOLCHAIN` in `scripts/cargo-check.mjs`) that builds std for size; everything
   else is `rust-toolchain.toml`'s stable, which the gate and hourly lane use. That
   stable moves to each Rust release within two weeks, with the lints the release
-  adds fixed or allowed in the same commit (LLP 1153.003 D6.1). `build.mjs`
+  adds fixed or allowed in the same commit (LLP 1153.003 D6.1). Cargo keeps
+  intermediate units in `<profile>/build/<package>/<hash>/`. `build.mjs`
   names the install commands when the nightly or its `rust-src` is missing.
 
 - `kernel/tables/schema.json` is the one declaration authority; `kernel/build.rs`
@@ -114,9 +115,10 @@ section binds (`rules/RULES.md`, "Agents").
   tip over all commits since its last run. It runs the full build, default-member
   tests, workspace check and clippy, format, caps, boot and wasm check; `affected.mjs`
   selects the other Cargo and Bun suites, app drives, macOS and UIKit XCTests,
-  conformance and Apple platform builds. The quick difftest runs each hour; the
-  longer semantics checks reuse passing input fingerprints. Every suite runs at
-  least daily. New failures are bisected independently through affected commits with the
+  conformance, Apple platform builds and the scroll render bench's check. The
+  quick difftest runs each hour; the longer semantics checks reuse passing input
+  fingerprints. Every suite runs at least daily.
+  New failures are bisected independently through affected commits with the
   failing suites and their prerequisite builds; the actual parent must pass. A probe
   that cannot finish names its range without assigning blame. Logs and attribution are in the lane's
   `target/async/`, local issues and git notes (`refs/notes/async`, `async2`).
@@ -246,13 +248,14 @@ section binds (`rules/RULES.md`, "Agents").
   may not. Nothing is sent: the repository is the record.
 - Each worktree builds into its own `target/`: never symlink or share another
   checkout's (the scripts refuse); a private `CARGO_TARGET_DIR` outside every
-  checkout is fine. What a development Apple build takes from the machine
-  instead: the host's two Rust modules, by the SHA-256 of every input
-  (`~/.cache/exact/apple-modules`, `host/apple/modules.mjs`), and, into a
-  `target/` that has compiled nothing, the registry crates another build
-  compiled and, for an app, the checkout's own crates another app of the
-  checkout compiled, which Cargo then accepts or not by its own fingerprints
-  (`~/.cache/exact/apple-crates`, `host/apple/crates.mjs`). A development web
+  checkout is fine. What development-trust builds take from the machine
+  instead: on Apple, the host's two Rust modules by the SHA-256 of every input
+  (`~/.cache/exact/apple-modules`, `host/apple/modules.mjs`), and, on Apple,
+  Android, Linux and Windows (`host-dev`, `release`, `size`, `balanced`, never
+  `EXACT_UPDATE_TRUST=production`), the registry crates and (for an app in its
+  own `target/`) the checkout's own crates another worktree or app of that
+  checkout compiled, which Cargo accepts or not by its own fingerprints
+  (`~/.cache/exact/kept-crates`, `scripts/kept-crates.mjs`). A development web
   build takes the compiler and the leaf wasm modules the same way
   (`~/.cache/exact/web-modules`, `host/web-js/module.mjs`; `bun
   host/web-js/module.mjs --prebuild` warms a builder for its checkout's

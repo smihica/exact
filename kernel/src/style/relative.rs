@@ -31,7 +31,10 @@ use crate::generated::{StyleCodec, StyleId, StyleProps};
 use crate::style::calc::nonnegative_row;
 use crate::style::StyleValue;
 
+mod translate;
 pub(crate) mod wire;
+
+pub use translate::TranslateLength;
 
 /// CSS's initial root font size: `medium`, 16 px.
 pub const MEDIUM: f32 = 16.0;
@@ -185,11 +188,26 @@ pub fn text_style_weight(id: u8, column: crate::style::metrics::Column) -> u16 {
 
 /// Text style `id`'s leading in `column`: a line height over its size, or
 /// `normal`, the face's own (LLP 1115.000 D12.2).
-pub fn text_style_leading(id: u8, column: crate::style::metrics::Column) -> crate::LineHeight {
-    crate::TEXT_STYLES
-        .get(usize::from(id))
-        .and_then(|s| s.leadings[column_index(column)])
-        .map_or(crate::LineHeight::Normal, crate::LineHeight::Number)
+pub fn text_style_leading(
+    id: u8,
+    column: crate::style::metrics::Column,
+    root: f32,
+) -> crate::LineHeight {
+    use crate::LineHeight;
+    let Some(style) = crate::TEXT_STYLES.get(usize::from(id)) else {
+        return LineHeight::Normal;
+    };
+    if column == crate::style::metrics::Column::Ios {
+        let bodies = crate::TEXT_STYLE_BODIES;
+        let root = root.clamp(bodies[0], bodies[bodies.len() - 1]);
+        let size = ramp(style.sizes, root);
+        let pitch = ramp(style.ios_pitches, root);
+        // An f32 ratio can straddle a whole point even at the style's own
+        // size (29 / 23). Round only the final product to layout precision.
+        return LineHeight::Number(f64::from(pitch) / f64::from(size));
+    }
+    style.leadings[column_index(column)]
+        .map_or(LineHeight::Normal, |n| LineHeight::Number(f64::from(n)))
 }
 
 /// The size of text style `id` at `root` in the process's metric column.
@@ -216,13 +234,16 @@ pub fn text_style_size(id: u8, root: f32) -> f32 {
 fn ramp(sizes: &[f32], root: f32) -> f32 {
     let bodies = crate::TEXT_STYLE_BODIES;
     let last = bodies.len() - 1;
-    if root <= bodies[0] {
+    if root < bodies[0] {
         return sizes[0] * root / bodies[0];
     }
-    if root >= bodies[last] {
+    if root > bodies[last] {
         return sizes[last] * root / bodies[last];
     }
     let i = bodies.iter().position(|&b| b >= root).unwrap_or(last);
+    if root == bodies[i] {
+        return sizes[i];
+    }
     let (b0, b1) = (bodies[i - 1], bodies[i]);
     let t = (root - b0) / (b1 - b0);
     sizes[i - 1] + (sizes[i] - sizes[i - 1]) * t
@@ -234,16 +255,32 @@ fn ramp(sizes: &[f32], root: f32) -> f32 {
 pub enum LengthSpec {
     /// A single relative unit scaled by `f32` (`rem`, `em`, viewport, text style, hairline, ramp).
     Scaled(Unit, f32),
-    /// A CSS length math function (`calc()`, `min()`, `max()`, `clamp()`) on `line-height`.
+    /// A CSS length math function (`calc()`, `min()`, `max()`, `clamp()`) on an
+    /// `admits_math` row (`line-height`, `font-size`, `border-*-width`, etc.).
     Math(crate::style::calc::Comparison),
+    /// Retained x/y lengths for `Translate` or `PressTranslate` where at least
+    /// one axis reads a non-container viewport unit (LLP 1001 §1).
+    Translate([TranslateLength; 2]),
 }
 
 impl LengthSpec {
+    /// Whether it is 0 whatever it is relative to (`0em`).
+    pub fn is_zero(&self) -> bool {
+        matches!(self, LengthSpec::Scaled(_, n) if *n == 0.0)
+    }
+
     /// Whether it reads a container unit (`cqw`..`cqmax`, LLP 1123 D16).
     pub fn is_container(&self) -> bool {
         match self {
             Self::Scaled(unit, _) => unit.is_container(),
             Self::Math(c) => c.reads_container(),
+            Self::Translate(axes) => {
+                debug_assert!(!axes.iter().any(|a| matches!(
+                    a,
+                    TranslateLength::Viewport(u, _) if u.is_container()
+                )));
+                false
+            }
         }
     }
 
@@ -253,6 +290,18 @@ impl LengthSpec {
             Self::Scaled(Unit::Viewport(u), _) => u.basis(old) != u.basis(new),
             Self::Scaled(..) => false,
             Self::Math(c) => c.reads_viewport_change(old, new),
+            Self::Translate(axes) => axes.iter().any(|a| a.reads_viewport_change(old, new)),
+        }
+    }
+
+    /// Resolve a retained `Translate` pair to pixel offsets under `env`.
+    pub fn vec2(&self, env: &crate::Env) -> Option<crate::Vec2> {
+        match self {
+            Self::Translate([x, y]) => Some(crate::Vec2 {
+                x: x.px(env),
+                y: y.px(env),
+            }),
+            _ => None,
         }
     }
 
@@ -262,7 +311,7 @@ impl LengthSpec {
     pub fn px(&self, id: StyleId, root: f32, reference: f32, device: f32, env: &crate::Env) -> f32 {
         match self {
             Self::Scaled(Unit::Viewport(u), n) if id == StyleId::LineHeight => {
-                crate::style::calc::narrow(f64::from(u.basis(env)) * f64::from(*n) / 100.0).max(0.0)
+                u.resolve_px(*n, env).max(0.0)
             }
             Self::Scaled(unit, n) => unit.px(*n, root, reference, device, env),
             Self::Math(c) => {
@@ -273,7 +322,16 @@ impl LengthSpec {
                     scoped.root_font_size = root;
                     c.value(&scoped, None)
                 };
-                value.unwrap_or(0.0).max(0.0)
+                let px = value.unwrap_or(0.0);
+                if nonnegative_row(id) {
+                    px.max(0.0)
+                } else {
+                    px
+                }
+            }
+            Self::Translate(_) => {
+                debug_assert!(false, "LengthSpec::Translate resolves via vec2");
+                0.0
             }
         }
     }
@@ -297,7 +355,7 @@ impl Relative {
             .find(|(row, _)| *row == id)
             .and_then(|(_, spec)| match spec {
                 LengthSpec::Scaled(unit, n) => Some((*unit, *n)),
-                LengthSpec::Math(_) => None,
+                LengthSpec::Math(_) | LengthSpec::Translate(_) => None,
             })
     }
 
@@ -313,7 +371,7 @@ impl Relative {
     pub fn iter(&self) -> impl Iterator<Item = (StyleId, Unit, f32)> + '_ {
         self.0.iter().filter_map(|(row, spec)| match spec {
             LengthSpec::Scaled(unit, n) => Some((*row, *unit, *n)),
-            LengthSpec::Math(_) => None,
+            LengthSpec::Math(_) | LengthSpec::Translate(_) => None,
         })
     }
 
@@ -374,6 +432,23 @@ impl Relative {
                     c.encode(&mut w);
                     out.extend_from_slice(w.as_slice());
                 }
+                LengthSpec::Translate(axes) => {
+                    out.push(8);
+                    for axis in axes {
+                        match axis {
+                            TranslateLength::Points(px) => {
+                                out.push(0);
+                                out.extend_from_slice(&px.to_bits().to_le_bytes());
+                            }
+                            TranslateLength::Viewport(unit, n) => {
+                                debug_assert!(!unit.is_container());
+                                out.push(1);
+                                out.push(*unit as u8);
+                                out.extend_from_slice(&n.to_bits().to_le_bytes());
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -398,7 +473,16 @@ pub fn admits_relative(id: StyleId) -> bool {
                 | BorderWidthLeft
                 | ShapeMargin
                 | BorderSpacing
+                | TextDecorationThickness
         )
+}
+
+/// Non-dimension rows in [`admits_relative`] that carry [`LengthSpec::Math`]
+/// (`line-height`, `font-size`, `border-*-width`, `row-gap`, `column-gap`,
+/// `letter-spacing`, `text-indent`, `shape-margin`, `border-spacing`).
+/// Dimension rows already parse CSS math into `Dimension::Compare`.
+pub(crate) fn admits_math(id: StyleId) -> bool {
+    admits_relative(id) && id.codec() != StyleCodec::Dimension
 }
 
 /// A length row that takes `px` and no relative unit yet (QUEUE.md, "`rem`/`em`
@@ -407,7 +491,7 @@ pub(crate) fn pixels_only(id: StyleId) -> bool {
     use StyleId::*;
     matches!(
         id,
-        StrokeWidth | StrokeDashoffset | TranslateZ | Perspective | TextStrokeWidth
+        StrokeWidth | StrokeDashoffset | Perspective | TextStrokeWidth
     )
 }
 
@@ -556,7 +640,7 @@ fn unitless_zero(id: StyleId, value: &StyleValue) -> Option<StyleValue<'static>>
 
 type PreparedLength = (Option<LengthSpec>, Option<StyleValue<'static>>);
 
-fn prepare_line_height_math(id: StyleId, text: &str) -> Result<PreparedLength, StyleValueError> {
+fn prepare_length_math(id: StyleId, text: &str) -> Result<PreparedLength, StyleValueError> {
     use crate::style::calc;
     use crate::Dimension;
     let dim = match calc::parse(text) {
@@ -575,9 +659,10 @@ fn prepare_line_height_math(id: StyleId, text: &str) -> Result<PreparedLength, S
             expected: calc::without_percent(id),
         });
     }
+    let nonneg = nonnegative_row(id);
     match dim {
-        Dimension::Points(px) => Ok((None, Some(pixels(id, px.max(0.0))))),
-        Dimension::Viewport(unit, n) if n.is_finite() && n >= 0.0 => {
+        Dimension::Points(px) => Ok((None, Some(pixels(id, if nonneg { px.max(0.0) } else { px })))),
+        Dimension::Viewport(unit, n) if n.is_finite() && (n >= 0.0 || !nonneg) => {
             let spec = LengthSpec::Scaled(Unit::Viewport(unit), n);
             let value = provisional_spec(id, &spec);
             Ok((Some(spec), Some(value)))
@@ -598,6 +683,17 @@ fn prepare_line_height_math(id: StyleId, text: &str) -> Result<PreparedLength, S
 /// Dispatch a length by its final byte, after CSS whitespace. Viewport units
 /// share final bytes with cell and pixel lengths, so those try both parsers.
 pub(crate) fn prepare(id: StyleId, value: &StyleValue) -> Result<PreparedLength, StyleValueError> {
+    debug_assert!(
+        !matches!(
+            id,
+            StyleId::Translate
+                | StyleId::TranslatePercent
+                | StyleId::TranslateZ
+                | StyleId::PressTranslate
+                | StyleId::PressTranslatePercent
+        ),
+        "translate rows are handled by space::set_translation before relative::prepare"
+    );
     // A text style is a keyword, so no last byte tells it: every name and
     // alias begins `-` (LLP 1115 D3), which only a negative length shares.
     if let StyleValue::Text(text) = value {
@@ -611,8 +707,8 @@ pub(crate) fn prepare(id: StyleId, value: &StyleValue) -> Result<PreparedLength,
             let converted = relative.as_ref().map(|r| provisional_spec(id, r));
             return Ok((relative, converted));
         }
-        if id == StyleId::LineHeight && text.contains('(') {
-            return prepare_line_height_math(id, text);
+        if admits_math(id) && text.contains('(') {
+            return prepare_length_math(id, text);
         }
     }
     let last = match value {
@@ -775,11 +871,8 @@ mod tests {
     fn length_dispatch_preserves_conversions_and_refusals_for_every_row() {
         fn prior(id: StyleId, value: &StyleValue) -> Result<PreparedLength, StyleValueError> {
             if let StyleValue::Text(text) = value {
-                if id == StyleId::LineHeight
-                    && text.contains('(')
-                    && text_style_at_most(text).is_none()
-                {
-                    return prepare_line_height_math(id, text);
+                if admits_math(id) && text.contains('(') && text_style_at_most(text).is_none() {
+                    return prepare_length_math(id, text);
                 }
             }
             let relative = of(id, value)?.map(|(u, n)| LengthSpec::Scaled(u, n));
@@ -850,6 +943,16 @@ mod tests {
             .flat_map(|s| [s.to_ascii_uppercase(), s]);
         let texts: Vec<String> = texts.iter().map(|t| t.to_string()).chain(styles).collect();
         for id in StyleId::ALL {
+            if matches!(
+                id,
+                StyleId::Translate
+                    | StyleId::TranslatePercent
+                    | StyleId::TranslateZ
+                    | StyleId::PressTranslate
+                    | StyleId::PressTranslatePercent
+            ) {
+                continue;
+            }
             for value in [
                 StyleValue::Auto,
                 StyleValue::Number(12.0),

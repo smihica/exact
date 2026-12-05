@@ -203,27 +203,118 @@ async function renderUpload(url, method, headers, body, limit, message, signal, 
   }
 }
 
+// Hidden same-origin document whose CSP `connect-src` stops XMLHttpRequest redirects
+// before the browser contacts an ungranted origin (CSP3 §6.6.1.1; Fetch §4.4).
+function uploadTransport(connectSrc, self, signal) {
+  if (!connectSrc || typeof document === 'undefined' || !document.createElement)
+    return Promise.resolve({ Xhr: globalThis.XMLHttpRequest, dispose() {} });
+  const parent = document.body ?? document.documentElement;
+  if (!parent) return Promise.resolve({ Xhr: globalThis.XMLHttpRequest, dispose() {} });
+  const policy = `connect-src ${connectSrc}`;
+  const frame = document.createElement('iframe');
+  frame.hidden = true;
+  frame.inert = true;
+  frame.tabIndex = -1;
+  frame.setAttribute('aria-hidden', 'true');
+  const dispose = () => { frame.onload = frame.onerror = null; frame.remove(); };
+  const fallback = () => self
+    ? { refused: "outside the app's grants (net.fetch): could not enforce same-origin upload redirects", dispose() {} }
+    : { Xhr: globalThis.XMLHttpRequest, dispose() {} };
+  return new Promise(resolve => {
+    if (signal.aborted) return resolve({ aborted: true, dispose() {} });
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      frame.onload = frame.onerror = null;
+      resolve(result);
+    };
+    const onAbort = () => { dispose(); finish({ aborted: true, dispose() {} }); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      // `srcdoc` keeps parent Origin, Referer and cookies across Blink, WebKit and Gecko,
+      // and is not blocked by `frame-src 'none'`.
+      frame.srcdoc = `<!doctype html><head><meta http-equiv="Content-Security-Policy" content="${policy}"></head>`;
+    } catch {
+      // Under Trusted Types (`require-trusted-types-for 'script'`), `srcdoc` throws TypeError.
+      // Insert `<meta>` into an initial `about:blank` document through the DOM instead.
+      parent.append(frame);
+      try {
+        const doc = frame.contentDocument, win = frame.contentWindow;
+        if (doc && win?.XMLHttpRequest && (!self || win.origin !== 'null')) {
+          try { doc.open(); doc.close(); } catch {}
+          const root = doc.documentElement ?? doc.appendChild(doc.createElement('html'));
+          const head = doc.head ?? root.appendChild(doc.createElement('head'));
+          const meta = doc.createElement('meta');
+          meta.httpEquiv = 'Content-Security-Policy';
+          meta.content = policy;
+          head.append(meta);
+          return finish({ Xhr: win.XMLHttpRequest, dispose });
+        }
+      } catch {}
+      dispose();
+      return finish(fallback());
+    }
+    frame.onload = () => {
+      let Xhr = null;
+      try { Xhr = frame.contentWindow?.XMLHttpRequest ?? null; } catch {}
+      if (Xhr) return finish({ Xhr, dispose });
+      dispose();
+      finish(fallback());
+    };
+    frame.onerror = () => { dispose(); finish(fallback()); };
+    parent.append(frame);
+  });
+}
+
 // A browser's upload by XMLHttpRequest (LLP 1016.000 D10):
 // each `upload` progress event is a message of the bytes sent, and the reply,
 // any status, read whole within `limit`, is the outcome, as `request` gives
-// one. A reply whose last hop the grants do not admit is refused.
-function upload(url, method, headers, body, limit, message, signal, admits, credentials) {
+// one. Where the grants have an exact CSP3 `connect-src` spelling, the XHR runs
+// in a hidden same-origin document with that policy so redirects stop before
+// contacting an ungranted origin; the final URL is still checked against `admits`.
+async function upload(url, method, headers, body, limit, message, signal, admits, credentials, connectSrc, self, active = () => true) {
   if (globalThis.__exactRender) return renderUpload(url, method, headers, body, limit, message, signal, admits, credentials);
   const encoder = new TextEncoder(), failed = (kind, text) => ({ kind, status: 0, headers: '', body: encoder.encode(String(text)) });
+  if (signal.aborted) return failed(4, 'request aborted');
+  const transport = await uploadTransport(connectSrc, self, signal);
+  if (transport.aborted || signal.aborted) { transport.dispose(); return failed(4, 'request aborted'); }
+  if (transport.refused) { transport.dispose(); return failed(2, transport.refused); }
+  if (!active()) { transport.dispose(); return failed(4, 'request source unloaded'); }
   return new Promise(resolve => {
-    const xhr = new globalThis.XMLHttpRequest(), abort = () => xhr.abort();
-    const end = o => { signal.removeEventListener('abort', abort); xhr.onabort = xhr.onerror = xhr.onload = xhr.onprogress = xhr.upload.onprogress = null; resolve(o); };
+    let done = false, xhr;
+    const abort = () => xhr?.abort();
+    const end = o => {
+      if (done) return;
+      done = true;
+      signal.removeEventListener('abort', abort);
+      if (xhr) xhr.onabort = xhr.onerror = xhr.onload = xhr.onprogress = xhr.upload.onprogress = null;
+      transport.dispose();
+      resolve(o);
+    };
     try {
+      xhr = new transport.Xhr();
       xhr.open(method, url);
       xhr.responseType = 'arraybuffer';
       for (const [name, value] of headers) xhr.setRequestHeader(name, value);
-    } catch (error) { return resolve(failed(2, error?.message ?? error)); }
+    } catch (error) { return end(failed(2, error?.message ?? error)); }
     xhr.upload.onprogress = e => { if (e.lengthComputable) message({ event: 'exact:progress', id: '\0', data: JSON.stringify({ loaded: e.loaded, total: e.total }), coalesced: 0, received: performance.now() }); };
-    xhr.onprogress = e => { if (e.loaded > limit) { end(failed(2, 'HTTP response exceeds limit')); xhr.abort(); } };
+    xhr.onprogress = e => {
+      if (e.loaded > limit) {
+        xhr.onabort = null;
+        xhr.abort();
+        end(failed(2, 'HTTP response exceeds limit'));
+      }
+    };
     xhr.onload = () => {
       if (xhr.responseURL && !admits(xhr.responseURL)) return end(failed(2, `outside the app's grants (net.fetch): redirected to ${new URL(xhr.responseURL).origin}`));
-      const bytes = new Uint8Array(xhr.response ?? new ArrayBuffer(0));
-      end(bytes.length > limit ? failed(2, 'HTTP response exceeds limit') : { kind: 0, status: xhr.status, headers: xhr.getAllResponseHeaders().trim().split(/\r?\n/).filter(Boolean).join('\n'), body: bytes });
+      const raw = xhr.response, length = raw?.byteLength ?? 0;
+      if (length > limit) return end(failed(2, 'HTTP response exceeds limit'));
+      // Copy into a parent-realm Uint8Array so removing the iframe frees its realm immediately.
+      const bytes = new Uint8Array(length);
+      if (raw) bytes.set(new Uint8Array(raw));
+      end({ kind: 0, status: xhr.status, headers: xhr.getAllResponseHeaders().trim().split(/\r?\n/).filter(Boolean).join('\n'), body: bytes });
     };
     xhr.onerror = () => end(failed(1, 'TypeError: Failed to fetch'));
     xhr.onabort = () => end(failed(4, 'request aborted'));
@@ -231,7 +322,7 @@ function upload(url, method, headers, body, limit, message, signal, admits, cred
     signal.addEventListener('abort', abort, { once: true });
     // It goes out now: a failure before this never reached the network (`exact:sending`, LLP 1016.000 D10).
     message({ event: 'exact:sending', id: '\0', data: '', coalesced: 0, received: performance.now() });
-    xhr.send(body);
+    try { xhr.send(body); } catch (error) { end(failed(1, error?.message ?? error)); }
   });
 }
 
@@ -411,7 +502,10 @@ export function readSocket(url, limit, message, controller, protocol, idleMs, pr
   const encoder = new TextEncoder(), MAX_BYTES = 1048576, MAX_FRAMES = protocol ? 256 : 4096;
   const failed = (kind, text) => ({ kind, status: 0, headers: '', body: encoder.encode(text) });
   return new Promise((resolve) => {
-    let socket, opened = false, ended = false, timer = null, queue = [], stamps = [], bytes = 0, sent = 0, quiet = null;
+    let socket, opened = false, ended = false, failedLatch = false, forcedOutcome = null;
+    let timer = null, queue = [], stamps = [], bytes = 0, sent = 0, quiet = null;
+    let lowWater = null, lowTimer = null, lowDelay = 4;
+    const clearLow = () => { lowWater = null; if (lowTimer !== null) { clearTimeout(lowTimer); lowTimer = null; } lowDelay = 4; };
     // A two-way socket's frames commit one by one (D7); a receive-only one's waiting messages, as one batch.
     const flush = () => {
       clearTimeout(timer); timer = null;
@@ -423,10 +517,10 @@ export function readSocket(url, limit, message, controller, protocol, idleMs, pr
     };
     const end = (outcome) => {
       if (ended) return;
-      ended = true; clearTimeout(timer); clearTimeout(quiet); queue = []; stamps = []; bytes = 0;
+      ended = true; clearTimeout(timer); clearTimeout(quiet); clearLow(); queue = []; stamps = []; bytes = 0;
       controller.signal.removeEventListener('abort', abort);
       try { socket?.close(1000); } catch {}
-      resolve(outcome);
+      resolve(forcedOutcome ?? outcome);
     };
     const abort = () => end(failed(4, 'request aborted'));
     // What it had accepted is delivered first; the timeout then ends it, before the close this end sends is answered.
@@ -437,13 +531,26 @@ export function readSocket(url, limit, message, controller, protocol, idleMs, pr
     controller.signal.addEventListener('abort', abort);
     heard();
     const check = size => {
-      if (ended || socket.readyState !== 1) throw new DOMException('the socket is not open', 'InvalidStateError');
+      if (ended || failedLatch || socket.readyState !== 1) throw new DOMException('the socket is not open', 'InvalidStateError');
       if (!protocol.admit()) throw new Error("outside the app's grants (net.websocket)");
-      if (socket.bufferedAmount + size > MAX_BYTES) throw new DOMException('socket buffer exceeds 1 MiB', 'QuotaExceededError');
+      if (size > 0 && socket.bufferedAmount + size > MAX_BYTES) throw new DOMException('socket buffer exceeds 1 MiB', 'QuotaExceededError');
+    };
+    // Host-internal timer outside the app's virtual clock, active only while armed above threshold (#3003).
+    const pollLow = () => {
+      lowTimer = null;
+      if (ended || failedLatch || socket.readyState !== 1 || lowWater === null) return clearLow();
+      if (socket.bufferedAmount <= lowWater) {
+        const amount = socket.bufferedAmount;
+        clearLow();
+        message({ event: 'bufferedamountlow', id: '', data: '', bufferedAmount: amount, coalesced: 0, protocol: socket.protocol });
+        return;
+      }
+      lowDelay = Math.min(lowDelay * 2, 16);
+      lowTimer = setTimeout(pollLow, lowDelay);
     };
     protocol?.socket(Object.freeze({
-      get readyState() { return ended ? 3 : socket.readyState; },
-      get bufferedAmount() { return ended ? 0 : socket.bufferedAmount; },
+      get readyState() { return ended || failedLatch ? 3 : socket.readyState; },
+      get bufferedAmount() { return ended || failedLatch ? 0 : socket.bufferedAmount; },
       get sent() { return sent; },
       check,
       send(data) {
@@ -454,7 +561,22 @@ export function readSocket(url, limit, message, controller, protocol, idleMs, pr
         check(0);
         if (code !== 1000 && (!Number.isInteger(code) || code < 3000 || code > 4999)) throw new DOMException('invalid socket close code', 'InvalidAccessError');
         if (typeof reason !== 'string' || encoder.encode(reason).length > 123) throw new SyntaxError('socket close reason exceeds 123 UTF-8 bytes');
+        clearLow();
         socket.close(code, reason);
+      },
+      notifyWhenLow(threshold = 0) {
+        check(0);
+        lowWater = lowWater === null ? threshold : Math.max(lowWater, threshold);
+        lowDelay = 4;
+        if (lowTimer === null) lowTimer = setTimeout(pollLow, socket.bufferedAmount <= lowWater ? 0 : lowDelay);
+      },
+      // Synchronously latch closed and schedule one terminal `error` event when accepted frames are discarded (#3003).
+      fail(kind, why) {
+        if (ended || failedLatch || socket.readyState >= 2) return;
+        failedLatch = true;
+        forcedOutcome = failed(kind, why);
+        clearLow();
+        setTimeout(() => { flush(); end(forcedOutcome); }, 0);
       },
     }));
     socket.onopen = () => {
@@ -504,8 +626,8 @@ export async function waitForInflight(waiting, deadline) {
   return true;
 }
 
-import { bundledAsset, admitsNetwork, admittingGrant, admitsFetchHop, isSelfGrant, sameOriginRequest, selfWithoutPage, coversPath, grantError, scopedGrantSet } from './grant-admission.js';
-import { answeredFetch, countFault, countStreamFailureByPrefix, countStreamFault, decodeBase64, faultMessage, immutableHeaders, matchFault, matchStreamFault, takeFault } from './faults.js';
+import { bundledAsset, admitsNetwork, admittingGrant, admitsFetchHop, isSelfGrant, sameOriginRequest, fetchConnectSrc, selfWithoutPage, coversPath, grantError, scopedGrantSet } from './grant-admission.js';
+import { answeredFetch, countFault, countStreamFailureByPrefix, countStreamFault, decodeBase64, faultMessage, immutableHeaders, matchFault, matchHold, matchStreamFault, takeFault } from './faults.js';
 import { reachRefusal, redirectFor, UNATTRIBUTED } from './address-space.js';
 
 // Network and page-module requests share admission and the byte ceiling.
@@ -856,7 +978,7 @@ export async function request(op, { grantSet, loadPageNative, moduleLoader, loca
     try {
       if (cache === 'only-if-cached') return failed(1, 'TypeError: Failed to fetch');
       if (redirectFor(op.origin, 'follow', op.reachState) !== 'follow') return failed(2, 'NotAllowedError: an upload follows its redirects, and one could reach a less public address space before the person answers');
-      const o = await upload(url, method, headers, decodedBody ?? fileBody ?? null, op.maxResponseBytes ?? 1024 * 1024, message, signal, (u, render) => admitsFetchHop(effective, u, self, render, url), op.credentials);
+      const o = await upload(url, method, headers, decodedBody ?? fileBody ?? null, op.maxResponseBytes ?? 1024 * 1024, message, signal, (u, render) => admitsFetchHop(effective, u, self, render, url), op.credentials, fetchConnectSrc(effective, self), self, active);
       return o.kind === 4 && deadline?.aborted && !controller.signal.aborted ? failed(10, `the request timed out after ${op.timeoutMs} ms`) : o;
     } finally { controllers.delete(controller); }
   }
@@ -871,10 +993,12 @@ export async function request(op, { grantSet, loadPageNative, moduleLoader, loca
     const early = !asset && !self && moduleLoader?.claim?.(url, init);
     // @ref LLP 1103 D1, D2 — a driver fault is a refused connection, never sent; a GET
     // `fetchEarly` already sent (before the fault was armed) is not one it decides.
+    if (!early && !asset && !op.stream && matchHold(url, method)) {
+      return failed(2, 'hold fetch / release fetch is not supported on the wasm web host; use the JS web host or a native host');
+    }
     const fixture = !early && !asset && !op.stream && matchFault(url, true, method);
     if (fixture && !fixture.response) { countFault(url, fixture); return failed(1, faultMessage(url)); }
     if (!early && expired()) return failed(10, `the request timed out after ${op.timeoutMs} ms`);
-    if (fixture && target) return failed(2, 'answer fetch does not support exactBodyTo');
     if (fixture && signal.aborted) return failed(4, 'request aborted');
     if (asset && globalThis.__exactRender && !globalThis.document?.URL) new Request(url);
     const asked = new Request(asset ? localAssetURL(url) : url, init);
@@ -911,8 +1035,22 @@ export async function request(op, { grantSet, loadPageNative, moduleLoader, loca
       return await read(readBytes);
     const headerText = [...response.headers].map(([k, v]) => `${k}: ${v}`).join('\n');
     // Written: its size first, as a pseudo-header (host.rs `outcome_from`); any other reply is read as usual, at most 1 MiB.
-    if (target && response.ok) return { kind: 0, status: response.status, headers: `:exact-body-to: ${await target.put(response, op.maxResponseBytes ?? 1024 * 1024 * 1024)}\n${headerText}`, body: new Uint8Array() };
-    const result = { kind: 0, status: response.status, headers: headerText, headersObj: response.headers, body: await boundedHttpBody(response, target ? Math.min(op.maxResponseBytes ?? 1024 * 1024, 1024 * 1024) : op.maxResponseBytes, quiet?.heard) };
+    const timedOut = () => Object.assign(new Error(`the request timed out after ${op.timeoutMs} ms`), { kind: 'Timeout' });
+    const aborted = () => Object.assign(new Error('request aborted'), { kind: 'Aborted' });
+    const result = target && response.ok
+      ? {
+          kind: 0,
+          status: response.status,
+          headers: `:exact-body-to: ${await target.put(response, op.maxResponseBytes ?? 1024 * 1024 * 1024, signal, () => expired() ? timedOut() : signal.aborted ? aborted() : undefined)}\n${headerText}`,
+          body: new Uint8Array(),
+        }
+      : {
+          kind: 0,
+          status: response.status,
+          headers: headerText,
+          headersObj: response.headers,
+          body: await boundedHttpBody(response, target ? Math.min(op.maxResponseBytes ?? 1024 * 1024, 1024 * 1024) : op.maxResponseBytes, quiet?.heard),
+        };
     if (fixture) {
       if (expired()) return failed(10, `the request timed out after ${op.timeoutMs} ms`);
       if (signal.aborted) return failed(4, 'request aborted');
@@ -926,7 +1064,7 @@ export async function request(op, { grantSet, loadPageNative, moduleLoader, loca
     if (deadline && signal.aborted && signal.reason === deadline.reason) return failed(10, `the request timed out after ${op.timeoutMs} ms`);
     if (quiet?.passed) return quietEnd();
     // A store that would not take a written body (`Unavailable`) refuses it, as natively.
-    return failed(controller.signal.aborted ? 4 : error?.kind === 'Refused' || error?.kind === 'Unavailable' ? 2 : 1, error);
+    return failed(error?.kind === 'Timeout' ? 10 : controller.signal.aborted || error?.kind === 'Aborted' ? 4 : error?.kind === 'Refused' || error?.kind === 'Unavailable' ? 2 : 1, error);
   }
   finally { controllers.delete(controller); target?.close(); quiet?.hold(); }
 }

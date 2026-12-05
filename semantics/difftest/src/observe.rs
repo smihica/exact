@@ -59,6 +59,33 @@ pub fn value(v: &Value) -> String {
     }
 }
 
+/// The runtime type skeleton of `v` as `names.js` / `js/drive.mjs` `typed()` reads it,
+/// without carrying any values: lets the JS driver distinguish erased records (`{…}`),
+/// lists (`[…]`), options (`none` / `some(…)`), and unit (`()`).
+fn value_type_json(v: &Value) -> String {
+    match v {
+        Value::Number(_) => "\"n\"".into(),
+        Value::Bool(_) => "\"b\"".into(),
+        v if v.is_str() => "\"s\"".into(),
+        Value::Unit => "\"u\"".into(),
+        Value::Option(None) => "[\"?\",\"*\"]".into(),
+        Value::Option(Some(inner)) => format!("[\"?\",{}]", value_type_json(inner)),
+        Value::List(items) => {
+            let parts: Vec<String> = items.iter().map(value_type_json).collect();
+            format!("[\"#\",[{}]]", parts.join(","))
+        }
+        Value::Record(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .enumerate()
+                .map(|(i, x)| format!("\"{i}\":{}", value_type_json(x)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        _ => "\"*\"".into(),
+    }
+}
+
 /// Every live element in structural preorder.
 fn preorder(r: &Runner<Oracle>) -> Vec<ViewId> {
     fn walk(r: &Runner<Oracle>, id: ViewId, out: &mut Vec<ViewId>) {
@@ -115,6 +142,83 @@ fn find(r: &Runner<Oracle>, test_id: &str) -> Option<ViewId> {
     })
 }
 
+/// The node `expect text` / `expect tree` addresses: first active match in
+/// preorder, falling back to the first match when every match is covered
+/// (`scripts/agent-test.mjs` `targetNode`).
+fn target_node(r: &Runner<Oracle>, test_id: &str) -> Option<ViewId> {
+    let mut first = None;
+    for id in preorder(r) {
+        if r.kernel()
+            .node(id)
+            .is_some_and(|n| n.props.str(PropId::TestId) == Some(test_id))
+        {
+            if !r.inactive(id) {
+                return Some(id);
+            }
+            first.get_or_insert(id);
+        }
+    }
+    first
+}
+
+/// Format a node's string `PropId::Value` as the runner's `tree` JSON emits it
+/// (`runner/src/agent/tree.rs` `props_json`).
+fn shown_node_value(node: &exact_kernel::NodeRef<'_>) -> Option<String> {
+    use exact_kernel::NodeType;
+    let raw = node.props.str(PropId::Value)?;
+    if node.node_type == NodeType::TextInput {
+        let bound = exact_kernel::control::bound_field_value(node.props);
+        Some(exact_runner::agent::shown_value(node.props, &bound).to_string())
+    } else {
+        Some(exact_runner::agent::shown_value(node.props, raw).to_string())
+    }
+}
+
+/// Precedence matching `scripts/agent-test.mjs` `textOf(nodes, node)`.
+fn node_text(r: &Runner<Oracle>, id: ViewId) -> Option<String> {
+    use exact_kernel::NodeType;
+    let node = r.kernel().node(id)?;
+    let own = node.props.str(PropId::Text);
+    // A paragraph reads as it is drawn: its own value, then its runs. A
+    // Markdown text reads as its source alone.
+    let paragraph = matches!(
+        node.node_type,
+        NodeType::Text | NodeType::SvgText | NodeType::SvgTSpan
+    ) && node.props.str(PropId::Markup) != Some("markdown");
+    if let (Some(t), false) = (own, paragraph) {
+        return Some(t.to_string());
+    }
+    if node.node_type == NodeType::Control {
+        if let Some(checked) = node.props.bool(PropId::Checked) {
+            return Some(if checked { "true" } else { "false" }.to_string());
+        }
+        if let Some(val) = shown_node_value(&node) {
+            return Some(val);
+        }
+    }
+    fn collect_descendant_text(r: &Runner<Oracle>, id: ViewId, out: &mut String, any: &mut bool) {
+        let Some(node) = r.kernel().node(id) else {
+            return;
+        };
+        for child in node.children() {
+            if let Some(c) = r.kernel().node(child) {
+                if let Some(t) = c.props.str(PropId::Text) {
+                    *any = true;
+                    out.push_str(t);
+                }
+            }
+            collect_descendant_text(r, child, out, any);
+        }
+    }
+    let mut joined = own.unwrap_or_default().to_string();
+    let mut any = own.is_some();
+    collect_descendant_text(r, id, &mut joined, &mut any);
+    if any {
+        return Some(joined);
+    }
+    shown_node_value(&node)
+}
+
 /// Boot `plan` against `oracle`, on the device store the oracle holds,
 /// building every tab panel then when the host would (a prerendered page).
 pub(crate) fn boot(
@@ -123,7 +227,11 @@ pub(crate) fn boot(
 ) -> Result<Runner<Oracle>, exact_runner::RunnerError> {
     let snapshot = oracle.snapshot();
     let every = oracle.prerendered;
-    let launch = oracle.launch.clone();
+    let mut launch = oracle.launch.clone();
+    // Match the JS target's per-target module answers from the very first boot
+    // settle so resources that are unavailable on web (e.g. powerState) use
+    // their `else` fallback instead of retaining a macOS boot answer (#2255).
+    launch.module_target = Some("web");
     let mut r = exact_runner::time::launching_with(launch, || {
         Runner::boot_with_delivery_linked(
             exact_runner::RunnerLinks::ALL,
@@ -204,6 +312,9 @@ fn state(r: &mut Runner<Oracle>, plan: &Plan, out: &mut Vec<String>) {
         .into_iter()
         .filter(|c| c.name != "scrollToFragment")
     {
+        if let Some(step) = r.data().command_types.borrow_mut().last_mut() {
+            step.push((c.name.clone(), c.args.iter().map(value_type_json).collect()));
+        }
         let args: String = c.args.iter().map(|a| format!(" {}", value(a))).collect();
         out.push(format!("command {}{args}", c.name));
     }
@@ -244,6 +355,24 @@ pub struct Driver {
     plan: Plan,
     runner: Option<Runner<Oracle>>,
     oracle: Oracle,
+}
+
+/// A live runner's tree, read as `scripts/agent-test.mjs` reads a device's.
+pub struct Tree<'a>(&'a Runner<Oracle>);
+
+impl Tree<'_> {
+    /// Whether any node carries `test_id` (`treeExpectation`).
+    pub fn has_target(&self, test_id: &str) -> bool {
+        target_node(self.0, test_id).is_some()
+    }
+
+    /// The text `expect text <test_id> == <value>` reads, matching `textOf`
+    /// and `runner/src/agent/tree.rs` `props_json` (#3019):
+    /// own `text`, else a control's `checked` (`"true"`/`"false"`) or `value`,
+    /// else descendants' `text` concatenated in preorder, else own `value`.
+    pub fn text_of(&self, test_id: &str) -> Option<String> {
+        node_text(self.0, target_node(self.0, test_id)?)
+    }
 }
 
 /// A rendered test target and the actions its input handlers name.
@@ -296,6 +425,7 @@ impl Driver {
                         }
                     }
                 }
+                r.data().command_types.borrow_mut().push(Vec::new());
                 state(&mut r, &plan, &mut out);
                 Some(r)
             }
@@ -311,8 +441,25 @@ impl Driver {
     }
 
     /// Whether another event can be delivered.
+    /// The source the runner asks, with what it has answered so far.
+    pub(crate) fn oracle(&self) -> &Oracle {
+        &self.oracle
+    }
+
+    /// Consume the driver and return the oracle with its recorded transcript.
+    pub fn into_oracle(self) -> Oracle {
+        self.oracle
+    }
+
     pub fn live(&self) -> bool {
         self.runner.as_ref().is_some_and(|r| !r.is_poisoned())
+    }
+
+    /// The tree `expect text` and `expect tree` read. Only a live runner has
+    /// one: a refused boot built none, and a poisoned commit left a tree that
+    /// is no configuration of the app.
+    pub fn tree(&self) -> Option<Tree<'_>> {
+        self.runner.as_ref().filter(|_| self.live()).map(Tree)
     }
 
     /// Deliver one event; a refused boot or poisoned runner returns no further blocks.
@@ -326,6 +473,7 @@ impl Driver {
         let r = self.runner.as_mut().expect("live runner");
         let mut before = Vec::new();
         state(r, &self.plan, &mut before);
+        r.data().command_types.borrow_mut().push(Vec::new());
         let mut out = Vec::new();
         let mut due = None;
         let mut journaled = r.journal_start() + r.journal().count();
@@ -416,7 +564,8 @@ impl Driver {
         if !r.is_poisoned() {
             state(r, &self.plan, &mut after);
         }
-        let moved_without_trace = traced == 0 && !r.is_poisoned() && before != after;
+        let moved_without_trace =
+            traced == 0 && !r.is_poisoned() && moved_untraced(before, &after, &out);
         if (receipts > traced || moved_without_trace) && !out.iter().any(|l| l == OMITTED_COMMIT) {
             out.push(OMITTED_COMMIT.into());
         }
@@ -503,6 +652,43 @@ impl Driver {
     }
 }
 
+/// Whether the configuration moved beyond what the step's trace accounts
+/// for. A refused `next` accounts for at most one dropped send from its
+/// queue (LLP 1092 D3). The differential comparison still checks the count.
+pub(super) fn moved_untraced(before: &[String], after: &[String], step: &[String]) -> bool {
+    let refused_queues: Vec<_> = step
+        .iter()
+        .filter_map(|line| line.strip_prefix("ran queue ")?.strip_suffix(" refused"))
+        .collect();
+    before.len() != after.len()
+        || before.iter().zip(after).any(|(before, after)| {
+            if before == after {
+                return false;
+            }
+            let Some(((queue, before), (after_queue, after))) =
+                before.rsplit_once(' ').zip(after.rsplit_once(' '))
+            else {
+                return true;
+            };
+            let Some(name) = queue
+                .strip_prefix("queued ")
+                .filter(|_| queue == after_queue)
+            else {
+                return true;
+            };
+            let dropped = before
+                .parse::<usize>()
+                .ok()
+                .zip(after.parse().ok())
+                .and_then(|(before, after)| before.checked_sub(after));
+            let refusals = refused_queues
+                .iter()
+                .filter(|&&queue| queue == name)
+                .count();
+            dropped.is_none_or(|dropped| dropped > refusals)
+        })
+}
+
 /// The bindings that trapped since journal line `from` (counted from boot),
 /// as `#` notes: each row was unset and the runner went on (LLP 1017.003
 /// D3), which `compare` reads where the runner passed an evaluation bound.
@@ -575,14 +761,17 @@ fn arrival(r: &Runner<Oracle>, e: &Event) -> Option<Arrival> {
     }
 }
 
-/// An [`Arrival`] after [`before_input`] ran the work due: its handlers'
-/// outcome where one failed, else the due work's (`due`), as
-/// `Contract.Observe.dispatchAt` and `keyPress` combine them.
+/// An [`Arrival`] after [`before_input`] ran the work due. A poisoned
+/// commit ends delivery. Otherwise a handler's refusal takes precedence.
 fn input(
     r: &mut Runner<Oracle>,
     arrival: Arrival,
     due: Result<(), exact_runner::RunnerError>,
 ) -> (Result<(), exact_runner::RunnerError>, usize) {
+    if r.is_poisoned() {
+        debug_assert!(due.is_err());
+        return (due, 0);
+    }
     match arrival {
         Arrival::Dispatch(view, event) => {
             let delivered = r.dispatch(view, event);
@@ -810,6 +999,7 @@ pub const OMITTED_KINDS: &[&str] = &[
     "a wake's delivery and expiry",
     "a drop deadline",
     "a transport-end action",
+    "the end of a refused queued send",
     "the advance tail's presence",
     "polls",
     "live times",

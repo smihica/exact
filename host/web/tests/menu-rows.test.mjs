@@ -138,6 +138,33 @@ check('menu focus follows opening and dismissal, while authored focus and light 
   expect(await evaluate(`document.getElementById('menu').getAttribute('tabindex')`)).toBe(null);
 }), 60000);
 
+check('a menu a press opens waits with no highlight, and one a key opens, or whose row has no wash to hold back, does not', () => inChrome(async (evaluate, press, until, enter, call) => {
+  const waits = `[document.activeElement.id, document.getElementById('menu').hasAttribute('data-exact-quiet')]`, hide = `document.getElementById('menu').hidePopover()`;
+  // A row with no button style has no wash: its highlight is the browser's ring.
+  await press('opener');
+  await until(waits, ['react', false]);
+  await evaluate(`{ ${hide}; document.getElementById('react').setAttribute('data-button-style', 'plain'); }`);
+  await press('opener');
+  await until(waits, ['react', true]);
+  await evaluate(hide);
+  await until(waits, ['opener', false]);
+  await enter('opener');
+  await until(waits, ['react', false]);
+  await evaluate(hide);
+  // A click the browser makes with no pointer is a key's, as assistive technology's is: here Space's, after a
+  // script's pointer event.
+  const space = type => call('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32, ...(type === 'keyDown' ? { text: ' ' } : {}) });
+  await evaluate(`document.getElementById('opener').focus()`);
+  await space('keyDown');
+  await evaluate(`dispatchEvent(new PointerEvent('pointerdown'))`);
+  await space('keyUp');
+  await until(waits, ['react', false]);
+  await evaluate(hide);
+  await call('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+  await press('opener');
+  await until(waits, ['react', false]);
+}), 60000);
+
 check('removing an open menu restores its focusable source or prior focus, unless focus moved elsewhere', () => inChrome(async (evaluate, press, until) => {
   const focused = 'document.activeElement.id';
   for (const source of ['opener', null, 'plain']) {
@@ -212,6 +239,30 @@ check('a popover closes when the control that opened it leaves the screen: hidde
   await until('open()', ['menu']);
   await evaluate(`document.getElementById('opener').remove()`);
   await until('open()', []);
+}), 60000);
+
+check('with no navigation root a move to another page closes the popovers a light dismiss would', () => inChrome(async (evaluate, press, until) => {
+  // The page is the history entry's path, which a runtime's router ops move (navigation.js `apply`).
+  await evaluate(`import('/navigation.js').then(({ navigation }) => {
+    navigation.connect(document.body, () => false, () => {});
+    window.move = (top, url) => navigation.apply({ top, url, removed: [], visits: [[top, url]] });
+    move(1, '/');
+  })`);
+  const frames = () => evaluate('new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)))');
+  const both = async () => { await press('opener'); await evaluate(`document.getElementById('manual').showPopover()`); await until('open()', ['menu', 'manual']); };
+  await both();
+  await evaluate(`move(1, '/?q=a')`);
+  await frames();
+  expect(await evaluate('open()')).toEqual(['menu', 'manual']);
+  await evaluate(`move(2, '/other')`);
+  await until('open()', ['manual']);
+  // Under a navigation root the route is the screen, and the menu's opener is still shown.
+  await evaluate(`document.body.appendChild(document.createElement('main')).setAttribute('navigationBack', 'back')`);
+  await press('opener');
+  await until('open()', ['menu', 'manual']);
+  await evaluate(`move(3, '/')`);
+  await frames();
+  expect(await evaluate('open()')).toEqual(['menu', 'manual']);
 }), 60000);
 
 check('one sweep looks at the open popovers each frame, however often one reopens', () => inChrome(async (evaluate, press, until) => {

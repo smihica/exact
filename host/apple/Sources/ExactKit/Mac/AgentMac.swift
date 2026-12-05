@@ -274,8 +274,8 @@ extension Agent {
             if let sv = v.scroll {
                 n["scrollGeometry"] = Self.scrollGeometry(sv)
                 let o = sv.contentView.bounds.origin
-                n["sx"] = Agent.r2(o.x)
-                n["sy"] = Agent.r2(o.y)
+                n["sx"] = Agent.r2(o.x - sv.contentShift.x)
+                n["sy"] = Agent.r2(o.y - sv.contentShift.y)
                 n.merge(Agent.range(of: sv)) { _, new in new }
                 if sv.zoom != nil { n.merge(Agent.zoomed(v, sv)) { _, new in new } }
                 // How far past its own ends this scroller currently sits.
@@ -323,6 +323,7 @@ extension Agent {
         guard let d = session.agent("{\"op\":\"node\",\"id\":\(id),\"plan\":\(includePlan)}").data(using: .utf8),
               var node = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return ["error": "node #\(id): unreadable"] }
         if let e = node["error"] { return ["error": e] }
+        node = editorValued(node)
         // A live node with no view of its own (a native button's face draws
         // its svg): the runner's rows, and that nothing was mounted for it.
         guard let v = presenter.textHost(UInt32(id)) else { return Self.unmounted(node, into: reply, now: session.now()) }
@@ -360,7 +361,7 @@ extension Agent {
         var above = host.superview
         while let s = above {
             if let n = s as? NodeView {
-                if let sv = n.scroll { let o = sv.contentView.bounds.origin; chain.append(["id": Int(n.id), "sx": Agent.r2(o.x), "sy": Agent.r2(o.y)].merging(Agent.range(of: sv)) { a, _ in a }) }
+                if let sv = n.scroll { let o = sv.contentView.bounds.origin; chain.append(["id": Int(n.id), "sx": Agent.r2(o.x - sv.contentShift.x), "sy": Agent.r2(o.y - sv.contentShift.y)].merging(Agent.range(of: sv)) { a, _ in a }) }
                 if n.clipsToBounds || n.clipBox != nil { clippers.append((n, "overflow")) }
                 if n.clipPath != nil { clippers.append((n, "clip-path")) }
             }
@@ -500,6 +501,7 @@ extension Agent {
         var up: NSView? = hit, found: NodeView?
         while let u = up, u !== clip {
             if u is NSScrollView { return nil }
+            if let holder = u as? FixedHolder, FixedOverlay.of(presenter).covers(clip, via: holder) { up = clip; break }
             if let n = u as? NodeView {
                 if n.props["popover"] != nil { return nil }
                 if found == nil, ["sticky", "fixed"].contains(n.layoutPosition) { found = n }
@@ -582,12 +584,24 @@ extension Agent {
             contactTracksNative = contactButton != nil
             contactWindow = win
             contact = p
+            #if EXACT_INSPECT
+            // A native button tracks its own contact, and AppKit leaves it out of the region.
+            contactMovesWindow = button == nil && TitleBarAreaMac.windowServerMoves(win, at: toWindow(p))
+            #endif
             send(.leftMouseDown, p)
             return ["contact": Int(v.id), "phase": "down", "at": at(p), "delivery": "platform"]
         case "move":
             guard let from = contact else { return ["error": "no contact is down"] }
             let to = CGPoint(x: req["x"] as? Double ?? from.x + (req["dx"] as? Double ?? 0), y: req["y"] as? Double ?? from.y + (req["dy"] as? Double ?? 0))
             guard to.x.isFinite, to.y.isFinite else { return ["malformed": true, "error": "move needs finite coordinates"] }
+            #if EXACT_INSPECT
+            // The press ends as a person's does when the window moves under it; the contact stays down for its `up` or `cancel`.
+            if contactMovesWindow {
+                presenter.endPresses(in: contactWindow)
+                return ["refused": "window-drag",
+                        "error": "the contact went down under the window's title bar, where a person's drag moves the window and no node follows it. Put what takes a drag below the title bar"]
+            }
+            #endif
             let ms = max(0, req["ms"] as? Double ?? 0)
             if req["modifiers"] != nil { contactFlags = named }
             let steps = max(1, Int(ms / 16))
@@ -622,6 +636,7 @@ extension Agent {
             guard let p = contact else { return ["error": "no contact is down"] }
             contactClock += 1.0 / 60
             presenter.mouseLayoutPan.systemCancel()
+            presenter.endPresses(in: contactWindow) // the release below lands where the contact went down
             contactButton?.cancelHeldContact()
             // End AppKit's tracking loop outside the button's bounds.
             let release = contactTracksNative ? CGPoint(x: -10000, y: -10000) : p
@@ -661,6 +676,10 @@ extension Agent {
             return activated ? ["tapped": id, "delivery": "host-activation", "native": "NSAlert"] : ["error": "alert button #\(id) is unavailable"]
         }
         if let node = view(req), presenter.dialogs.blocks(node) { return ["error": "view \(node.id) is inert under the open modal dialog"] }
+        if req["phase"] == nil || req["phase"] as? String == "down",
+           let node = view(req), let button = presenter.toolbar.unseenButton(containing: node) {
+            return ["error": "bar item #\(button.id) is hidden by `visibility`: its bar shows no item to tap"]
+        }
         // A status item and the menu its tap opened are AppKit's (LLP 1133.025 §11).
         if !attached, req["phase"] == nil, req["wheel"] == nil, let node = view(req),
            let clicked = presenter.statusItems.agentClick(node) ?? presenter.statusItems.agentChoose(node) { return clicked }
@@ -680,7 +699,13 @@ extension Agent {
         if req["phase"] == nil, req["wheel"] == nil, req["x"] == nil, req["y"] == nil, req["at"] == nil, req["mouse"] == nil, req["auxclick"] == nil, req["clicks"] == nil,
            let id = req["id"] as? UInt32, let run = presenter.inlineText(id), let node = presenter.textHost(id) {
             guard node.window != nil, !node.inert, !(secondary ? node.formDisabled : node.disabled), !run.hidden else { return ["error": "inline node #\(id) is unavailable"] }
-            if !attached, req["hover"] as? Bool != true, !secondary, node.activateInline(id) { return ["tapped": Int(id), "delivery": "host-activation", "native": "inline-text"] }
+            if !attached, req["hover"] as? Bool != true, !secondary {
+                let point = tapPoint(req, node: node).map { p -> CGPoint in
+                    let clip = presenter.viewport.contentView
+                    return clip.convert(NSPoint(x: p.x + clip.bounds.minX, y: p.y + clip.bounds.minY), to: nil)
+                }
+                if node.activateInline(id, at: point) { return ["tapped": Int(id), "delivery": "host-activation", "native": "inline-text"] }
+            }
         }
 
         if let phase = req["phase"] as? String { return contact(phase, req) }
@@ -816,6 +841,12 @@ extension Agent {
             // A wheel is the mouse's, where it then rests (CDP's `mouseWheel` moves it there too):
             // the target's middle, or `at` in it.
             presenter.agentPointer = p
+            if req["paced"] as? Bool == true {
+                // A fling played in the app, a frame at a time (`PacedWheel`).
+                let plan = (req["plan"] as? [[Any]])?.map { $0.compactMap { ($0 as? NSNumber)?.doubleValue } }
+                guard let played = PacedWheel.play(wheel, plan: plan, at: p, in: win, view: v) else { return ["error": "no wheel event at a window point"] }
+                return ["tapped": Int(v.id), "wheel": wheel, "paced": true, "events": played.events, "ms": played.ms, "postedBefore": PacedWheel.posted, "ticksBefore": PacedWheel.ticks, "at": at, "delivery": "synthetic", "inputPath": "NSApplication.postEvent"]
+            }
             let gesture = req["gesture"] as? Bool == true
             let halfX: Double = wheel[0] / 2
             let halfY: Double = wheel[1] / 2
@@ -833,14 +864,11 @@ extension Agent {
             // constructor for them; a gesture CGEvent carries the zoom fields.
             guard Agent.privateEvents else { return Agent.developmentOnly("tap pinch") }
             guard scale.isFinite, scale > 0 else { return ["malformed": true, "error": "pinch: expected a positive finite scale"] }
-            let point = (req["at"] as? [Double]).map { v.convert(CGPoint(x: $0[0], y: $0[1]), to: nil) } ?? p
-            let screen = win.convertPoint(toScreen: point)
-            let target = win.contentView?.hitTest(point) ?? v
-            let place = CGPoint(x: screen.x, y: (NSScreen.screens.first?.frame.height ?? 0) - screen.y)
+            let target = win.contentView?.hitTest(p) ?? v
             var previous = 1.0
             for step in 0...9 {
                 let factor = step == 0 || step == 9 ? previous : 1 + (scale - 1) * Double(step) / 8
-                guard let e = Agent.magnifyEvent(at: place, delta: factor / previous - 1, phase: step == 0 ? 1 : step == 9 ? 4 : 2) else { return ["error": "no magnify event"] }
+                guard let e = Agent.magnifyEvent(at: p, in: win, delta: factor / previous - 1, phase: step == 0 ? 1 : step == 9 ? 4 : 2) else { return ["error": "no magnify event"] }
                 target.magnify(with: e)
                 previous = factor
             }
@@ -958,7 +986,7 @@ extension Agent {
         if presenter.alerts.presented != nil {
             // A prompt's field is the alert's own (`AlertHost.prompt`), typed as a person types it.
             if req["key"] == nil, let v = view(req), let value = presenter.alerts.type(v, req["text"] as? String ?? "") {
-                return ["typed": Int(v.id), "value": value, "delivery": "host-activation", "native": "NSAlert"]
+                return ["typed": Int(v.id), "value": Agent.shownValue(value, of: v), "delivery": "host-activation", "native": "NSAlert"]
             }
             guard let key = req["key"] as? String else { return ["error": "an alert is up: only a key or its prompt's field reaches it"] }
             let typed = req["id"] ?? NSNull()
@@ -979,7 +1007,7 @@ extension Agent {
         // @ref LLP 1038 D11 — type on the root delivers a location.
         if v.props["navigationBack"] != nil, req["key"] == nil {
             let location = session.typedLocation(req["text"] as? String ?? "")
-            return session.navigate(location) ? ["typed": Int(v.id), "value": location, "delivery": "recognized"] : ["error": "navigate refused"]
+            return session.navigate(location, external: true) ? ["typed": Int(v.id), "value": location, "delivery": "recognized"] : ["error": "navigate refused"]
         }
         if v.kind == "iframe" { return session.webviews.type(v, request: req) }
         if let chord = req["key"] as? String {
@@ -1079,6 +1107,14 @@ extension Agent {
             guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: t, windowNumber: win.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: repeats, keyCode: code),
                   let up = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: upModifiers, timestamp: t, windowNumber: win.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)
             else { return ["error": "no key event"] }
+            // A lone modifier is AppKit's flagsChanged event, not a keyDown.
+            // Agent delivery bypasses NSApplication's local monitor, so build
+            // the same edge explicitly and route it to the target window once
+            // the session handlers have had their chance to prevent it.
+            let sideBit = device.flatMap { KeyCodes.sides[$0.code]?.0 } ?? 0
+            let modifierDownFlags = NSEvent.ModifierFlags(rawValue: modifiers.rawValue | sideBit)
+            let modifierDown = lone ? NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: modifierDownFlags, timestamp: t, windowNumber: win.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code) : nil
+            let modifierUp = lone ? NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: upModifiers, timestamp: t, windowNumber: win.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code) : nil
             // The release's `keyup` handlers at the focus then, as the
             // monitor's route hears a keyboard's (`Presenter.keyUp`).
             // A chord's modifiers are their own keys around it (Charlie, 2026-10-07;
@@ -1092,8 +1128,9 @@ extension Agent {
                       let u = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: flagsOf(i > 0 ? presses[i - 1].held : ""), timestamp: t, windowNumber: win.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(mac)) else { return nil }
                 return (d, u)
             }
+            let upEvent = (lone ? modifierUp : nil) ?? up
             let heardUp: () -> Void = { [weak presenter, weak win] in
-                presenter?.keyUp(up, in: win)
+                presenter?.keyUp(upEvent, in: win)
                 for m in modifierKeys.reversed() { presenter?.keyUp(m.up, in: win) }
             }
             // A down a command took still comes up through the handlers.
@@ -1110,8 +1147,20 @@ extension Agent {
             // `key` handlers (a prevented key goes no further), then the menus'
             // and dialogs' defaults.
             // Each modifier's own keydown first (a held key's repeat finds them down).
-            if phase != "up", !repeats { for m in modifierKeys { _ = presenter.routeKey(m.down, focused: true, in: win) } }
-            if phase != "up", presenter.routeKey(down, focused: true, in: win) {
+            if phase != "up", !repeats {
+                for m in modifierKeys { _ = presenter.routeKey(m.down, focused: true, in: win) }
+            }
+            // Repeated lone modifiers keep the existing keyDown route; first edges
+            // use flagsChanged so canvases observe the physical side.
+            var downTaken = false
+            if phase != "up" {
+                if lone, !repeats, let modifierDown {
+                    downTaken = presenter.routeKey(modifierDown, focused: true, in: win)
+                } else {
+                    downTaken = presenter.routeKey(down, focused: true, in: win)
+                }
+            }
+            if downTaken {
                 if phase != "down" { heardUp(); _ = presenter.menus.key(up) }
                 if phase == "down", let release = req["releaseKey"] as? String {
                     // A host command consumed the down; its up belongs to no module instance.
@@ -1148,17 +1197,24 @@ extension Agent {
                 return ["typed": Int(v.id), "key": chord, "delivery": "platform"]
             }
             // A chord holding ⌘ or ⌃ asks the window and then the menu bar, as AppKit does.
-            if phase != "up", !modifiers.isDisjoint(with: [.command, .control]), v.performKeyEquivalent(with: down) || NSApp.mainMenu?.performKeyEquivalent(with: down) == true {
+            if phase != "up", !lone, !modifiers.isDisjoint(with: [.command, .control]), v.performKeyEquivalent(with: down) || NSApp.mainMenu?.performKeyEquivalent(with: down) == true {
                 releaseHeard()
                 return ["typed": Int(v.id), "key": chord]
             }
-            if phase != "up", !lone { win.sendEvent(down) }
-            if phase != "down" { heardUp() }
-            if phase != "down", !lone { win.sendEvent(up) }
+            if phase != "up" {
+                if lone { if !repeats, let modifierDown { win.sendEvent(modifierDown) } }
+                else { win.sendEvent(down) }
+            }
+            if phase != "down" {
+                heardUp()
+                if lone, let modifierUp { win.sendEvent(modifierUp) }
+                else if !lone { win.sendEvent(up) }
+            }
             if phase == "down", let token = req["releaseKey"] as? String {
-                keyReleases[token] = { [weak v] in
+                keyReleases[token] = { [weak win, weak v] in
                     heardUp()
-                    v?.keyUp(with: up)
+                    if lone, let modifierUp { win?.sendEvent(modifierUp) }
+                    else if !lone { v?.keyUp(with: up) }
                     return ["typed": Int(v?.id ?? 0), "phase": "up", "delivery": "platform"]
                 }
             }
@@ -1252,7 +1308,8 @@ extension Agent {
         presenter.canvas2d.waitForReplays()
         guard let path = req["path"] as? String else { return ["malformed": true, "error": "screenshot needs a path"] }
         if req["window"] as? String == "pictureinpicture" { return MediaLink.pictureShot?(self, path, (req["id"] as? NSNumber)?.uint32Value) ?? ["error": "picture in picture is not linked"] } // LLP 1042 §9.1
-        let v = presenter.navigation.stackSplit.agentRoot
+        let split = presenter.navigation.stackSplit
+        let v = split.agentRoot
         if req["window"] as? Bool == true {
             // The window server's picture of this window, with canvas pixels
             // supplied by their readbacks below. A process may read
@@ -1298,8 +1355,8 @@ extension Agent {
         } else {
             picture = Capture.withGuests(of: [session]) { Capture.picture(of: v, flipped: v.isFlipped) }
         }
-        let area = presenter.navigation.stackSplit.agentCaptureArea
-        if presenter.navigation.stackSplit.active || presenter.navigation.stackSplit.hasInspector, let full = picture, let image = full.cgImage {
+        let area = split.agentCaptureArea
+        if split.agentSpansWindow, let full = picture, let image = full.cgImage {
             let scale = CGFloat(full.pixelsWide) / v.bounds.width
             picture = image.cropping(to: area.applying(CGAffineTransform(scaleX: scale, y: scale))).map(NSBitmapImageRep.init(cgImage:))
             picture?.size = area.size
@@ -1314,7 +1371,23 @@ extension Agent {
         if let captureNote { r["note"] = captureNote }
         // This is the viewport's own drawing: a dialog's sheet and AppKit's popover are other windows (LLP 1115.002 D7).
         let apart = presenter.sheets(on: v.window).map { String(describing: Swift.type(of: $0)) } + presenter.menus.windowed.map { _ in "NSPopover" }
-        if !apart.isEmpty { r["notShown"] = ["windows": apart, "see": "screenshot <png> window"] as [String: Any] }
+        var notShown: [String: Any] = [:]
+        if !apart.isEmpty { notShown["windows"] = apart }
+        // And what lies left of the page's edge, where the picture starts: the part of a full-screen route's
+        // cover over the sidebar, a sidebar's footer.
+        var leftClipped: CGFloat = 0
+        if area.minX > 0 {
+            let left = v.bounds.minX + area.minX
+            for pane in split.liftedPanes where !pane.isHiddenOrHasHiddenAncestor && pane.isDescendant(of: v) {
+                let rect = v.convert(pane.bounds, from: pane)
+                leftClipped = max(leftClipped, min(left, rect.maxX) - rect.minX)
+            }
+        }
+        if leftClipped > 0 { notShown["leftClippedPoints"] = Agent.r2(leftClipped) }
+        if !notShown.isEmpty {
+            notShown["see"] = "screenshot <png> window"
+            r["notShown"] = notShown
+        }
         return r
     }
 

@@ -89,7 +89,15 @@ internal class Structure {
         words[size++] = v
     }
 
-    private fun copy(b: IntBuffer, from: Int, to: Int) { for (k in from until to) put(b.get(k)) }
+    private fun copy(b: IntBuffer, from: Int, to: Int) {
+        // An op that runs past the stream reads nothing beyond it, as `b.get` would refuse.
+        if (from < 0 || from > to || to > b.limit()) throw IndexOutOfBoundsException("words $from until $to of ${b.limit()}")
+        if (!b.hasArray()) { for (k in from until to) put(b.get(k)); return }
+        val n = to - from
+        if (size + n > words.size) words = words.copyOf(maxOf(words.size * 2, size + n))
+        System.arraycopy(b.array(), b.arrayOffset() + from, words, size, n)
+        size += n
+    }
 
     private fun skipPath(b: IntBuffer, at: Int): Int {
         var i = at + 1
@@ -104,7 +112,7 @@ internal class Structure {
         13 -> skipPath(b, i + 6); 14 -> i + 18; 15 -> i + 6 + b.get(i + 5); 16 -> i + 1; 17 -> i + 4; 18 -> i + 2
         19 -> i + 26; 20 -> i + 2; 21 -> i + 1; 23 -> i + 2; 24, 30, 31 -> i + 3 + b.get(i + 2); 25 -> i + 3 + b.get(i + 2); 43 -> i + 2 + b.get(i + 1); 44 -> i + 2
         26 -> i + 3 + (b.get(i + 2) + 3) / 4; 27 -> i + 14; 42 -> i + 14 + 2 * b.get(i + 1); 28 -> i + 16 + (b.get(i + 15) + 3) / 4; 29 -> i + 2
-        32 -> i + 2; 33 -> i + 3; 40 -> i + 27; 41 -> fontAxesEnd(b, i)
+        32 -> i + 2; 33 -> i + 3; 34 -> i + 10; 40 -> i + 27; 41 -> fontAxesEnd(b, i)
         45 -> i + 2 + b.get(i + 1)
         46 -> i + 1
         47, 49 -> i + 2
@@ -119,12 +127,14 @@ internal class Structure {
     /** The RESTORE that closes the group whose content starts at [from], or -1. */
     fun layerEnd(b: IntBuffer, from: Int, n: Int): Int {
         var depth = 0
+        var groups = 0
         var i = from
         while (i < n) {
             when (b.get(i)) {
-                4, 5, 7, 45, 46 -> depth++
-                6 -> { if (depth == 0) return i; depth-- }
-                20, 21 -> return -1
+                4, 5, 7, 45, 46 -> if (groups == 0) depth++
+                6 -> if (groups == 0) { if (depth == 0) return i; depth-- }
+                20 -> groups++
+                21 -> { if (groups == 0) return -1; groups-- }
             }
             i = end(b, i)
         }
@@ -180,7 +190,7 @@ internal class Structure {
             val outer = top?.outer ?: 0
             when (op) {
                 // Definitions: the reader's kept things, not this drawing.
-                10, 11, 12, 15, 18, 24, 26, 30, 31, 32, 33, 41 -> {}
+                10, 11, 12, 15, 18, 24, 26, 30, 31, 32, 33, 34, 41 -> {}
                 17, 55 -> {
                     val id = b.get(i + 1)
                     put(op)
@@ -235,4 +245,30 @@ internal class Structure {
         }
         return pageChanged
     }
+}
+
+
+/** The predecessor of a queued row keeps its drawing and hosted children until the last replacement is ready. */
+internal class RowRetirement {
+    val pending = HashMap<Int, Int?>()
+    private val kept = HashSet<Int>()
+    private val queued = ArrayList<Int>()
+
+    fun predecessor(id: Int): Int? =
+        if (pending.containsKey(id)) pending[id] else id.takeUnless { it == 0 }
+
+    fun keepIfDrawn(id: Int): Boolean {
+        if (!pending.containsValue(id)) return false
+        kept.add(id)
+        return true
+    }
+
+    fun queue(id: Int) { queued.add(id) }
+
+    fun releasePrevious(id: Int?) {
+        if (id != null && !pending.containsValue(id) && kept.remove(id)) queue(id)
+    }
+
+    /** The preceding stream's drawing can be replayed until the next stream arrives. */
+    fun takeQueued(): MutableList<Int> = ArrayList(queued).also { queued.clear() }
 }

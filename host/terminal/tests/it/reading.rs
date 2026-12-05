@@ -269,6 +269,49 @@ fn a_click_on_an_inline_run_presses_it_or_follows_its_link() {
     assert!(host.outbound.is_empty() && vt.text(false).contains("n 1"));
 }
 
+/// A link run with no `press` of its own takes its click: it is followed and
+/// the `press` above its paragraph hears none, where a click beside it
+/// presses that box.
+#[test]
+fn a_click_on_a_link_run_in_a_pressed_box_follows_it_and_presses_nothing() {
+    let src = RUNS.replace("    column\n", "    column press=hit\n");
+    let plan = contract::compile(&src).expect("compiles");
+    let mut host = Host::boot(plan, (), Mode::Fullscreen, 40, 4).expect("boots");
+    let mut vt = Vt::new(&mut host);
+    vt.render(&mut host);
+    let (x, y) = at(&vt, "the web");
+    host.click(x + 4, y);
+    vt.render(&mut host);
+    assert_eq!(host.outbound, vec!["https://example.com/a".to_string()]);
+    assert!(vt.text(false).contains("n 0"), "{}", vt.text(false));
+    let (x, y) = at(&vt, " or ");
+    host.click(x + 1, y);
+    vt.render(&mut host);
+    assert!(vt.text(false).contains("n 1"), "{}", vt.text(false));
+}
+
+/// A `display: none` run makes no run: the run after it paints as itself
+/// and follows its own link.
+#[test]
+fn a_hidden_run_lends_the_next_run_nothing() {
+    let src = r#"component App
+  view
+    column
+      text
+        text "go "
+        text "gone " href="https://example.com/hidden" display="none"
+        text "out" href="https://example.com/b"
+"#;
+    let plan = contract::compile(src).expect("compiles");
+    let mut host = Host::boot(plan, (), Mode::Fullscreen, 40, 4).expect("boots");
+    let mut vt = Vt::new(&mut host);
+    vt.render(&mut host);
+    assert!(vt.text(false).contains("go out"), "{}", vt.text(false));
+    let (x, y) = at(&vt, "out");
+    host.click(x + 1, y);
+    assert_eq!(host.outbound, vec!["https://example.com/b".to_string()]);
+}
+
 #[test]
 fn a_link_to_a_route_navigates() {
     let src = r##"routes nav

@@ -1,12 +1,17 @@
 //! One native primary contact; property-specific policy stays in its helper.
 use super::*;
 mod candidate;
+pub(super) mod crossing;
+#[cfg(test)]
+#[path = "contact/crossing_tests.rs"]
+mod crossing_tests;
 mod hold;
 mod mouse;
 mod pinch;
 mod time;
 use crate::host::press::Edge;
 pub(super) use candidate::Candidate;
+use crossing::Crossing;
 use exact_kernel::{NodeKey, TransformDragBinding};
 use exact_motion::{HoldEnd, HoldStart, Value, VelocityTracker};
 pub(super) use hold::Hold;
@@ -381,7 +386,7 @@ impl<D: DataSource> Presenter<D> {
                     let Some(n) = kernel.node(id).filter(|n| n.parent.is_some()) else {
                         break;
                     };
-                    if n.layout_position() == exact_kernel::PositionType::Absolute {
+                    if n.layout_position().is_out_of_flow() {
                         if self.is_inside(button, id) {
                             return true;
                         }
@@ -427,6 +432,7 @@ impl<D: DataSource> Presenter<D> {
         // A finger of an earlier touch whose up never came.
         #[cfg(any(target_os = "android", test))]
         self.cancel_fingers(now_ms);
+        super::pointer::cancel_all(self, now_ms);
         self.touched();
         if self.stage_down(x, y, now_ms, event_ms) {
             return Ok(true);
@@ -437,7 +443,7 @@ impl<D: DataSource> Presenter<D> {
         // A hatch observes after this dispatch, and claims nothing
         // (LLP 1075.003.000.001 §2.2.2); so for a move, an up and a cancel.
         // Under an open surface of the top layer the page takes no touch.
-        if self.alert_pointer(x, y, now_ms) || self.top_takes_pointer(now_ms) {
+        if self.top_takes_pointer(now_ms) || self.alert_pointer(x, y, now_ms) {
             return Ok(false);
         }
         let mark = self.hatch_pointer_mark(crate::hatches::Phase::Down, x, y);
@@ -682,9 +688,7 @@ impl<D: DataSource> Presenter<D> {
             });
             return Ok(true);
         }
-        // A link with no `press` shows its press too (LLP 1121 D8, as amended),
-        // and is followed by the lift's hit as before.
-        let pressed = view.and_then(|view| self.press_target(view));
+        let pressed = view.and_then(|view| self.press_target(view, (x, y)));
         // `-exact-press-haptic` plays at the press, the host's own as the
         // scale and paint below are (LLP 1077 D14; LLP 1061 D7).
         if let Some(id) = pressed {
@@ -852,15 +856,12 @@ impl<D: DataSource> Presenter<D> {
             self.press_feedback(key, edge, now_ms);
             self.dirty = true;
         }
-        let (dx, dy) = (
-            x as f64 - contact.origin.0 as f64,
-            y as f64 - contact.origin.1 as f64,
-        );
-        let slop = self.slop;
-        if contact.hold.is_none()
-            && !contact.group
-            && !contact.panning
-            && dx.abs().max(dy.abs()) > slop
+        let origin = (contact.origin.0 as f64, contact.origin.1 as f64);
+        let dx = x as f64 - origin.0;
+        let crossing =
+            Crossing::of(origin, &[(x as f64, y as f64)], self.slop).map(|(_, crossing)| crossing);
+        if let Some(crossing) =
+            crossing.filter(|_| contact.hold.is_none() && !contact.group && !contact.panning)
         {
             // The first candidate whose axis rule accepts begins; the ones
             // before it fall away (LLP 1057.001 §1).
@@ -871,9 +872,9 @@ impl<D: DataSource> Presenter<D> {
                 rest.retain(takes_move);
             }
             let mut queue = contact.candidate.into_iter().chain(rest);
-            while let Some(next) = queue
-                .find(|c| c.accepts(dx, dy) && self.starts_toward(c, contact.retained.as_ref(), dx))
-            {
+            while let Some(next) = queue.find(|c| {
+                c.accepts(crossing) && self.starts_toward(c, contact.retained.as_ref(), dx)
+            }) {
                 contact.candidate = Some(next);
                 if !matches!(next, Candidate::Lift { .. }) {
                     break;
@@ -895,7 +896,7 @@ impl<D: DataSource> Presenter<D> {
             let dx = x as f64 - from.0 as f64;
             let dy = y as f64 - from.1 as f64;
             contact.position = (x, y);
-            if contact.panning || dx.abs().max(dy.abs()) > slop {
+            if contact.panning || crossing.is_some() {
                 contact.panning = true;
                 if let Some(key) = contact.feedback.take() {
                     self.press_feedback(key, Edge::Cancel, now_ms);
@@ -930,12 +931,10 @@ impl<D: DataSource> Presenter<D> {
             return moved;
         }
         if contact.hold.is_none() {
-            let dx = x as f64 - contact.origin.0 as f64;
-            let dy = y as f64 - contact.origin.1 as f64;
-            if dx.abs().max(dy.abs()) <= slop {
+            let Some(crossing) = crossing else {
                 self.contact = Some(contact);
                 return Ok(false);
-            }
+            };
             if contact.candidate.is_some() {
                 if let Some(key) = contact.feedback.take() {
                     self.press_feedback(key, Edge::Cancel, now_ms);
@@ -960,17 +959,19 @@ impl<D: DataSource> Presenter<D> {
                 };
             }
             let begin = match contact.candidate {
-                Some(Candidate::Arrange(binding)) if dy.abs() > dx.abs() => {
+                Some(Candidate::Arrange(binding)) if crossing.vertical() => {
                     self.begin_arrange(binding, now_ms)
                 }
-                Some(Candidate::Transform(binding)) => {
+                Some(Candidate::Transform(binding))
+                    if Candidate::Transform(binding).accepts(crossing) =>
+                {
                     self.begin_transform_drag(binding, now_ms, event_ms)
                 }
-                Some(Candidate::Height { handle, target }) if dy.abs() > dx.abs() => {
+                Some(Candidate::Height { handle, target }) if crossing.vertical() => {
                     self.begin_height_drag(handle, target, now_ms, event_ms)
                 }
                 Some(Candidate::Swipe(key))
-                    if dx.abs() > dy.abs()
+                    if crossing.sideways
                         && (contact.retained.is_some() || self.input_live(key)) =>
                 {
                     let ways = match &contact.retained {
@@ -1002,12 +1003,10 @@ impl<D: DataSource> Presenter<D> {
                     // except along an axis its `touch-action` keeps; which,
                     // by its first move past it, for the rest of the touch.
                     let touch = contact.touch;
-                    let kept = *contact
-                        .kept
-                        .get_or_insert_with(|| match dx.abs() > dy.abs() {
-                            true => touch.0,
-                            false => touch.1,
-                        });
+                    let kept = *contact.kept.get_or_insert(match crossing.sideways {
+                        true => touch.0,
+                        false => touch.1,
+                    });
                     if (contact.press_activates && contact.feedback.is_some())
                         || (contact.candidate.is_none()
                             && contact.retained.is_none()
@@ -1229,7 +1228,7 @@ impl<D: DataSource> Presenter<D> {
             }
         } else if !self.contact_is_direct() && contact.retained.is_none() {
             if let Some(hit) = click
-                .filter(|_| self.menu_press(x, y).is_none())
+                .filter(|_| self.menu.is_none())
                 .and_then(|key| self.host.kernel().node_by_key(key))
             {
                 let (id, key) = (hit.id, hit.key);
@@ -1256,6 +1255,9 @@ impl<D: DataSource> Presenter<D> {
         }
         if !arranged {
             self.set_collection_interaction(None);
+        }
+        if self.host.end_drag_layers() {
+            self.dirty = true;
         }
         result
     }
@@ -1310,18 +1312,21 @@ impl<D: DataSource> Presenter<D> {
                         self.focus_for_press(hit, (x, y), now_ms, self.contact_is_direct());
                     }
                     self.press_point = Some((x, y));
-                    // Read before the press, whose handler may remove it: a
-                    // link is followed after its press, as `press_at` has it.
-                    let link = self.link_at(hit, x, y);
-                    self.activate(id, now_ms);
-                    if let Some(href) = link {
-                        self.follow(hit, &href, now_ms);
+                    let link = self.link_at(hit, Some((x, y)));
+                    if self.link_listener(hit, id, link.as_ref())
+                        || link.as_ref().is_some_and(|link| link.owner == id)
+                            && self.top_invoker(id) == Some(id)
+                    {
+                        self.activate(id, now_ms);
+                    }
+                    if let Some(link) = link {
+                        self.follow_press_link(hit, link, now_ms);
                     }
                 }
             }
             Ok(false)
         } else if let Some(key) = contact.activation {
-            if self.menu_press(x, y).is_none() {
+            if self.menu.is_none() {
                 let at = self
                     .hit(x, y)
                     .and_then(|id| self.host.kernel().node(id).map(|n| n.key));
@@ -1347,7 +1352,7 @@ impl<D: DataSource> Presenter<D> {
                     if let Some(target) = &retained.press {
                         self.retained_press_target(target, now_ms);
                     }
-                } else {
+                } else if self.menu.is_none() {
                     self.press_at_after_down(x, y, now_ms, contact.focus_before_down);
                 }
             }
@@ -1397,9 +1402,34 @@ impl<D: DataSource> Presenter<D> {
         self.hatch_pointer(mark, crate::hatches::Phase::Cancel, at.0, at.1);
         result
     }
+    /// Record an intermediate historical or coalesced touch sample for pan release
+    /// velocity without dispatching a redundant `Event::Pan` commit. Returns `false`
+    /// before a pan is recognized or when a canvas, pinch, hold, group, or drag
+    /// surface wants every raw point.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn record_pan_sample(&mut self, x: f32, y: f32, at_ms: f64) -> bool {
+        if self.field_drag.is_some()
+            || self.range_drag.is_some()
+            || self.mouse_selection.anchor_held()
+            || self.stage_contact().is_some()
+        {
+            return false;
+        }
+        let Some(c) = self.contact.as_mut() else {
+            return true;
+        };
+        if !c.panning || c.canvas.is_some() || c.pinch.is_some() || c.hold.is_some() || c.group {
+            return false;
+        }
+        c.pan_velocity
+            .push(at_ms / 1000., Value::new(x as f64, y as f64));
+        true
+    }
+
     fn pointer_abandon(&mut self, now_ms: f64) -> Result<(), String> {
         #[cfg(any(target_os = "android", test))]
         self.cancel_fingers(now_ms);
+        super::pointer::cancel_all(self, now_ms);
         let contact = if self.contact.is_some() {
             self.pointer_sample(0., 0., now_ms)?;
             self.contact.take()
@@ -1441,6 +1471,9 @@ impl<D: DataSource> Presenter<D> {
                 .is_some_and(|h| matches!(h.kind, HeldKind::Arrange(_)))
         {
             self.set_collection_interaction(None);
+        }
+        if self.host.end_drag_layers() {
+            self.dirty = true;
         }
         result
     }

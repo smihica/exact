@@ -3,16 +3,18 @@ import AppKit
 import XCTest
 @testable import ExactKit
 
-/// `window-controls-overlay` (LLP 1039 D8): the page draws its own title row
-/// under the window's empty unified toolbar, and a click on a button in that
-/// row presses the button, as one below the title bar does.
+/// The page's own title row (LLP 1039 D8), under `viewport-fit="cover"` or
+/// `window-controls-overlay`'s empty unified toolbar: a click on what the page
+/// puts there presses it, as one below the title bar does.
 final class TitleRowTapMacTests: XCTestCase {
-    private final class DragWindow: NSWindow {
+    private final class DragWindow: ExactDrivenWindow {
         var drags = 0
         override func performDrag(with event: NSEvent) { drags += 1 }
     }
 
-    private static let plan: Result<Data, Error> = Result {
+    /// The app with its title row; `cover` says `viewport-fit="cover"`, which the overlay does not need.
+    private static let plans = [false: Result { try plan(cover: false) }, true: Result { try plan(cover: true) }]
+    private static func plan(cover: Bool) throws -> Data {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -21,20 +23,24 @@ final class TitleRowTapMacTests: XCTestCase {
           state top = 0
           state below = 0
           state doubles = 0
+          state painted = 0
           action pressTop
             top = top + 1
+          action pressPainted
+            painted = painted + 1
           action pressBelow
             below = below + 1
           action double
             doubles = doubles + 1
           view
-            main width="100%" height="100%" display="flex" flex-direction="column"
+            main \(cover ? #"viewport-fit="cover" "# : "")width="100%" height="100%" display="flex" flex-direction="column"
               row margin-left="env(titlebar-area-x, 0px)" height="env(titlebar-area-height, 52px)" align-items="center" justify-content="space-between"
                 button press=pressTop testId="left"
                   text `left ${top}`
                 box dblclick=double testId="listener" width=120 height=30 align-items="center" justify-content="center"
                   box testId="inside" width=40 height=20
                 box app-region="no-drag" testId="fixed" width=24 height=22
+                box app-region="no-drag" press=pressPainted testId="painted" width=40 height=20 background-color="#34a853"
                 button press=pressTop testId="right"
                   text `right ${top}`
               button press=pressBelow testId="below"
@@ -43,6 +49,7 @@ final class TitleRowTapMacTests: XCTestCase {
                 box dblclick=double testId="drag-child" width=40 height=40
                 button app-region="no-drag" press=pressBelow testId="no-drag"
                   text "Press"
+              box press=pressBelow testId="painted-below" width=40 height=20 background-color="-exact-fill"
 
         """
         try source.write(to: dir.appendingPathComponent("app.contract"), atomically: true, encoding: .utf8)
@@ -54,9 +61,10 @@ final class TitleRowTapMacTests: XCTestCase {
         return try Data(contentsOf: dir.appendingPathComponent("app.plan"))
     }
 
-    /// The window ExactMac's `coverChrome` makes for the overlay, showing
-    /// the plan; the caller closes it and destroys the session.
-    private func mount() throws -> (NSWindow, ExactSession) {
+    /// The window ExactMac's `coverChrome` makes for the overlay, or without
+    /// `overlay` for `viewport-fit="cover"` alone, showing the plan; the caller
+    /// closes it and destroys the session.
+    private func mount(overlay: Bool = true) throws -> (NSWindow, ExactSession) {
         _ = NSApplication.shared
         let session = ExactApp.shared.makeSession(label: "title-row-tap")
         let window = DragWindow(contentRect: NSRect(x: 100, y: 100, width: 900, height: 600),
@@ -65,12 +73,14 @@ final class TitleRowTapMacTests: XCTestCase {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.titlebarSeparatorStyle = .none
-        window.toolbar = NSToolbar(identifier: "title-row-tap")
-        window.toolbarStyle = .unified
+        if overlay {
+            window.toolbar = NSToolbar(identifier: "title-row-tap")
+            window.toolbarStyle = .unified
+        }
         let view = ExactView(session: session)
-        view.controlsOverlay = true
+        view.controlsOverlay = overlay
         window.contentView = view
-        XCTAssertNil(session.boot(plan: try Self.plan.get(), size: CGSize(width: 900, height: 600)).error)
+        XCTAssertNil(session.boot(plan: try XCTUnwrap(Self.plans[!overlay]).get(), size: CGSize(width: 900, height: 600)).error)
         window.orderFront(nil)
         view.layoutSubtreeIfNeeded()
         view.syncInsets()
@@ -129,6 +139,138 @@ final class TitleRowTapMacTests: XCTestCase {
         NSApp.sendEvent(try click(.leftMouseDown))
         if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(up) }
         XCTAssertEqual(slot("top"), "3", "the application's click pressed")
+    }
+
+    private func node(_ id: String, in session: ExactSession) throws -> NodeView {
+        try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == id })
+    }
+
+    private func center(_ node: NodeView) -> NSPoint {
+        node.convert(NSPoint(x: node.bounds.midX, y: node.bounds.midY), to: nil)
+    }
+
+    private func presses(_ slot: String, in session: ExactSession) throws -> Int {
+        let state = try JSONSerialization.jsonObject(with: Data(session.agent(#"{"op":"state"}"#).utf8)) as? [String: Any]
+        return try XCTUnwrap((state?["slots"] as? [String: Any])?[slot] as? Int)
+    }
+    private func paintedPresses(_ session: ExactSession) throws -> Int { try presses("painted", in: session) }
+
+    func testATapPressesAPaintedBoxUnderEitherTitleBar() throws {
+        for overlay in [false, true] {
+            let (window, session) = try mount(overlay: overlay)
+            defer { window.close(); session.destroy() }
+            let painted = try node("painted", in: session)
+            XCTAssertGreaterThan(center(painted).y, window.contentLayoutRect.maxY)
+            let reply = session.agentInstance.tap(["op": "tap", "id": Int(painted.id)])
+            XCTAssertEqual(reply["delivery"] as? String, "platform", "\(reply)")
+            XCTAssertEqual(try paintedPresses(session), 1)
+        }
+    }
+
+    private func step(_ agent: Agent, _ phase: String, _ request: [String: Any] = [:], line: UInt = #line) {
+        let reply = agent.tap(request.merging(["phase": phase]) { _, new in new })
+        XCTAssertEqual(reply["phase"] as? String, phase, "\(reply)", line: line)
+        XCTAssertNil(reply["error"], "\(reply)", line: line)
+    }
+
+    func testAHeldContactRefusesAMoveFromUnderEitherTitleBar() throws {
+        for overlay in [false, true] {
+            let (window, session) = try mount(overlay: overlay)
+            defer { window.close(); session.destroy() }
+            let painted = try node("painted", in: session)
+            let middle = center(painted)
+            // AppKit computes the moving region when it displays the window.
+            let end = Date().addingTimeInterval(2)
+            repeat {
+                window.displayIfNeeded()
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            } while !TitleBarAreaMac.windowServerMoves(window, at: middle) && Date() < end
+            guard TitleBarAreaMac.movingRegion(of: window) != nil else {
+                throw XCTSkip("AppKit keeps no record of the region that moves the window in the form read here")
+            }
+
+            XCTAssertFalse(TitleBarAreaMac.windowServerMoves(window, at: center(try node("left", in: session))), "the platform's button is a control, out of the region")
+
+            let agent = session.agentInstance
+            step(agent, "down", ["id": Int(painted.id)])
+            XCTAssertTrue(painted.pressed)
+            let refused = agent.tap(["phase": "move", "dx": 12])
+            XCTAssertEqual(refused["refused"] as? String, "window-drag", "overlay \(overlay), \(refused)")
+            XCTAssertNotNil(refused["error"])
+            XCTAssertFalse(painted.pressed)
+            step(agent, "up")
+            XCTAssertEqual(try paintedPresses(session), 0, "the release presses nothing, as after a person's drag moved the window")
+
+            let below = try node("painted-below", in: session)
+            XCTAssertLessThan(center(below).y, window.contentLayoutRect.maxY)
+            step(agent, "down", ["id": Int(below.id)])
+            step(agent, "move", ["dx": 50])
+            step(agent, "up")
+        }
+    }
+
+    func testAHeldContactPressesAtItsUpAndNothingAtItsCancel() throws {
+        for overlay in [false, true] {
+            let (window, session) = try mount(overlay: overlay)
+            defer { window.close(); session.destroy() }
+            let painted = try node("painted", in: session)
+            XCTAssertGreaterThan(center(painted).y, window.contentLayoutRect.maxY)
+            let agent = session.agentInstance
+            step(agent, "down", ["id": Int(try node("painted-below", in: session).id)])
+            step(agent, "cancel")
+            XCTAssertEqual(try presses("below", in: session), 0)
+            step(agent, "down", ["id": Int(painted.id)])
+            step(agent, "hold", ["ms": 800, "virtual": true])
+            step(agent, "up")
+            XCTAssertEqual(try paintedPresses(session), 1)
+        }
+    }
+
+    /// AppKit hears of a move the window server made in an AppKit-defined event; a move the application
+    /// makes posts the same notification under whatever event is current.
+    func testAWindowServersMoveEndsThePressBeforeItsRelease() throws {
+        enum Move { case none, application, otherWindow, windowServer }
+        // A fresh window each time keeps AppKit from pairing two title-bar releases as a double click.
+        for move in [Move.none, .application, .otherWindow, .windowServer] {
+            let (window, session) = try mount()
+            defer { window.close(); session.destroy() }
+            let painted = try node("painted", in: session)
+            let point = center(painted)
+            XCTAssertGreaterThan(point.y, window.contentLayoutRect.maxY)
+            func send(_ type: NSEvent.EventType) throws {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+                ExactAgentWindow.sendPointerEvent(event)
+            }
+            /// Makes an event of `type` for `moved` the application's current one, as taking it from the queue does.
+            func current(_ type: NSEvent.EventType, _ subtype: NSEvent.EventSubtype, for moved: NSWindow) throws {
+                let event = try XCTUnwrap(NSEvent.otherEvent(with: type, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: moved.windowNumber, context: nil,
+                    subtype: subtype.rawValue, data1: 0, data2: 0))
+                NSApp.postEvent(event, atStart: true)
+                XCTAssertNotNil(NSApp.nextEvent(matching: NSEvent.EventTypeMask(rawValue: 1 << type.rawValue), until: Date(), inMode: .default, dequeue: true))
+                XCTAssertEqual(NSApp.currentEvent.map { [$0.type.rawValue, UInt($0.subtype.rawValue), UInt($0.windowNumber)] },
+                               [type.rawValue, UInt(subtype.rawValue), UInt(moved.windowNumber)])
+            }
+            let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+            other.isReleasedWhenClosed = false
+            defer { other.close() }
+
+            try current(.applicationDefined, .applicationActivated, for: window)
+            try send(.leftMouseDown)
+            XCTAssertTrue(painted.pressed)
+            if move != .none {
+                if move != .application { try current(.appKitDefined, .windowMoved, for: move == .windowServer ? window : other) }
+                let origin = window.frame.origin
+                window.setFrameOrigin(NSPoint(x: origin.x + 30, y: origin.y))
+                XCTAssertNotEqual(window.frame.origin, origin)
+                XCTAssertEqual(painted.pressed, move != .windowServer, "\(move)")
+            }
+            try send(.leftMouseUp)
+            XCTAssertEqual(try paintedPresses(session), move == .windowServer ? 0 : 1, "\(move)")
+            try current(.applicationDefined, .applicationActivated, for: window)
+        }
     }
 
     func testADragRegionIncludesChildrenAndANoDragButtonKeepsItsPress() throws {

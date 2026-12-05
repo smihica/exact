@@ -2,6 +2,7 @@
 import Network
 import UIKit
 import XCTest
+@testable import ExactKit
 
 /// The XCTest touch runner (`host/apple/touches.swift`): taps and drags from
 /// the HID system, which reach the app through UIKit's own hit-testing and
@@ -20,6 +21,10 @@ final class TouchRunner {
         _ = try ask(["token": try XCTUnwrap(env["EXACT_TOUCH_TOKEN"]), "app": try XCTUnwrap(Bundle.main.bundleIdentifier)])
     }
 
+    /// Hangs up as the test lets the runner go, a throw included: the runner serves one connection at a time and
+    /// takes the next test's only once this one closes, which releasing an `NWConnection` does not do.
+    deinit { connection.cancel() }
+
     /// `point` in `window`'s scene as a request names it: in the scene and
     /// in the screen's fixed space, on its display.
     static func aim(_ point: CGPoint, in window: UIWindow) throws -> [String: Any] {
@@ -29,7 +34,36 @@ final class TouchRunner {
                 "display": [window.screen.bounds.width, window.screen.bounds.height]]
     }
 
-    func ask(_ request: [String: Any]) throws -> [String: Any] {
+    private final class DisplayTicks: NSObject {
+        let window: UIWindow
+        var count = 0
+
+        init(_ window: UIWindow) { self.window = window }
+
+        @objc func tick() { count = Agent.frontRefusal(window) == nil ? count + 1 : 0 }
+    }
+
+    /// Waits for two consecutive frames with `window` key in an active scene. A gesture sent as a new key
+    /// window was shown missed it 16 times in 30, and none in 30 after the two frames (iPhone 17 simulator, iOS 26.5).
+    func waitForWindow(_ window: UIWindow) {
+        let ticks = DisplayTicks(window)
+        let link = CADisplayLink(target: ticks, selector: #selector(DisplayTicks.tick))
+        link.add(to: .main, forMode: .common)
+        defer { link.invalidate() }
+        test.waitFor("the touch window is ready", facts: {
+            "\(ticks.count) consecutive ready frames, \(Agent.frontRefusal(window) ?? "window is key in an active scene")"
+        }) {
+            ticks.count >= 2
+        }
+    }
+
+    func ask(_ request: [String: Any]) throws -> [String: Any] { try begin(request)() }
+
+    /// Sends `request` and returns what waits for its answer: a test acts while the gesture plays, the main run loop
+    /// turning as it waits for what it acts on.
+    func begin(_ request: [String: Any]) throws -> () throws -> [String: Any] {
+        // The reads hold the connection, not the runner, so a runner let go mid-read still hangs up
+        let connection = connection
         var reply: [String: Any]?, failure: Error?, bytes = Data()
         var data = try JSONSerialization.data(withJSONObject: request)
         data.append(10)
@@ -46,11 +80,14 @@ final class TouchRunner {
             }
         }
         receive()
-        test.waitFor("XCTest answers \(request["op"] ?? "hello")", cap: 150) { reply != nil || failure != nil }
-        if let failure { throw failure }
-        let result = try XCTUnwrap(reply)
-        XCTAssertNil(result["error"], "\(result)")
-        return result
+        // The wait holds the runner, so the session lasts until its answer
+        return { [self] in
+            test.waitFor("XCTest answers \(request["op"] ?? "hello")", cap: 150) { reply != nil || failure != nil }
+            if let failure { throw failure }
+            let result = try XCTUnwrap(reply)
+            XCTAssertNil(result["error"], "\(result)")
+            return result
+        }
     }
 }
 #endif

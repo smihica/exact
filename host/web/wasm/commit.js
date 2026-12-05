@@ -1,10 +1,11 @@
 import { AGENT_ADMITTED, views, retiredViews, presence, host, followedScrolls, motion, loadAfterPaint, root, agentMode, log, t0, readOut, writeIn, loadLiveTime, lists, arrange, pieces, loadGpuIfNeeded, afterNativePaint, deferFulfill, holds, agentKeepsStore, pendingStore, moduleReady, safelyFulfill, encoder, track, byTicket, forgettable, surfaceGranted, HOST_WORK_BASE64, loadPageNative, localAssetURL, controllers, pageFile, heldAsks, httpHelpers, now, postSurface, ask, picker, inflight, documentsGlue, frameNav, followScroll, messageFrames, messageViews, dropSurface, register, seek, settleFollow, pendingScrolls, rememberScroll, ownFollowed, releaseFollowed, collections, focusAutofocus, markScrollDocument, letGo, holdWake, holdOrientation, clocks } from "../glue.js";
 import { prepareContexts, positionContexts } from "./context.js";
-import { carry, pageTitle, navigation, noteFit, syncListItemRoles, listItem, settleValue, afterPaint, createGrantSet, rawGrantText, grantError, grantWords, scopedGrantSet, refusal, appRootFontSize, liveById, navigableURL, sheetLeaves, modalCommand, popoverCommand, runFocusCommands, inertAncestor, refitTexts, noteSymbolEffect, playSymbolEffects } from "../navigation.js";
+import { carry, pageTitle, pageSaid, navigation, noteFit, syncListItemRoles, listItem, settleValue, afterPaint, createGrantSet, rawGrantText, grantError, grantWords, scopedGrantSet, refusal, appRootFontSize, liveById, navigableURL, sheetLeaves, modalCommand, popoverCommand, runFocusCommands, inertAncestor, refitTexts, noteSymbolEffect, playSymbolEffects } from "../navigation.js";
 import { applyProps, nativeCreate, listView, appSource, syncMedia, forgetList, syncViewportFit, refreshSymbols, syncLists } from "./views.js";
-import { attach } from "./input.js";
+import { attach, rootStop } from "./input.js";
 import { flowBatch } from "./flow.js";
 import { loadOnce } from '../load-once.js';
+import { adoptVirtualRowPosition, syncVirtualRow, virtualRowFor, virtualRowRoleAttr } from "../navigation.js";
 
 // The page's storage service for a Rust source's requests, made at the first one, for this incarnation's requests.
 async function storageService(requestIncarnation) {
@@ -62,7 +63,7 @@ function move(parent, child, ref) {
 }
 /** Before the batch's exit ghosts, destroys and lists, each mover whose shown parent changed waits in the holder,
  * where one shown nowhere stays; `later` takes the ones this batch has yet to make. */
-function holdMovers(op, later) {
+function holdMovers(op, later, rowChanged) {
   for (const [id, parent] of op.movers) {
     const el = views.get(id);
     if (!el) {
@@ -70,6 +71,7 @@ function holdMovers(op, later) {
         later.push(id);
       }
     } else if (el.parentNode !== holder && el.parentNode !== (parent === null ? portalHolder() : views.get(parent))) {
+      rowChanged?.(el.parentElement);
       move(portalHolder(), el, null);
     }
   }
@@ -87,6 +89,8 @@ function settleMovers(later) {
   }
   refocus = null;
 }
+// The batch's `head` op, and the title and address the document's head tags last followed.
+let headOp = null, headTitle, headAddress;
 // `apply` and its `children` case name the portal functions above only on a batch with movers: the page's tests run
 // them alone.
 function apply(batch) {
@@ -94,16 +98,27 @@ function apply(batch) {
   // Hidden movers this batch makes: to the holder once it has made them.
   const hiddenLater = [];
   let holding = false;
+  let virtualRows;
+  const rowChanged = (el) => {
+    if (!el || (!lists.size && !el.$listPosition)) return;
+    const wrapper = virtualRowFor(el);
+    if (wrapper) (virtualRows ??= new Set()).add(wrapper);
+  };
   // Retire before teardown blur. Keep removed descendants attached to their removed parent for the outgoing focusout; presence reads leaving boxes before any op (LLP 1063).
   for (const op of batch.ops ?? []) {
     if (op.op === "hold") {
       holding = true;
-      holdMovers(op, hiddenLater);
+      holdMovers(op, hiddenLater, rowChanged);
     }
     if (op.op === "destroy") {
       const el = views.get(op.id);
       if (el) {
         retiredViews.add(el);
+        if (el.exactDrags || el.exactEarlyDrags || el.exactDrop) {
+          el.exactRetired = true;
+          if (globalThis.exact.documents?.retireDrags) globalThis.exact.documents.retireDrags(el);
+          else globalThis[Symbol.for("exact.retireEarlyDrag")]?.(el);
+        }
         el.exactUnload?.abort();
         el.exactSelection?.();
         el.exactAppFrame?.dispose();
@@ -157,16 +172,18 @@ function apply(batch) {
           root.style.setProperty("--exact-large-title-size", `${op.size}px`);
           break;
         // LLP 1055 D7: the page's @keyframes; LLP 1121 D8: a view's state looks (src/host/looks.rs); LLP 1095 D4: the theme's :root rule
-        case "language":
-          if (op.lang) {
-            document.documentElement.lang = op.lang;
-          }
-          document.documentElement.dir = op.dir;
+        // A plan with no strings table emits its manifest's `lang` (default `"en"`) and `"ltr"` (LLP 1069.000 D2,
+        // LLP 1115.000 D4.6). A rendered page already carries both attributes (host/render/src/page.rs), and assigning
+        // an equal value is still a DOM write.
+        case "language": {
+          const html = document.documentElement;
+          if (op.lang && html.lang !== op.lang) html.lang = op.lang;
+          if (html.dir !== op.dir) html.dir = op.dir;
           break;
-        // a plan with no strings table names no language: the page keeps the manifest's (LLP 1115.000 D4.6) // a plan with no strings table names no language: the page keeps the manifest's (LLP 1115.000 D4.6)
+        }
         case "head":
           pageTitle(op.title ?? null);
-          (loadOnce(host, "headGlue", () => loadAfterPaint("./document-glue.js", "documentHead"))).then((head) => head(op));
+          headOp = op;
           break;
         // the title at once: the head's, else the route's (LLP 1115.000 D4.1)
         case "router":
@@ -182,6 +199,7 @@ function apply(batch) {
           // Canvas overlays use a div; data-surface is the host-owned drawing leaf.
           const adopted = host.page?.adopting?.get(op.id);
           const el = adopted ?? (op.ns ? document.createElementNS(op.ns, op.tag) : document.createElement(op.tag === "canvas" ? "div" : op.tag));
+          if (adopted) adoptVirtualRowPosition(el);
           // an adopted document's element (LLP 1048.000 D6); SVG in its namespace (LLP 1055 D4)
           if (op.tag === "canvas" && el.firstElementChild?.dataset.surface === undefined) {
             const surface = document.createElement("canvas");
@@ -191,7 +209,7 @@ function apply(batch) {
           }
           applyProps(el, op.props, [], !!adopted);
           const css = op.css + (el.hasAttribute("data-action") ? ";touch-action:none" : "");
-          // An adopted element may hold the executor's declarations already, which the write carries (inputs.js)
+          // An adopted element may hold the glue's owned declarations already, which the write carries (inputs.js)
           if ((el.getAttribute("style") ?? "") !== css) {
             el.style.cssText = adopted ? carry(el, css) : css;
           }
@@ -201,23 +219,32 @@ function apply(batch) {
             loadLiveTime(el);
           }
           // an adopted element's is already there; a fitted text's scale follows each batch (LLP 1116.001 D1.4)
+          el.exactIncarnation = host.incarnation;
           attach(el, op.id, op.handlers);
           views.set(op.id, el);
           if (op.tag.includes("-") && !op.ns && !el.exactNative) {
             nativeCreate(el, op.id);
           }
           listView(el, op.id, collectionOp?.items.some((item) => item.view === op.id));
+          if (el.$listPosition) rowChanged(el);
           break;
         }
         case "props": {
           const el = viewFor("props", op.id);
           if (el) {
             applyProps(el, op.set, op.clear);
-            if (op.set?.role !== undefined || op.clear?.includes("role")) {
-              syncListItemRoles(el);
-            } else if ((op.set?.popover !== undefined || op.clear?.includes("popover")) && el.parentElement?.hasAttribute("data-exact-list-item")) {
-              listItem(el);
+            const roleChanged = op.set?.role !== undefined || op.clear?.includes("role");
+            const popoverChanged = op.set?.popover !== undefined || op.clear?.includes("popover");
+            const hrefChanged = op.set?.href !== undefined || op.clear?.includes("href");
+            if (roleChanged) syncListItemRoles(el);
+            else if (popoverChanged && el.parentElement?.hasAttribute("data-exact-list-item")) listItem(el);
+            if (roleChanged || popoverChanged || hrefChanged) {
+              for (const list of lists.keys()) if (list === el || el.contains(list)) {
+                for (const child of list.children) if (child.$listPosition) rowChanged(child);
+              }
             }
+            if (el.$listPosition || (lists.size && ((op.set && Object.keys(op.set).some(virtualRowRoleAttr))
+                || op.clear?.some(virtualRowRoleAttr)))) rowChanged(el);
             if (el.hasAttribute("data-time-reservation") || el.exactLiveTime) {
               loadLiveTime(el);
             }
@@ -270,6 +297,12 @@ function apply(batch) {
               cursor = skip(cursor.nextElementSibling);
               continue;
             }
+            if (child.$listPosition && child.parentElement !== el) rowChanged(child);
+            if (lists.size && child.parentElement !== el) {
+              for (const list of lists.keys()) if (list === child || child.contains(list)) {
+                for (const row of list.children) if (row.$listPosition) rowChanged(row);
+              }
+            }
             if (child.parentElement?.hasAttribute("data-exact-portals")) {
               move(el, child, cursor);
             } else {
@@ -282,6 +315,7 @@ function apply(batch) {
             cursor = next;
           }
           settleValue(el);
+          rowChanged(el);
           // a select shows its committed value among its new options
           break;
         }
@@ -590,7 +624,7 @@ function apply(batch) {
           // `light`/`dark` are the property's own values.
           if (op.name === "setScheme") {
             const s = String(op.args[0] ?? "");
-            const apply = () => { document.documentElement.style.colorScheme = s === "system" ? "" : s; };
+            const apply = () => { document.documentElement.style.colorScheme = s === "system" ? "" : s; globalThis.exact?.syncThemeColor?.(); };
             const x = globalThis.exact;
             (x.asked ??= {}).scheme = { value: s, apply };
             const deferred = host.restoringScheme && op.source == null && AGENT_ADMITTED && self !== parent && /^exact-copy-\d{1,2}$/.test(self.name) && !document.getElementById("exact-dev-pin");
@@ -659,6 +693,8 @@ function apply(batch) {
                 }
               });
             }
+          } else if (op.name === "requestFullscreen" && !op.args?.length) {
+            log("requestFullscreen refused: not built on this host yet");
           } else if (op.name === "requestFullscreen") {
             const el = [...views.values()].find((el) => el.id === op.args?.[0] && el.exactMedia);
             if (!el) {
@@ -729,9 +765,24 @@ function apply(batch) {
             }
           } else if (op.name === "openURL") {
             let opened = false;
-            const answer = op.args?.[1], asked = host.incarnation;
-            if (!op.args?.length || op.args.length > 2 || typeof op.args[0] !== "string") {
-              console.error("exact: openURL requires a string, then optionally an element id");
+            const answer = op.args?.[1], targetMode = op.args?.[2], asked = host.incarnation;
+            if (!op.args?.length || op.args.length > 3 || typeof op.args[0] !== "string") {
+              console.error("exact: openURL requires a string, optionally an element id, and optionally target");
+            } else if (targetMode === "_self") {
+              try {
+                const parsed = new URL(op.args[0]);
+                if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+                  throw Error("target=\"_self\" requires an absolute http or https URL");
+                }
+                if (agentMode) {
+                  log(`openURL _self ${parsed.origin} (journaled, not navigated under the agent)`);
+                } else {
+                  location.assign(parsed.href);
+                }
+                opened = true;
+              } catch (error) {
+                console.error("exact: openURL refused", String(error));
+              }
             } else {
               try {
                 // `change` at the element named second hears `opened` (handed to the browser) or `failed`, after the batch
@@ -849,6 +900,32 @@ function apply(batch) {
                 url
               }).filter(([, v]) => v != null))).then(() => "share: shared", (e) => e?.name === "AbortError" ? "share: dismissed" : `share: refused: ${e?.name ?? e}`).then(log);
             }
+          } else if (op.name === "showFile") {
+            // LLP 1069.012: runner validates `app:/` + `fs.read` or holds under agent;
+            // open an opener-severed tab synchronously only for passive inline extensions.
+            const [path, title] = op.args ?? [], ruling = JSON.parse(readOut(host.wasm.exact_command(writeIn(JSON.stringify({
+              command: "showFile",
+              path,
+              title,
+              source: op.source,
+              agent: agentMode
+            })))));
+            if (ruling.present) {
+              const base = String(ruling.path ?? "").split("/").pop() || "";
+              const ext = base.includes(".") ? base.toLowerCase().split(".").pop() : "";
+              const passive = /^(pdf|txt|log|md|markdown|csv|tsv|json|yaml|yml|css|png|jpe?g|gif|webp|avif|bmp|ico|mp3|wav|m4a|ogg|flac|mp4|webm|mov|m4v)$/.test(ext);
+              let tab = null;
+              if (passive && typeof globalThis.open === "function") {
+                tab = globalThis.open("", "_blank");
+                if (tab) { try { tab.opener = null; } catch {} }
+              }
+              const p = picker().then((m) => m.showFile(ruling.path, ruling.title, tab)).then(log, (e) => {
+                try { tab?.close?.(); } catch {}
+                log(`showFile: refused: ${e?.message ?? e}`);
+              });
+              inflight.add(p);
+              p.finally(() => inflight.delete(p));
+            }
           } else if (/^(navigate|traverseHistory|stopLoading|captureScreenshot)$/.test(op.name) || op.name === "reload" && op.args?.[0] != null) {
             frameNav().then((m) => m.command(op.name, op.args ?? [], log, [...views.values()].filter((e) => e instanceof HTMLIFrameElement && !retiredViews.has(e))));
           } else if (op.name === "openDevTools") {
@@ -929,6 +1006,7 @@ function apply(batch) {
           if (roots.length !== root.children.length || roots.some((el, i) => root.children[i] !== el)) {
             root.replaceChildren(...roots);
           }
+          roots.forEach((el, i) => rootStop(el, i === 0));
           syncViewportFit();
           break;
         }
@@ -955,10 +1033,21 @@ function apply(batch) {
       console.error(`exact: ${String(op?.op ?? "unknown")} op failed`, e);
     }
   }
+  if (virtualRows) for (const wrapper of virtualRows) syncVirtualRow(wrapper);
   if (agentKeepsStore) {
     pendingStore.flush();
   }
   navigation.project(root, log);
+  // The document's head tags follow the active head, the page's title and its address (document-glue.js
+  // `documentHead`), on a page that has them or whose view has a head.
+  const [title, , address] = pageSaid();
+  if (headOp || title !== headTitle || address !== headAddress) {
+    const op = headOp;
+    [headOp, headTitle, headAddress] = [null, title, address];
+    if (op || host.headGlue || document.head.querySelector("[data-exact-head]")) {
+      loadOnce(host, "headGlue", () => loadAfterPaint("./document-glue.js", "documentHead")).then((head) => head(pageSaid(), op));
+    }
+  }
   refreshSymbols();
   for (const snapshot of collectionOp?.items ?? []) {
     followScroll(views.get(snapshot.view), false);
@@ -1263,6 +1352,8 @@ export function applyBatch(batch) {
       globalThis.exact.committed?.();
       // A commit may settle the request a replacement waits for (boot.js).
       globalThis.exact.replacementChanged?.();
+      // A commit may mount or update reactive drop/springload nodes during a stationary drag (LLP 1094.002 D2).
+      globalThis.exact.documents?.refreshDrag?.();
       settleGeometry();
     }
     host.frameSampler?.batch(batch.seq, outer ? performance.now() - began : 0);

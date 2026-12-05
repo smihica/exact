@@ -10,14 +10,19 @@ impl<D: DataSource> Bridge<D> {
             let kernel = self.host.as_ref()?.runner().kernel();
             let node = kernel.node(view)?;
             let children = node.children();
+            let skip = usize::from(
+                children
+                    .first()
+                    .is_some_and(|&id| kernel.is_collection_slack(id)),
+            );
             let (lead, trail) = (lead as usize, trail as usize);
-            if lead.checked_add(trail)? > children.len() {
+            if skip.checked_add(lead)?.checked_add(trail)? > children.len() {
                 return None;
             }
             kernel
                 .collection_fixed_sizes(
                     view,
-                    &children[..lead],
+                    &children[skip..skip + lead],
                     &children[children.len() - trail..],
                 )?
                 .get(side as usize)
@@ -54,16 +59,18 @@ impl<D: DataSource> Bridge<D> {
     /// 2 for a content-fit limit that an authored size may exceed, 3 for a
     /// position-area's region (`BlockAxis::Region`), 4 to fit the root's
     /// border box to the allocation, or 5 for the axis a host sizes to the
-    /// content (`BlockAxis::Content`);
+    /// content (`BlockAxis::Content`), or 6 to stretch an automatic root;
     /// then a u32 tactic: four two-bit side indices, top/right/bottom/left
     /// (28 bytes including view and kind). Kind 5 takes a block back.
     /// Kinds 6 and 13 place a block (LLP 1123 D2):
     /// f32 x, y, width, height, then the u32 containing view and f32 content
     /// offsets x and y (36 bytes). Kind 6 is a fixed allocation and ignores
     /// the offsets; kind 13 is a scrollport, including at offset zero.
-    /// Kind 7 forgets either placement. Kind 8 reports UIKit's grouped-list
-    /// card and cell margins: f32 the card's left and right
-    /// insets, then the cell's left and right margins; kind 9 clears them.
+    /// Kind 7 forgets either placement. Kind 31 reports UIKit's grouped-list
+    /// card and cell margins in one layout: f32 the card's left inset, the
+    /// cell's left and right margins, and the measured cell width; kind 9
+    /// clears them. Kind 30 is a box a native bar replaces in place
+    /// (`HostCover::Room`), its first f32 the height the bar keeps.
     /// Kind 12 reports scrollbar gutters in the right and bottom fields.
     /// Kind 14 shows a split's own placeholder (LLP 1116.006 D2,
     /// `Runner::show_split_placeholder`) and kind 15 hides it again; their
@@ -78,17 +85,24 @@ impl<D: DataSource> Bridge<D> {
     /// `exact_kernel::encode_registration` writes it, refused as an update is.
     /// Kind 23 says how a split shows a block's route against its stack's
     /// top (LLP 1127 D8): its first f32 1 beside it, 2 under a pane over
-    /// it, 0 in its stack. Kind 24 sizes a table header’s column in points.
+    /// it, 3 hidden though its stack selects it (a split's detail the router
+    /// keeps behind the folded list, LLP 1127 D12), 0 in its stack.
+    /// Kind 24 sizes a table header’s column in points.
     /// NaN restores automatic sizing. Kind 27 says whether a given block is
     /// a navigation bar's item (LLP 1141.004 D3): its first f32 1 for one,
     /// 0 for none. Kind 28 reports the widths of navigation beside the route
     /// on its physical left and right (LLP 1123 D9), two nonnegative floats.
+    /// Kind 32 says whether the stack whose root route is the view shows the
+    /// route above it in place (LLP 1123, "A route in place of another"):
+    /// its first f32 1 where it does (a split's detail while the split is
+    /// expanded and not moving its columns), 0 where it does not; the next
+    /// commit reads it.
     pub fn covers(&mut self, len: usize) -> u32 {
         let bytes = self.input.get(..len).unwrap_or(&[]);
         let out = if let Ok(records) = records(bytes) {
             let (mut covers, mut margins, mut lists, mut restyles) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            let (mut locals, mut shown) = (Vec::new(), Vec::new());
+            let (mut locals, mut shown, mut in_place) = (Vec::new(), Vec::new(), Vec::new());
             let mut owners = BlockChanges::default();
             for r in records {
                 match owners.push(r) {
@@ -100,11 +114,12 @@ impl<D: DataSource> Bridge<D> {
                 let edge = |i: usize| f32::from_le_bytes(word(i));
                 let (view, kind) = (u32::from_le_bytes(word(0)), u32::from_le_bytes(word(4)));
                 match kind {
-                    8 => margins.push((
+                    31 => margins.push((
                         view,
                         Some(exact_kernel::GroupedMargins {
-                            card: [edge(8), edge(12)],
-                            cell: [edge(16), edge(20)],
+                            card: [edge(8), 0.0],
+                            cell: [edge(12), edge(16)],
+                            width: Some(edge(20)),
                         }),
                     )),
                     9 => margins.push((view, None)),
@@ -125,9 +140,11 @@ impl<D: DataSource> Bridge<D> {
                         match edge(8) {
                             1.0 => exact_kernel::BlockShown::Beside,
                             2.0 => exact_kernel::BlockShown::Under,
+                            3.0 => exact_kernel::BlockShown::Hidden,
                             _ => exact_kernel::BlockShown::InStack,
                         },
                     )),
+                    32 => in_place.push((view, edge(8) == 1.0)),
                     24 => {
                         let width = edge(8);
                         restyles.push((
@@ -169,6 +186,7 @@ impl<D: DataSource> Bridge<D> {
                     &restyles,
                     &locals,
                     &shown,
+                    &in_place,
                     owners.reports,
                 )
             })
@@ -194,6 +212,9 @@ impl<D: DataSource> Bridge<D> {
         tactic: u32,
     ) -> u32 {
         self.output.clear();
+        if policies[0] == 7 {
+            return self.step_owner_fit(view, lengths[0], lengths[1], policies[1] as usize, tactic);
+        }
         let Some(tactic) = block_tactic(tactic) else {
             return 0;
         };
@@ -215,6 +236,104 @@ impl<D: DataSource> Bridge<D> {
             .flat_map(|v| v.to_le_bytes())
             .collect()
         });
+        self.output.len() as u32
+    }
+
+    /// One candidate step of a multi-sample fitted transaction via `exact_measure_block`
+    /// (`width_policy == 7`, LLP 1123 D7): reads `below`, candidate `HostBlock`, lifted covers,
+    /// and `OwnerUpdate` bytes from `self.input[..len]`, and writes 5 LE words `[value, natural,
+    /// flags, rounds, 0]` to `self.output`. Returns 20 on success or 0 when refused/malformed.
+    fn step_owner_fit(&mut self, view: u32, x: f32, most: f32, len: usize, flags: u32) -> u32 {
+        let Some(bytes) = self.input.get(..len) else {
+            return 0;
+        };
+        if bytes.len() < 28 {
+            return 0;
+        }
+        let u32_at = |off: usize| -> Option<u32> {
+            bytes
+                .get(off..off + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        };
+        let f32_at = |off: usize| u32_at(off).map(f32::from_bits);
+        let (Some(below), Some(bw), Some(bh), Some(bwp), Some(bhp), Some(bt), Some(cover_count)) = (
+            f32_at(0),
+            f32_at(4),
+            f32_at(8),
+            u32_at(12),
+            u32_at(16),
+            u32_at(20),
+            u32_at(24),
+        ) else {
+            return 0;
+        };
+        if bwp > 6 || bhp > 6 {
+            return 0;
+        }
+        let Some(tactic) = block_tactic(bt) else {
+            return 0;
+        };
+        let block = exact_kernel::HostBlock {
+            tactic,
+            width: block_axis(bw, bwp as f32),
+            height: block_axis(bh, bhp as f32),
+        };
+        let mut at = 28usize;
+        let Some(covers_bytes) = (cover_count as usize).checked_mul(8) else {
+            return 0;
+        };
+        if at.checked_add(covers_bytes).is_none_or(|e| e > bytes.len()) {
+            return 0;
+        }
+        let mut covers = Vec::with_capacity(cover_count as usize);
+        for _ in 0..cover_count {
+            let (Some(cid), Some(ckind)) = (u32_at(at), u32_at(at + 4)) else {
+                return 0;
+            };
+            let cover = match ckind {
+                0 => None,
+                2 => Some(exact_kernel::HostCover::Whole),
+                26 => Some(exact_kernel::HostCover::Bar),
+                _ => return 0,
+            };
+            covers.push((cid, cover));
+            at += 8;
+        }
+        let Some(update_len) = u32_at(at).map(|n| n as usize) else {
+            return 0;
+        };
+        at += 4;
+        if at.checked_add(update_len) != Some(bytes.len()) {
+            return 0;
+        }
+        let Ok(update) = exact_kernel::OwnerUpdate::decode(&bytes[at..]) else {
+            return 0;
+        };
+        let shown_fitted = (flags & 1) != 0;
+        let reset = (flags & 2) != 0;
+        let candidate = exact_kernel::FitCandidate {
+            block,
+            update,
+            covers,
+            below,
+        };
+        let Some(step) = self
+            .host
+            .as_mut()
+            .and_then(|h| h.step_owner_fit(view, x, most, shown_fitted, reset, candidate))
+        else {
+            return 0;
+        };
+        let out_flags: u32 =
+            u32::from(step.done) | (u32::from(step.settled) << 1) | (u32::from(step.fast_hit) << 2);
+        let words = [
+            step.value.to_bits(),
+            step.natural.to_bits(),
+            out_flags,
+            step.rounds as u32,
+            0u32,
+        ];
+        self.output = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.output.len() as u32
     }
 
@@ -374,7 +493,7 @@ impl<D: DataSource> Bridge<D> {
 
 /// One axis of a host block from its wire length and policy: 0 a size, 1 a
 /// maximum, 2 a content-fit limit, 3 a position-area's region, 4 a pane's
-/// border box, 5 the axis a container sizes to the content.
+/// border box, 5 size to content, 6 stretch an automatic root.
 fn block_axis(length: f32, policy: f32) -> exact_kernel::BlockAxis {
     match policy {
         0.0 => exact_kernel::BlockAxis::Is(length),
@@ -382,6 +501,7 @@ fn block_axis(length: f32, policy: f32) -> exact_kernel::BlockAxis {
         3.0 => exact_kernel::BlockAxis::Region(length),
         4.0 => exact_kernel::BlockAxis::Fill(length),
         5.0 => exact_kernel::BlockAxis::Content(length),
+        6.0 => exact_kernel::BlockAxis::Stretch(length),
         _ => exact_kernel::BlockAxis::AtMost(length),
     }
 }
@@ -495,6 +615,8 @@ impl BlockChanges {
                 }
                 self.reports.side_bars.push((view, sides));
             }
+            33 => self.reports.fit_unsettled.push((view, edge(8) == 1.0)),
+            34 => self.reports.fit_adopts.push((view, edge(8) == 1.0)),
             _ => return Ok(false),
         }
         Ok(true)

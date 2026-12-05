@@ -472,26 +472,8 @@ pub fn marks_of(current: &str, ops: &[Op], vocab: &Vocab) -> Option<(Vec<DialCha
 /// b)`'s, else the whole value on both.
 fn sides(text: &str) -> [String; 2] {
     let t = text.trim();
-    if let Some(inner) = t
-        .strip_prefix("light-dark(")
-        .and_then(|r| r.strip_suffix(')'))
-    {
-        let mut depth = 0;
-        for (i, c) in inner.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                ',' if depth == 0 => {
-                    return [
-                        inner[..i].trim().to_string(),
-                        inner[i + 1..].trim().to_string(),
-                    ]
-                }
-                _ => {}
-            }
-        }
-    }
-    [t.to_string(), t.to_string()]
+    let (light, dark) = exact_color::light_dark(t).unwrap_or((t, t));
+    [light.to_string(), dark.to_string()]
 }
 
 /// Whether `text` names `name` as a whole word (a dial or token reference),
@@ -508,9 +490,9 @@ fn names(text: &str, name: &str) -> bool {
 /// Tuple `k`'s modes, as the design orders its axes.
 fn modes_of(f: &Folding, mut k: usize) -> Vec<(String, String)> {
     let mut modes = Vec::new();
-    for axis in f.design.axes.iter().rev() {
-        let n = axis.values.len().max(1);
-        modes.push((axis.name.value.clone(), axis.values[k % n].to_string()));
+    for (name, values) in f.design.tuple_axes().into_iter().rev() {
+        let n = values.len().max(1);
+        modes.push((name.to_owned(), values[k % n].to_owned()));
         k /= n;
     }
     modes.reverse();

@@ -21,7 +21,7 @@ use super::tape::{Recorder, Tape};
 use super::*;
 use exact_ink::counters::{self, Counter};
 use exact_kernel::id::{IdMap, IdSet};
-use exact_kernel::NodeKey;
+use exact_kernel::{NodeKey, PositionType};
 
 /// Node changes awaiting row invalidation, and the last unpainted commit's time.
 #[derive(Default)]
@@ -152,6 +152,9 @@ struct Row {
     /// What its subtree lets escape into its list's painting, while nothing
     /// in it changed ([`Painter::refresh_ranks`]).
     order: Option<exact_kernel::paint_order::Potentials>,
+    /// The marker its list gave it ([`prose::marker`]), and the kernel epoch
+    /// it was last read in.
+    marker: (Option<String>, u64),
 }
 
 impl Row {
@@ -257,6 +260,7 @@ pub(super) struct Rows {
     chosen: std::collections::BTreeMap<ViewId, (String, String)>,
     active: bool,
     recording: Option<Capture>,
+    pub(super) uncached_drag: IdSet<ViewId>,
     freed: Vec<u32>,
     /// The rows drawings kept apart hold, by id.
     pins: HashMap<u32, std::rc::Weak<RowPin>>,
@@ -285,6 +289,12 @@ pub(super) struct Rows {
 }
 
 impl Rows {
+    pub(super) fn pinned(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pins
+            .iter()
+            .filter_map(|(&id, pin)| (pin.strong_count() > 0).then_some(id))
+    }
+
     /// Whether the last walk kept rows.
     pub(super) fn active(&self) -> bool {
         self.active
@@ -343,7 +353,10 @@ fn can_split(node: &NodeRef<'_>) -> bool {
     let (x, y) = effective_overflow(node);
     node.node_type == NodeType::View
         && node.style.flex_direction == exact_kernel::FlexDirection::Column
-        && node.layout_position() != exact_kernel::PositionType::Sticky
+        && !matches!(
+            node.layout_position(),
+            PositionType::Sticky | PositionType::Fixed
+        )
         && unscrolled(x)
         && unscrolled(y)
         && node.list_markers().is_none()
@@ -374,7 +387,7 @@ pub(super) fn union(a: Option<Rect4>, b: Rect4) -> Rect4 {
     }
 }
 
-fn within(a: Option<Rect4>, outer: Option<Rect4>) -> Option<Rect4> {
+pub(super) fn within(a: Option<Rect4>, outer: Option<Rect4>) -> Option<Rect4> {
     match (a, outer) {
         (Some(a), Some(b)) => Some(intersect(a, b)),
         (a, None) => a,
@@ -409,10 +422,11 @@ impl Painter {
                 .retain(|view, _| kernel.node(*view).is_some());
         }
         self.numerals.committed = dirty.committed;
+        (self.symbol_effects).committed(kernel, &dirty.renewed, &dirty.hard, dirty.committed);
         self.invalidate_rows(kernel, dirty);
     }
 
-    fn invalidate_rows(&mut self, kernel: &Kernel, mut dirty: Dirty) {
+    pub(super) fn invalidate_rows(&mut self, kernel: &Kernel, mut dirty: Dirty) {
         if self.rows.kept.is_empty() {
             return;
         }
@@ -799,7 +813,8 @@ impl Painter {
             });
             c.may_have_hit_slop |= c.split_sections && node.style.may_have_hit_slop();
             // The sticky offset can change independently of the row's origin.
-            if node.layout_position() == exact_kernel::PositionType::Sticky {
+            c.refused |= node.layout_position() == PositionType::Fixed;
+            if node.layout_position() == PositionType::Sticky {
                 c.refused |= c.split_sections;
                 if self.pixel_grid {
                     let scroll_grid =
@@ -920,6 +935,11 @@ impl Painter {
         if let Some(c) = &mut self.rows.recording {
             c.inline.push((id, p.clone()));
         }
+    }
+
+    /// Whether the painter is currently recording a retained row.
+    pub(super) fn row_recording(&self) -> bool {
+        self.rows.recording.is_some()
     }
 
     /// What a recording row cannot keep (a caret, a canvas, a 3D island).
@@ -1062,6 +1082,7 @@ impl Painter {
         offset: PaintOffset,
         clip_rect: Option<Rect4>,
     ) {
+        use PositionType::{Fixed, Sticky};
         if self.rows.refer.is_some() {
             return self.row_referred(walk, id, ts, offset, clip_rect);
         }
@@ -1075,7 +1096,8 @@ impl Painter {
             || ts.kx != 0.0
             || ts.ky != 0.0
             || (walk.scene.hidden)(id)
-            || (split_sections && node.layout_position() == exact_kernel::PositionType::Sticky)
+            || matches!(node.layout_position(), Fixed | Sticky)
+            || self.rows.uncached_drag.contains(&id)
             || (!split_sections
                 && self.backend.rows()
                 && self.backend.can_group()
@@ -1093,6 +1115,15 @@ impl Painter {
             }
             return;
         }
+        // An item's number counts its siblings: one entering or leaving the
+        // numbering changes no node in the rows after it.
+        let kernel = walk.scene.kernel;
+        let kept = self.rows.kept.get_mut(&node.key);
+        if let Some(row) = kept.filter(|row| row.marker.1 != kernel.epoch()) {
+            let marker = prose::marker(&mut self.markers, kernel, &node);
+            row.stale |= row.marker.0.as_deref() != marker;
+            row.marker.1 = kernel.epoch();
+        }
         let drawn = self.drawn(&node);
         let r = self.drawn_rect(&node, offset);
         let origin = (ts.sx * r.0 + ts.tx, ts.sy * r.1 + ts.ty);
@@ -1104,9 +1135,9 @@ impl Painter {
             !split_sections || row.can_translate_geometry_to(walk.scene.kernel, origin, shown)
         });
         let suspect = self.rows.suspect.contains(&node.key);
+        let at = kept.map_or(origin, |row| if row.local { (0., 0.) } else { origin });
         let can_draw = !geometry
-            && kept
-                .is_some_and(|row| !row.paint_stale && self.backend.row_reusable(row.id, origin));
+            && kept.is_some_and(|row| !row.paint_stale && self.backend.row_reusable(row.id, at));
         let metadata_only = !can_draw
             && !suspect
             && kept.is_some_and(|row| {
@@ -1136,7 +1167,7 @@ impl Painter {
             for b in &row.boxes {
                 let mut b = b.clone();
                 b.place_row(dx, dy);
-                b.clip = within(b.clip, clip_rect);
+                b.clip_within(clip_rect);
                 walk.boxes.push(b);
             }
             for (k, p) in &row.text {
@@ -1263,14 +1294,8 @@ impl Painter {
         let row_unsupported = std::mem::replace(&mut self.damage.unsupported, unsupported);
         self.damage.unsupported |= row_unsupported;
         for b in &mut walk.boxes[start..] {
-            b.clip = within(b.clip, clip_rect);
-            if let Some(hit) = b.hit.as_mut() {
-                hit.clip = within(hit.clip, clip_rect);
-            }
+            b.clip_within(clip_rect);
         }
-        // What the row can draw: each box within its clip (a scroller's
-        // content box is its whole extent, a horizontal list's thousands of
-        // px wide; only its port shows), one clipped away entirely nothing.
         let covered = boxes
             .iter()
             .filter_map(|b| match b.clip {
@@ -1360,6 +1385,10 @@ impl Painter {
                 seen: frame,
                 stale: false,
                 order,
+                marker: (
+                    prose::marker(&mut self.markers, kernel, &node).map(str::to_owned),
+                    kernel.epoch(),
+                ),
             },
         );
     }
@@ -1451,41 +1480,13 @@ impl Painter {
     }
 }
 
-impl PaintedBox {
-    fn place_row(&mut self, dx: f32, dy: f32) {
-        let translate = |(x, y, w, h): Rect4| (x + dx, y + dy, w, h);
-        let mapping = |(ts, rect): (Transform, Rect4)| (ts.post_translate(dx, dy), rect);
-        let unplace = [1., 0., -dx, 0., 1., -dy, 0., 0., 1.];
-        self.translate_clips(dx, dy);
-        self.rect = translate(self.rect);
-        self.clip = self.clip.map(translate);
-        if let Some((inv, ..)) = &mut self.projective {
-            *inv = space::mul3(inv, &unplace);
-        } else {
-            self.affine = self.affine.map(mapping);
-        }
-        if let Some(hit) = &mut self.hit {
-            for clip in &mut hit.shape_clips {
-                clip.translate(dx, dy);
-            }
-            hit.rect = translate(hit.rect);
-            hit.clip = hit.clip.map(translate);
-            if let Some((inv, ..)) = &mut hit.projective {
-                *inv = space::mul3(inv, &unplace);
-            } else {
-                hit.affine = hit.affine.map(mapping);
-            }
-        }
-    }
-}
-
 /// Whether a node's picture is the one a row was recorded with.
 fn same_picture(now: Option<&Arc<Bitmap>>, kept: &Option<std::sync::Weak<Bitmap>>) -> bool {
-    match (now, kept) {
-        (None, None) => true,
-        (Some(now), Some(then)) => then.upgrade().is_some_and(|t| Arc::ptr_eq(&t, now)),
-        _ => false,
-    }
+    now.map_or(kept.is_none(), |n| {
+        kept.as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|t| Arc::ptr_eq(&t, n))
+    })
 }
 
 /// Whether an overflow scrolls: `scroll`, or `auto` (a scroller's default

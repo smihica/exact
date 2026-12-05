@@ -8,9 +8,9 @@ use std::sync::{
 /// A hang detector, not a speed claim: a wait returns once nothing is
 /// pending, and a 2048² decode took over 3 s on this Mac at load 170.
 const SETTLED: Duration = Duration::from_secs(60);
-// These fixtures must occupy both process workers before releasing either.
-// Running them together can leave each holding one while waiting for the other.
-static BOTH_WORKERS: Mutex<()> = Mutex::new(());
+// These fixtures must occupy all process workers before releasing any.
+// Running them together can leave each holding some while waiting for the rest.
+static ALL_WORKERS: Mutex<()> = Mutex::new(());
 
 fn encoded(w: u32, h: u32, color: [u8; 4]) -> Arc<[u8]> {
     let mut data = Vec::new();
@@ -253,7 +253,7 @@ fn http_images_share_a_download_without_blocking_local_images() {
         Some(path)
     );
 }
-fn kernel(count: u32) -> Kernel {
+pub(super) fn kernel(count: u32) -> Kernel {
     let mut k = Kernel::with_monospace();
     let mut ops = Vec::new();
     for id in 1..=count {
@@ -271,7 +271,7 @@ fn kernel(count: u32) -> Kernel {
     k.apply(0, 1, &ops).unwrap();
     k
 }
-fn source(k: &mut Kernel, id: u32, name: &str) {
+pub(super) fn source(k: &mut Kernel, id: u32, name: &str) {
     let epoch = k.epoch();
     k.apply(
         0,
@@ -410,9 +410,16 @@ fn twenty_replacement_waves_decode_distinct_sources_without_retaining_history() 
             );
         }
         let s = images.stats();
-        assert!(s.peak_bytes <= SESSION_BYTES && s.delivery_cells <= 2 && s.pending_jobs <= 64);
-        assert!(s.subscribers <= 1024 && s.cold_entries <= exact_raster::COLD_ENTRIES);
-        assert!(Gate::process().stats().running <= 2);
+        assert!(
+            s.peak_bytes <= SESSION_BYTES
+                && s.delivery_cells <= exact_raster::DELIVERY_CELLS
+                && s.pending_jobs <= exact_raster::PENDING_JOBS
+        );
+        assert!(
+            s.subscribers <= exact_raster::SUBSCRIPTIONS
+                && s.cold_entries <= exact_raster::COLD_ENTRIES
+        );
+        assert!(Gate::process().stats().running <= Gate::process().running_limit());
         // A worker can own a replaced source briefly after delivering it (the
         // workers' cap test waits the same way): retention is bounded eventually.
         until(|| images.backend.sources() <= 24 + exact_raster::COLD_ENTRIES);
@@ -429,8 +436,10 @@ fn twenty_replacement_waves_decode_distinct_sources_without_retaining_history() 
 
 #[test]
 fn full_undrained_session_does_not_block_another_sessions_native_workers() {
-    let _both = BOTH_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-    let k = kernel(2);
+    let _all = ALL_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = Gate::process().running_limit();
+    let cells = exact_raster::DELIVERY_CELLS;
+    let k = kernel((cells + 1) as u32);
     let mut a = Images::with_assets(assets());
     // Prepare metadata without occupying a decode worker. Holding one worker
     // while waiting for more metadata could deadlock another gated fixture.
@@ -449,30 +458,36 @@ fn full_undrained_session_does_not_block_another_sessions_native_workers() {
     }));
     a.enable_decode();
     a.poll();
-    assert_eq!(a.views.len(), 2);
+    assert_eq!(a.views.len(), cells + 1);
     assert!(a.views.values().all(|v| v.request.is_some()));
     assert!(a.bitmaps.is_empty());
     // Worker admission is asynchronous; requests can still be queued here.
-    until(|| a.stats().running == 2);
+    until(|| a.stats().running == limit);
     let blocked = a.stats();
     assert_eq!(blocked.ready, 0);
-    assert_eq!(blocked.delivery_cells, 2, "cells are reserved at admission");
+    assert_eq!(
+        blocked.delivery_cells, limit,
+        "cells are reserved at admission"
+    );
     // No poll may consume A between releasing decode and checking B's progress.
     release.store(true, Ordering::Release);
     until(|| {
         let stats = a.stats();
-        stats.ready == 2 && stats.running == 0
+        stats.ready == cells && stats.running == 0
     });
-    assert_eq!(a.stats().delivery_cells, 2);
+    assert_eq!(a.stats().delivery_cells, cells);
+    assert_eq!(a.stats().queued, 1);
     // A receives no more UI polls during B's metadata, admission and decoding.
+    let kb = kernel(2);
     let mut b = Images::with_assets(assets());
-    b.sync(&k, &k.roots());
+    b.sync(&kb, &kb.roots());
     b.wait(SETTLED);
     assert_eq!(b.bitmaps.len(), 2);
     let undrained = a.stats();
-    assert_eq!(undrained.ready, 2);
+    assert_eq!(undrained.ready, cells);
     assert_eq!(undrained.running, 0);
-    assert_eq!(undrained.delivery_cells, 2);
+    assert_eq!(undrained.delivery_cells, cells);
+    assert_eq!(undrained.queued, 1);
 }
 
 #[test]
@@ -582,7 +597,7 @@ fn raster_demand_follows_the_content_box_fit_and_device_scale() {
 }
 
 #[test]
-fn resize_buckets_and_invalid_source_cancel_without_discarding_accepted_pixels() {
+fn resize_buckets_and_an_invalid_source_takes_the_accepted_pixels_down() {
     let data = encoded(4000, 2000, [42, 80, 90, 255]);
     let header = png_decode::inspect(&mut std::io::Cursor::new(&data), data.len() as u64).unwrap();
     assert!(!resize_changes_decode(
@@ -595,16 +610,16 @@ fn resize_buckets_and_invalid_source_cancel_without_discarding_accepted_pixels()
     let mut images = Images::with_assets(assets());
     images.sync(&k, &k.roots());
     images.wait(SETTLED);
-    let old = images.bitmaps[&1].clone();
     source(&mut k, 1, &"x".repeat(4097));
-    images.sync(&k, &k.roots());
+    // A source that fails for good leaves no picture and no natural size (LLP 1145 D5).
+    assert_eq!(images.sync(&k, &k.roots()), vec![(1, None)]);
     assert!(images.views[&1].request.is_none());
     assert_eq!(images.views[&1].refusal, Some(Refusal::DecodeFailed));
-    assert!(Arc::ptr_eq(&old, &images.bitmaps[&1]));
+    assert!(!images.bitmaps.contains_key(&1));
 }
 
 #[test]
-fn an_inline_image_loads_at_the_data_url_limit_and_keeps_its_pixels_above_it() {
+fn an_inline_image_loads_at_the_data_url_limit_and_leaves_no_picture_above_it() {
     use base64::Engine;
     let png = base64::engine::general_purpose::STANDARD.encode(encoded(2, 3, [42, 80, 90, 255]));
     let mut url = format!("data:image/png;base64,{png}");
@@ -622,9 +637,10 @@ fn an_inline_image_loads_at_the_data_url_limit_and_keeps_its_pixels_above_it() {
     assert_eq!(bitmap.natural(), (2, 3));
     url.push(' ');
     source(&mut k, 1, &url);
-    images.sync(&k, &k.roots());
+    // A source that fails for good leaves no picture and no natural size (LLP 1145 D5).
+    assert_eq!(images.sync(&k, &k.roots()), vec![(1, None)]);
     assert_eq!(images.views[&1].refusal, Some(Refusal::DecodeFailed));
-    assert!(Arc::ptr_eq(&bitmap, &images.bitmaps[&1]));
+    assert!(!images.bitmaps.contains_key(&1));
 }
 
 #[test]
@@ -724,7 +740,8 @@ fn source_identity_survives_displayed_replacement_and_cold_unmount() {
 
 #[test]
 fn metadata_progresses_under_known_decode_pressure_in_shared_pool() {
-    let _both = BOTH_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    let _all = ALL_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = Gate::process().running_limit();
     use std::sync::atomic::AtomicUsize;
     let decoded = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(AtomicBool::new(false));
@@ -752,7 +769,7 @@ fn metadata_progresses_under_known_decode_pressure_in_shared_pool() {
         a.enable_decode();
         a.poll();
     }
-    until(|| decoded.load(Ordering::Acquire) == 2);
+    until(|| decoded.load(Ordering::Acquire) == limit);
     let mut b = Images::with_assets(assets());
     b.sync(&k, &[1]);
     let source = b.views[&1].source_id.as_ref().unwrap().id;

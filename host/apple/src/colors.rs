@@ -45,6 +45,7 @@ impl<D: DataSource> Host<D> {
     /// slice set again in one commit, which paints; the batch says the
     /// window's modes after it.
     pub fn set_modes(&mut self, pins: &[(&str, &str)]) -> String {
+        let _json = crate::batch::bind_binary_wire(false);
         let mut batch = match self.runner.set_modes(pins) {
             Ok(Some(receipt)) => self.commit(
                 &[exact_runner::Timed {
@@ -112,6 +113,13 @@ impl<D: DataSource> Host<D> {
     pub(super) fn finish_moved(&mut self) -> Option<bool> {
         let must = self.runner.must_finish();
         moved(&mut self.holds_told.finish, must)
+    }
+
+    /// Whether any mounted element holds warm OTA replacement (`deliveryHold=true`,
+    /// LLP 1030.003 D5), when that changed since a batch last said it.
+    pub(super) fn delivery_hold_moved(&mut self) -> Option<bool> {
+        let held = self.runner.delivery_held();
+        moved(&mut self.holds_told.delivery_hold, held)
     }
 
     /// Take the presenter's resolutions; when anything resolves differently,
@@ -209,6 +217,10 @@ pub(super) struct Told {
     wakelock: Option<bool>,
     orientation: Option<String>,
     finish: Option<bool>,
+    delivery_hold: Option<bool>,
+    /// Close/quit queue drain is active: suppress canvas frames, surface
+    /// updates and host commands on subsequent turns.
+    pub(super) quit_drain: bool,
 }
 
 fn moved<T: PartialEq + Clone>(told: &mut Option<T>, now: T) -> Option<T> {
