@@ -186,9 +186,9 @@ const propKey = (prop) => (prop.key?.type === 'Literal' ? String(prop.key.value)
 
 /** Collect `{ 'assets/...': '<hash>' }` for non-HTML `assets/` files referenced by media elements in compiled `app.js`
  * (including mount-template parameters and dynamic `P` bindings), leaving non-media paths untouched. */
-export function collectMediaAssetHashes(planCode, assets) {
+export function collectMediaAssetHashes(planCode, assets, parsed = null) {
   if (!planCode || !planCode.includes('assets/')) return null;
-  const program = parseSync('app.js', planCode).program;
+  const program = parsed ? parsed.program : parseSync('app.js', planCode).program;
   const candidates = new Set(), paramSinks = new Set(), excludedLiterals = new Set();
   const calls = [], allStrings = [];
   let hasDynamicMedia = false;
@@ -366,9 +366,9 @@ export function builtFile(dist, name) {
 
 /** Split the browser's copy of the compiled strings initializer only when the other tables save a request's worth.
  * Read its argument from the program's syntax: a translation can contain any of the program's punctuation. */
-export function splitLanguages(plan, files, out) {
+export function splitLanguages(plan, files, out, parsed = null) {
   if (!plan.includes('strings([[')) return null;
-  const {body} = parseSync('app.js', plan).program;
+  const {body} = (parsed ?? parseSync('app.js', plan)).program;
   const app = body.find(node => node.type === 'ExportDefaultDeclaration').declaration;
   const init = app.body.body.find(node => node.expression?.callee?.name === 'strings')?.expression.arguments[0];
   if (!init || init.elements.length < 2) return null;
@@ -392,11 +392,12 @@ export function splitLanguages(plan, files, out) {
 
 /** The shell and both renderers carry this script among their CSP-hashed head entries. It is bundled from `gen`'s
  * modules, which a release has gated by then (build.mjs), so a release's head keeps no read of a drive's `locale`
- * (language-assets.js `hostLanguage`; LLP 1069.007 D2). */
-export async function languageHead(gen, names, storage, entry) {
+ * (language-assets.js `hostLanguage`; LLP 1069.007 D2). `build.mjs` stages most of those modules in memory
+ * (`build-cache.mjs` `createVirtualGen`), so it passes that stage's plugin in `plugins` for the bundle to read them. */
+export async function languageHead(gen, names, storage, entry, plugins = []) {
   const input = resolve(gen, 'language-head.js');
   writeFileSync(input, `import {languageHead} from './language-assets.js'; languageHead(${JSON.stringify(names)},${JSON.stringify(storage)},${JSON.stringify('./' + entry)});`);
-  const build = await rolldown({ input, tsconfig: false, treeshake: { moduleSideEffects: false } });
+  const build = await rolldown({ input, plugins, tsconfig: false, treeshake: { moduleSideEffects: false } });
   try {
     const {output} = await build.generate({format: 'iife', minify: true, codeSplitting: false});
     return `<script>${output[0].code.trim()}</script>\n`;
@@ -449,4 +450,47 @@ export function inlineScript() {
       if (chunk.type === 'chunk' && chunk.isEntry) chunk.code = safeInlineScript(chunk.code, chunk.fileName);
     }
   } };
+}
+
+/** Every chunk reachable from `seeds` through `edges`, in DFS order. */
+export function reachableChunks(seeds, edges) {
+  const seen = new Set(), out = [];
+  for (const queue = [...seeds]; queue.length;) {
+    const name = queue.pop();
+    const next = seen.has(name) ? null : edges(name);
+    if (!next) continue;
+    seen.add(name);
+    out.push(name);
+    queue.push(...next);
+  }
+  return out;
+}
+
+/** Chunks the entry prepares at low priority (LLP 1047.003 D3, amended expo/exact#2314): non-eager chunks reachable
+ * from `entry` through static `imports` and build-owned (`own`) `import()`s. Indexing `facadeModuleId` and `moduleIds`
+ * covers empty facade and merged cyclic chunks; graphs with no authored dynamic import keep all non-eager chunks. */
+export function deferredChunks(entry, chunks, own, moduleInfo) {
+  if (!Object.hasOwn(chunks, entry)) throw new Error(`deferredChunks: missing entry chunk ${entry}`);
+  if (typeof moduleInfo !== 'function') throw new Error('deferredChunks: missing moduleInfo lookup');
+  const eager = new Set(reachableChunks([entry], name => Object.hasOwn(chunks, name) ? chunks[name]?.imports : null));
+  const chunksOf = new Map();
+  for (const [name, { facadeModuleId, moduleIds }] of Object.entries(chunks)) {
+    for (const id of facadeModuleId ? [facadeModuleId, ...(moduleIds ?? [])] : moduleIds ?? []) {
+      const set = chunksOf.get(id);
+      if (set) set.add(name); else chunksOf.set(id, new Set([name]));
+    }
+  }
+  const dynamicTargets = (chunk, owned) => {
+    const dynamic = new Set(chunk.dynamicImports ?? []), out = [];
+    if (dynamic.size) for (const id of chunk.moduleIds ?? []) if (Boolean(own(id)) === owned) {
+      for (const target of moduleInfo(id)?.dynamicallyImportedIds ?? []) {
+        for (const to of chunksOf.get(target) ?? []) if (dynamic.has(to)) out.push(to);
+      }
+    }
+    return out;
+  };
+  const kept = Object.values(chunks).some(chunk => dynamicTargets(chunk, false).length)
+    ? reachableChunks([entry], name => Object.hasOwn(chunks, name) ? [...(chunks[name].imports ?? []), ...dynamicTargets(chunks[name], true)] : null)
+    : Object.keys(chunks);
+  return kept.filter(name => !eager.has(name)).sort();
 }

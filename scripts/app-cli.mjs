@@ -3,11 +3,12 @@
 // a builder reading it learns where the verbs are (`bun exact.mjs --help`), not this code. An
 // exact.mjs written before this file held all of it, and still runs; `bun exact.mjs update` thins it.
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { noteBunLoaded } from '../js/bake/src/__exact_env.mjs';
-import { contractLauncherEnv, launcherRuns, modulesMissing, modulesRefusal } from './paths.mjs';
+import { contractLauncherEnv, launcherRuns, modulesMissing, modulesRefusal, parseManifest, physicalPath, useShellCheckout, writtenPath } from './paths.mjs';
+export { parseManifest } from './paths.mjs';
 
 /** The hosts a `test`, `agent` or `verify` may name first. */
 const APP_HOSTS = ['web', 'ios', 'macos', 'mac', 'linux', 'windows', 'android'];
@@ -27,12 +28,6 @@ export function contractHelpRequested(args) {
   return false;
 }
 
-/** app.json's text as JSON, a leading byte-order mark named with its fix (scripts/app.mjs `parseManifest`; this
- * module keeps its own copy, since copied SDKs carry it alone). */
-export function parseManifest(text) {
-  if (text.charCodeAt(0) === 0xfeff) throw new Error('starts with a byte-order mark (U+FEFF), which JSON does not allow; save it as UTF-8 without a BOM');
-  return JSON.parse(text);
-}
 /** The host `verb` runs on, taken off `rest` when its first word names one (help's optional `[web|ios|…]`): a test
  *  file or an op written first stays where it is, and the run is on a host the app ships (`shippedHost`; null when
  *  none drives here). */
@@ -50,14 +45,40 @@ const LEGS = {
   android: () => true,
 };
 
+function isFile(path) {
+  try { return statSync(path).isFile(); }
+  catch { return false; }
+}
+const manifestTargets = (m) => new Set([m?.host, m?.deploy?.store, m?.deploy?.binaries].flatMap((t) => Object.keys(t ?? {})));
+/** Whether the web ships the app: its manifest names the web or no platform at all, as `shippedHost` reads it, or
+ *  `dir` holds an authored web crate (`web/Cargo.toml`). A native crate leaves the default in place: deploy ships no
+ *  stream for a platform the manifest does not name (`nativePlatforms`), and a `linux/` crate may hold only the web
+ *  build's page renderer. */
+export function targetsWeb(manifest, dir = null) {
+  const named = manifestTargets(manifest), real = dir && physicalPath(dir);
+  return !named.size || named.has('web') || (!!real && isFile(resolve(real, 'web', 'Cargo.toml')));
+}
+export function dirTargetsWeb(dir) {
+  const real = physicalPath(dir), manifest = real && resolve(real, 'app.json');
+  if (!manifest || !isFile(manifest)) return true;
+  try { return targetsWeb(parseManifest(readFileSync(manifest, 'utf8')), real); }
+  catch { return true; }
+}
+export function contractSourceDir(input) {
+  const written = writtenPath(input), lex = dirname(resolve(input)), phys = physicalPath(dirname(written));
+  if (!phys) return null;
+  const dir = phys !== physicalPath(lex) ? phys : lex;
+  return { written, dir, source: resolve(dir, basename(written)), app: basename(written) === 'app.contract' };
+}
+
 /** The host a `test`, `agent` or `verify` that names none runs on: the web when the manifest names it (`host.web`, a
  *  web store or binary) or names no platform at all, as an app `exact new` made does; else the first platform the
  *  manifest names (under `host`, `deploy.store` or `deploy.binaries`, as the build and deploy read them) that the verb
  *  drives on `os`, this machine's own first. With none, `host` is null and `why` says so in a line: a web run would
  *  check a host the app does not ship. */
 export function shippedHost(verb, manifest, os = process.platform) {
-  const named = new Set([manifest?.host, manifest?.deploy?.store, manifest?.deploy?.binaries].flatMap((table) => Object.keys(table ?? {})));
-  if (!named.size || named.has('web')) return { host: 'web' };
+  const named = manifestTargets(manifest);
+  if (targetsWeb(manifest)) return { host: 'web' };
   const own = { darwin: ['ios', 'macos'], win32: ['windows'], linux: ['linux'] }[os] ?? [];
   const order = [...new Set([...own, 'ios', 'macos', 'windows', 'linux', 'android'])];
   const leg = (p) => p in LEGS ? LEGS[p](os, verb) : `${verb} has no host for it`;
@@ -88,9 +109,10 @@ export function compilerWarnings(text, cwd = process.cwd()) {
 export const compilerError = (line) => /^.+:\d+:\d+ \[[\w-]+\] /.test(line);
 
 const checkWarning = /^(?:(.+):)?(\d+):(\d+) warning \[([\w-]+)\] (.*)/;
+const tsDiagnosticHeader = /^.+\(\d+,\d+\): error TS\d+:/;
 /** Whether `line` of a check's report, with or without its newline, is a warning: the compiler's form, or a
  * `warning: …` line. */
-export const checkWarningLine = (line) => line.startsWith('warning: ') || checkWarning.test(line);
+export const checkWarningLine = (line) => !tsDiagnosticHeader.test(line) && (line.startsWith('warning: ') || checkWarning.test(line));
 const checkDiagnostic = (severity, id, message, file, line = 0, col = 0) => ({ id, severity, message, file, line, col, end_col: col, related: [] });
 
 /** A failed check's report as `build --json` diagnostics: the web compiler's refusals of the plan built from
@@ -126,6 +148,7 @@ export function typeDiagnostics(report, source, { target = false } = {}) {
 export function checkWarnings(report, source) {
   const dir = dirname(source), at = (file) => relative(process.cwd(), resolve(dir, file));
   return report.split(/\r?\n/).flatMap((line) => {
+    if (tsDiagnosticHeader.test(line)) return [];
     const m = checkWarning.exec(line);
     if (m) return [checkDiagnostic('warning', m[4], m[5], !m[1] ? at(source) : existsSync(resolve(dir, m[1])) ? at(m[1]) : m[1], +m[2], +m[3])];
     return line.startsWith('warning: ') ? [checkDiagnostic('warning', 'typescript-warning', line.slice('warning: '.length), at('app.ts'))] : [];
@@ -187,13 +210,17 @@ export function webBuildFailure(stderr) {
   const ambientDiagnostic = (l) => /^.+:\d+:\d+: .+ is unavailable in data sources[;:]/.test(l);
   const failed = buildScriptFailures((stderr ?? '').trim().split(/\r?\n/));
   const all = failed.filter((l) => failed.said.has(l) || ambientDiagnostic(l) || !/^\s*(Compiling|Finished|Running)/.test(l) && !compilerWarnings(l).length);
-  const warnings = all.filter((l) => !ambientDiagnostic(l) && /^warning: /.test(l)), lines = all.filter((l) => failed.said.has(l) || ambientDiagnostic(l) || !/^\s*warning/.test(l));
+  const warnings = all.filter((l) => !ambientDiagnostic(l) && !tsDiagnosticHeader.test(l) && /^warning: /.test(l)), lines = all.filter((l) => failed.said.has(l) || ambientDiagnostic(l) || tsDiagnosticHeader.test(l) || !/^\s*warning/.test(l));
   // Keep TypeScript's lines (`app.ts(2,8): error TS…`), the shared ambient
   // check's file:line:col diagnostics, including paths with spaces, and its
   // refusals of package code (js/bake/src/typescript.mjs `capturedSources`).
   const packageRefusal = (l) => / (?:requires peer|imports Node's built-in|uses the DOM's|uses Node's|loads a module by a computed name|loads code from a string|uses the page's)|, (?:which is not installed|a native addon|which the checked capture did not resolve)|: not an npm package name and version| must be a constant the build reads without running|^(?:Error: )?(?:package declarations: )?two copies of |^(?:Error: )?package (?:declarations exceed|code exceeds) 64 MiB/.test(l);
   const marker = /^(error|[A-Z]\w*Error|E[A-Z]+)\b:?/;
-  const kept = (l) => failed.said.has(l) || marker.test(l.trim()) || /\): error TS\d+:|^(?:Error: )?(?:tsconfig: |module outside captured app: |source links are not captured: )|^note: /.test(l) || ambientDiagnostic(l) || compilerError(l) || packageRefusal(l) || /\bunoptimized$|\bnot on PATH\b|import\.meta\.env/.test(l);
+  // Rolldown's diagnostics under its `Build failed with N errors:` (`[UNRESOLVED_IMPORT] Could not resolve …` or
+  // `[plugin <name>]` followed by its thrown error), coloured even when piped; keep each headline, not the excerpt.
+  const ansi = /\x1b\[[0-9;?]*[A-Za-z]/g, plain = (l) => l.replace(ansi, '');
+  const bundlerError = (l) => /^\[(?:[A-Z][A-Z0-9_]*\] \S|plugin [^\]]+\])/.test(plain(l).trimStart());
+  const kept = (l) => failed.said.has(l) || marker.test(l.trim()) || bundlerError(l) || /\): error TS\d+:|^(?:Error: )?(?:tsconfig: |module outside captured app: |source links are not captured: )|^note: /.test(l) || ambientDiagnostic(l) || compilerError(l) || packageRefusal(l) || /\bunoptimized$|\bnot on PATH\b|import\.meta\.env/.test(l);
   const message = [];
   let last = -1; // the last line taken
   for (let i = 0; i < lines.length; i++) {
@@ -203,8 +230,13 @@ export function webBuildFailure(stderr) {
     // its launch failed in: the lines since the last one taken are that error, so a form no pattern here knows is
     // still said (LLP 1156.006.000 D16). Bun's trace stays out.
     if (/^error: .*failed the type check\b/.test(lines[i])) message.push(...lines.slice(last + 1, i).filter((l) => l.trim() && !/^\s+at |^Bun v\d/.test(l)).slice(-40));
-    message.push(lines[i]);
+    message.push(bundlerError(lines[i]) ? plain(lines[i]) : lines[i]);
     last = i;
+    if (/^\[plugin [^\]]+\]/.test(plain(lines[i]).trimStart()) && lines[i + 1]?.trim() && !/^\s+at |^Bun v\d/.test(lines[i + 1])) {
+      message.push(plain(lines[++i]));
+      last = i;
+      continue;
+    }
     // Its excerpt (contract/cli/src/excerpt.rs): the source line, then the caret under it.
     if (compilerError(lines[i])) {
       if (/^ \d+ \| /.test(lines[i + 1] ?? '')) message.push(...lines.slice(i + 1, i + 3)), i += 2, last = i;
@@ -364,22 +396,26 @@ const checksDesign = ([command, ...rest]) => ['check', 'eval', 'ir', 'gen', 'ser
 export async function run(options) {
   launcherRuns();
   const { args } = options;
-  if (!JSON_BUILDS.includes(args[0]) || !args.includes('--json') || args.includes('--help') || args.includes('-h')) return verbRun(options, null);
-  let said = false;
-  const reply = (object) => { said = true; console.log(JSON.stringify(object)); };
-  let status;
-  try { status = await verbRun(options, reply); }
-  catch (error) {
-    const message = String(error?.message ?? error);
-    console.error(message);
-    if (!said) reply({ code: 'build_failed', error: message });
-    return 1;
-  }
-  if (!said) reply({ code: 'build_failed', error: `${args[0]} ${status ? `failed (exit ${status})` : 'named no artifact'}; what it said is on stderr` });
-  return said && !status ? 0 : status || 1;
+  let release;
+  const holdCheckout = dir => { release ??= useShellCheckout(dir); };
+  try {
+    if (!JSON_BUILDS.includes(args[0]) || !args.includes('--json') || args.includes('--help') || args.includes('-h')) return await verbRun(options, null, holdCheckout);
+    let said = false;
+    const reply = (object) => { said = true; console.log(JSON.stringify(object)); };
+    let status;
+    try { status = await verbRun(options, reply, holdCheckout); }
+    catch (error) {
+      const message = String(error?.message ?? error);
+      console.error(message);
+      if (!said) reply({ code: 'build_failed', error: message });
+      return 1;
+    }
+    if (!said) reply({ code: 'build_failed', error: `${args[0]} ${status ? `failed (exit ${status})` : 'named no artifact'}; what it said is on stderr` });
+    return said && !status ? 0 : status || 1;
+  } finally { release?.(); }
 }
 
-async function verbRun({ dir, name, game = false, commit = null, exact2, args }, reply) {
+async function verbRun({ dir, name, game = false, commit = null, exact2, args }, reply, holdCheckout) {
   if (args[0] === 'tamber') { console.error('exact: rename the tamber verb to forma: use `bun exact.mjs forma`'); return 2; }
   // Before any process starts: which settings Bun loaded from this directory's `.env` files (LLP 1153 D4).
   noteBunLoaded();
@@ -558,6 +594,13 @@ async function verbRun({ dir, name, game = false, commit = null, exact2, args },
     console.error(`share: ${exactBuild}, so the iPhone build runs on Exact Build.`);
     process.env.EXACT_BUILD = '1';
   } else if (platform) {
+    // The preflight, before_build, and the native child all use the same checkout.
+    try { holdCheckout(dir); }
+    catch (error) {
+      console.error(error.message);
+      reply?.({ code: 'build_failed', error: error.message });
+      return log(1);
+    }
     const shells = await import(resolve(exact2, 'scripts/app-shells.mjs'));
     const named = shells.namesPlatform(existsSync(manifest) ? JSON.parse(readFileSync(manifest, 'utf8')) : {}, platform);
     const device = rest.includes('--device') || verb === 'share';
@@ -692,12 +735,12 @@ if (verb === 'contract') {
     if (!found.length) { console.error(`no test file matches ${named}`); return log(2); }
     tests.push(...found);
   }
-  let buildCheck;
+  let buildCheck, build;
   const checksApple = drivesNative && host !== 'windows';
   if (drivesWeb || drivesNative || verb === 'verify' && ['web', 'ios', 'windows'].includes(host)) {
     const { resolveApp } = await import(resolve(exact2, 'scripts/app.mjs'));
     const { privateWebBuild, privateNativeBuild } = await import(resolve(exact2, 'scripts/web-build.mjs'));
-    const build = (host === 'web' ? privateWebBuild : privateNativeBuild)(resolveApp(dir), verb);
+    build = (host === 'web' ? privateWebBuild : privateNativeBuild)(resolveApp(dir), verb);
     Object.assign(process.env, build.env);
     if (host !== 'web') await build.seed(host, { checkInDrive: checksApple });
     process.once('exit', code => build.close(code, buildCheck));
@@ -717,8 +760,22 @@ if (verb === 'contract') {
       process.env.EXACT_BUILD_CHECK_OUT = checked;
     }
     // A web build says every compiler warning each time; the drive says the new ones and a count (`warningLines`).
-    const built = drivesWeb ? await webBuildQuiet(spawned, [resolve(exact2, verbs['web-build'][0]), ...verbs['web-build'].slice(1)], dir)
-      : await script(['scripts/agent-build.mjs', host, '--app', name], [], [0, 2, 2]);
+    // Reuse the validated web check build when all inputs are unchanged unless `--no-cache` or `EXACT_NO_CACHE=1`.
+    let built;
+    if (drivesWeb) {
+      const noCache = process.env.EXACT_NO_CACHE === '1' || rest.includes('--no-cache');
+      const seeded = !noCache ? await build?.seed?.() : null;
+      if (seeded?.reused) {
+        for (const said of warningLines(dir, 'web', seeded.warnings ?? [])) console.error(said);
+        built = 0;
+      } else {
+        const result = await webBuildQuiet(spawned, [resolve(exact2, verbs['web-build'][0]), ...verbs['web-build'].slice(1)], dir);
+        built = result.code;
+        if (built === 0) await build?.publish?.(result.warnings);
+      }
+    } else {
+      built = await script(['scripts/agent-build.mjs', host, '--app', name], [], [0, 2, 2]);
+    }
     if (checked) {
       delete process.env.EXACT_BUILD_CHECK_OUT;
       try { process.env.EXACT_BUILD_CHECKED = buildCheck = readFileSync(checked, 'utf8'); rmSync(checked); } catch {}
@@ -766,12 +823,18 @@ if (verb === 'contract') {
     },
   } : undefined)));
   // Each file's agent owns its server, so it can restart between that file's tests.
+  // Multiple local web test files run inside one `agent.mjs` invocation so they share one browser pool.
   let failed = 0;
   const files = tests.length ? tests : (await import(resolve(exact2, 'scripts/app.mjs'))).authoredTests(dir);
+  const remoteWeb = host === 'web' && rest.some((a, i) => a === '--url' && !rest[i + 1]?.startsWith('/'));
+  if (host === 'web' && !remoteWeb && files.length > 1) {
+    const code = await script(verbs.test, [...files.flatMap(file => ['--test', file]), ...rest], 'inherit');
+    return log(stopped ? code || 128 + (constants.signals[stopped] ?? 0) : code);
+  }
   // Each file has its own agent. It tells the parent which simulator it checked before the next file starts.
   const checked = host === 'ios' && drivesNative && files.length > 1 ? new Map() : null;
   for (const file of files.length ? files : [resolve(dir, 'app.test.contract')]) {
-    if (files.length > 1) console.log(`# ${relative(process.cwd(), file)}`);
+    if (files.length > 1 && !rest.includes('--json')) console.log(`# ${relative(process.cwd(), file)}`);
     const code = await script(verbs.test, ['--test', file, ...rest], checked ? [0, 1, 2, 'ipc'] : 'inherit', checked ? {
       env: { EXACT_IOS_TEST_CHECKED: [...checked].map(entry => entry.join(':')).join(',') },
       piped: child => child.on('message', message => {
@@ -821,8 +884,9 @@ async function webBuildQuiet(spawned, args, dir) {
     }
   }, { EXACT_WARNINGS_WHOLE: '1' }); // each warning, which `warningLines` groups and lists
   await Promise.all(streams);
-  for (const said of warningLines(dir, 'web', [...new Set(warnings)])) console.error(said);
-  return code;
+  const uniqueWarnings = [...new Set(warnings)];
+  for (const said of warningLines(dir, 'web', uniqueWarnings)) console.error(said);
+  return { code, warnings: uniqueWarnings };
 }
 
 /** What the web build's wasm-bindgen CLI processes in a workspace's graph resolved for wasm32 (`cargo metadata
@@ -880,7 +944,7 @@ export async function reportAndroidLock(dir) {
     mavenCoordinates, mavenGraph, runGradle } = await import('./agent-android.mjs');
   const { androidPackageId, resolveApp } = await import('./app.mjs');
   const { androidImplementations } = await import('../js/bake/src/typescript.mjs');
-  const { androidLibraryArgs } = await import('./android-manifest.mjs');
+  const { androidLibraryArgs, withCallsPush } = await import('./android-manifest.mjs');
   const { mavenRepositories } = await import('./android-maven.mjs');
   const { contractTool, ROOT } = await import('./tools.mjs');
   const app = resolveApp(dir, { useOutput: false }), command = androidLockCommand(app);
@@ -892,7 +956,7 @@ export async function reportAndroidLock(dir) {
   compiler.done();
   if (plan.status !== 0) throw new Error(`${lock}: could not read Android dependencies: ${plan.stderr || plan.error?.message}`);
   const { uses, extensions } = JSON.parse(plan.stdout);
-  const bound = androidImplementations(dir, extensions), maven = mavenCoordinates(app, bound), repos = mavenRepositories(app, bound, maven);
+  const bound = withCallsPush(androidImplementations(dir, extensions), uses.includes('callsPush')), maven = mavenCoordinates(app, bound), repos = mavenRepositories(app, bound, maven);
   if (!maven.length) return `${lock}: the app and its bound packages declare no Maven libraries`;
   if (!existsSync(resolve(dir, 'gradle-verification.xml'))) return `${lock}: gradle-verification.xml is missing. Run ${command}`;
   const env = androidJavaEnv(process.env);
@@ -922,11 +986,14 @@ async function lockRustApp(dir) {
   const authored = authoredWorkspace(dir);
   if (!authored) {
     if (!appCrates(dir).length && !existsSync(resolve(shellsDir(dir), 'Cargo.toml'))) return `${dir}: no Rust here yet; a native verb (bun exact.mjs ios, mac, linux, android, windows) brings it`;
-    const { workspace } = ensureShells(dir);
-    // The GPU crates' lock is their own (LLP 1153.003 D5.1): Cargo.gpu.lock, captured by the same rule.
-    const gpu = ensureGpuShells(dir), said = [lockShells(dir, workspace), ...(gpu ? [lockShells(dir, gpu, resolve(dir, GPU_LOCK))] : [])];
-    const found = gpu && bindgenFinding(dir, gpu, options);
-    return [...said, ...(found ? [found] : [])].join('\n');
+    const release = useShellCheckout(dir);
+    try {
+      const { workspace } = ensureShells(dir);
+      // The GPU crates' lock is their own (LLP 1153.003 D5.1): Cargo.gpu.lock, captured by the same rule.
+      const gpu = ensureGpuShells(dir), said = [lockShells(dir, workspace), ...(gpu ? [lockShells(dir, gpu, resolve(dir, GPU_LOCK))] : [])];
+      const found = gpu && bindgenFinding(dir, gpu, options);
+      return [...said, ...(found ? [found] : [])].join('\n');
+    } finally { release(); }
   }
   const workspace = authored, lock = resolve(workspace, 'Cargo.lock');
   const before = existsSync(lock) ? readFileSync(lock, 'utf8') : '';

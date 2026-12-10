@@ -11,7 +11,7 @@ impl Parser {
         let name = self.str_lit("a declared family name")?;
         self.names.names.insert(span, name_span);
         if self.eat_punct("=") {
-            let source = self.str_lit("a TTF or OTF source path")?;
+            let source = self.str_lit("a TTF, OTF or WOFF2 source path")?;
             self.newline()?;
             return Ok(FontDecl {
                 name,
@@ -67,7 +67,7 @@ impl Parser {
                 false
             };
             p.expect_punct("=")?;
-            let source = p.str_lit("a TTF or OTF source path")?;
+            let source = p.str_lit("a TTF, OTF or WOFF2 source path")?;
             p.newline()?;
             Ok(FontFaceDecl {
                 weight: Some([low, high]),
@@ -124,6 +124,7 @@ impl Parser {
                         | Step::AnswerStream { .. }
                         | Step::AnswerSource { .. }
                         | Step::HoldFetch { .. }
+                        | Step::HoldSource { .. }
                         | Step::Prefer { .. }
                         | Step::PreferExtension { .. }
                 )
@@ -431,18 +432,25 @@ impl Parser {
         })
     }
 
-    /// `clock until state <path> == <literal> within <ms>` (rules/DEFERRED.md,
+    /// `clock until state <path> == <literal> within <ms>` or
+    /// `clock until state.<record> == <literal> within <ms>` (rules/DEFERRED.md,
     /// "Agent API", 2026-10-26), after `until`: the driver's own words, the
     /// literal as JSON text.
     fn clock_until(&mut self) -> R<String> {
         if !self.at_ident("state") {
             return self.err(
                 "syntax-expected-step",
-                "`clock until` takes `state <name> == <literal> within <ms>`",
+                "`clock until` takes `state <name> == <literal> within <ms>` or `state.<record> == <literal> within <ms>`",
             );
         }
         self.next();
+        let dotted = self.eat_punct(".");
         let path = self.state_path()?;
+        let subject = if dotted {
+            format!("state.{path}")
+        } else {
+            format!("state {path}")
+        };
         self.expect_punct("==")?;
         let value = if self.eat_punct("[") {
             let mut items = Vec::new();
@@ -450,17 +458,17 @@ impl Parser {
                 if !items.is_empty() {
                     self.expect_punct(",")?;
                 }
-                items.push(self.until_scalar(&path)?);
+                items.push(self.until_scalar(&subject)?);
             }
             format!("[{}]", items.join(","))
         } else {
-            self.until_scalar(&path)?
+            self.until_scalar(&subject)?
         };
         if !self.at_ident("within") {
             let found = describe(&self.peek_kind().clone());
             return self.err(
                 "syntax-expected-step",
-                format!("expected `within <ms>` after `clock until state {path} == {value}`, found {found}: the wall-clock bound"),
+                format!("expected `within <ms>` after `clock until {subject} == {value}`, found {found}: the wall-clock bound"),
             );
         }
         self.next();
@@ -471,11 +479,11 @@ impl Parser {
                 format!("`within` takes whole milliseconds, up to an hour, not {ms}"),
             );
         }
-        Ok(format!("until state {path} == {value} within {ms}"))
+        Ok(format!("until {subject} == {value} within {ms}"))
     }
 
     /// One scalar of `clock until state`'s literal, as JSON text.
-    fn until_scalar(&mut self, path: &str) -> R<String> {
+    fn until_scalar(&mut self, subject: &str) -> R<String> {
         let token = self.next();
         Ok(match token.kind {
             TokenKind::Str(s) => json_string(&s),
@@ -489,7 +497,7 @@ impl Parser {
                 return Err(SyntaxError {
                     id: "syntax-expected-step",
                     message: format!(
-                        "`clock until state {path} ==` takes a string, a number, true, false, null or a list of them, not {}",
+                        "`clock until {subject} ==` takes a string, a number, true, false, null or a list of them, not {}",
                         describe(&other)
                     ),
                     span: token.span,
@@ -1004,6 +1012,17 @@ impl Parser {
                 let prefix = self.launch_str("drop stream", "a URL prefix")?;
                 Step::DropStream { prefix, span }
             }
+            // @ref LLP 1103 D5a — `hold source <name>`, `release source <name>`.
+            "hold" if self.at_ident("source") => {
+                self.next();
+                let source = self.source_fault_name("hold source")?;
+                Step::HoldSource { source, span }
+            }
+            "release" if self.at_ident("source") => {
+                self.next();
+                let source = self.source_fault_name("release source")?;
+                Step::ReleaseSource { source, span }
+            }
             "hold" => self.hold_or_release_fetch(true, span)?,
             "release" => self.hold_or_release_fetch(false, span)?,
             "answer" if self.at_ident("source") => {
@@ -1112,7 +1131,7 @@ impl Parser {
                         return self.err(
                             "syntax-expected-step",
                             format!(
-                                "`expect` reads `tree`, `text`, `state`, `sent`, `disabled`, `enabled`, `focused`, `layout`, `refusal`, `sound`, `midi`, `wakelock`, `mediasession`, `drag`, `perf`, or `no failures`, found {}",
+                                "`expect` reads `tree`, `text`, `state`, `sent`, `fetch`, `disabled`, `enabled`, `focused`, `layout`, `refusal`, `sound`, `midi`, `wakelock`, `mediasession`, `drag`, `perf`, or `no failures`, found {}",
                                 describe(&other)
                             ),
                         )
@@ -1168,6 +1187,14 @@ impl Parser {
                             span,
                         }
                     }
+                    "open" | "closed" => {
+                        let target = self.str_lit("a testId")?;
+                        Step::ExpectOpen {
+                            target,
+                            open: what == "open",
+                            span,
+                        }
+                    }
                     "focused" => Step::ExpectFocused {
                         target: self.str_lit("a testId")?,
                         span,
@@ -1200,6 +1227,23 @@ impl Parser {
                             span,
                         }
                     }
+                    "name" => {
+                        let target = self.str_lit("a testId")?;
+                        self.expect_punct("==")?;
+                        let value_span = self.peek().span;
+                        let value = self.str_lit("the accessible name")?;
+                        // Match the driver's ECMAScript trim for observed names.
+                        if value.chars().all(|c| {
+                            c == '\u{feff}' || (c.is_whitespace() && c != '\u{0085}')
+                        }) {
+                            return Err(SyntaxError {
+                                id: "syntax-expected-step",
+                                message: "`expect name` takes a non-empty name: a node with an empty accessible name always fails this step".into(),
+                                span: value_span,
+                            });
+                        }
+                        Step::ExpectName { target, value, span }
+                    }
                     "wakelock" => {
                         let held = if self.at_ident("held") {
                             true
@@ -1225,18 +1269,21 @@ impl Parser {
                     }
                     "state" => self.expect_state(span)?,
                     "sent" => self.expect_sent(span)?,
+                    "fetch" => self.expect_fetch(span)?,
                     other => {
                         // r32 t1 tried `expect value` for a field.
                         let hint = if other == "value" || other == "checked" {
                             "; `expect text` reads a control's value too (a checkbox with a `checked` binding reads `true` or `false`)"
                         } else if other == "focus" {
                             "; for the node that holds the focus, write `expect focused \"<testId>\"`"
+                        } else if other == "close" {
+                            "; for a closed popover or dialog, write `expect closed \"<testId>\"`"
                         } else {
                             ""
                         };
                         return self.err(
                             "syntax-expected-step",
-                            format!("`expect` reads `tree`, `text`, `state`, `sent`, `disabled`, `enabled`, `focused`, `layout`, `refusal`, `sound`, `midi`, `wakelock`, `mediasession`, `drag`, `perf`, or `no failures`, not `{other}`{hint}"),
+                            format!("`expect` reads `tree`, `text`, `name`, `state`, `sent`, `fetch`, `disabled`, `enabled`, `open`, `closed`, `focused`, `layout`, `refusal`, `sound`, `midi`, `wakelock`, `mediasession`, `drag`, `perf`, or `no failures`, not `{other}`{hint}"),
                         );
                     }
                 }

@@ -64,6 +64,12 @@ extension Presenter {
         if mount.transform != viewport.transform { mount.transform = viewport.transform }
         if mount.bounds != viewport.bounds { mount.bounds = viewport.bounds }
         if mount.center != viewport.center { mount.center = viewport.center }
+        if fixedOverlay.viewportHolder.superview != nil {
+            placeViewportFixedHolder()
+        }
+    }
+
+    func placeViewportFixedHolder() {
         let fixed = fixedOverlay.viewportHolder, m = pageMargins
         let fixedBounds = CGRect(origin: CGPoint(x: -m.left, y: -m.top), size: viewport.bounds.size)
         if fixed.transform != viewport.transform { fixed.transform = viewport.transform }
@@ -71,14 +77,9 @@ extension Presenter {
         if fixed.center != viewport.center { fixed.center = viewport.center }
     }
 
-    /// Writes `amount` as the session viewport's visual-viewport keyboard inset: through D14's writer
-    /// under the owner layout (LLP 1123 stage 5), or `keyboardViewportInset` under legacy layout.
+    /// Writes `amount` as the session viewport's visual-viewport keyboard inset through D14's writer (LLP 1123).
     func applyViewportKeyboardInset(_ amount: CGFloat) {
         let owner = viewport.superview ?? viewport
-        guard session?.ownerLayout == true else {
-            keyboardViewportInset.apply(amount, to: viewport)
-            return
-        }
         if amount > 0 {
             pinnedRoom.adoptImplicit(viewport, in: owner)
         } else if viewport.writtenWhole || documentFixed || dialogs.top != nil || keyboardTop == nil {
@@ -88,7 +89,7 @@ extension Presenter {
     }
 
     /// Whether any descendant scroller of `route` already holds a non-zero kernel keyboard term
-    /// under the owner layout (`RouteController.fitContentViewport` paired-search fallback check).
+    /// (`RouteController.fitContentViewport` paired-search fallback check).
     package func hasKeyboardScroller(in route: NodeView) -> Bool {
         scrollers.contains { id in
             guard let node = views[id], node.isDescendant(of: route) else { return false }

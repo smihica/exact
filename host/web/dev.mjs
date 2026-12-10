@@ -4,7 +4,8 @@
 // carrier and installer stay loopback-only. Games serve HTTP during the first build.
 import { buildingServer } from '../../game/dev.mjs';
 import { bundleHostModule } from '../web-js/glue.mjs';
-import { acceptModuleReply, failedPhase, phased, phasedAsync } from './dev-phase.mjs';
+import { checkWebPlanBuffers } from '../web-js/module.mjs';
+import { acceptModuleReply, designBatch, failedPhase, phased, phasedAsync, scrubBatch } from './dev-phase.mjs';
 import { cacheBuildInputs, readDevBuilds as readBuilds, nativeWatchPaths, watchDirectoryInputs, watchModuleSources } from './dev-watch.mjs';
 import { directoryInputNames } from '../../scripts/cargo-dep-info.mjs';
 import { spawn, spawnSync } from 'node:child_process';
@@ -28,7 +29,8 @@ import { webPortRange } from '../../scripts/agent-launch.mjs';
 import { developmentOpenPage, localInstaller } from './local-install.mjs';
 import { attachDevControls, createLaunchGate, parseDevLaunchFlags } from './dev-keys.mjs';
 import { childTreeOptions, claimDevLoop, runBuildTree, startupBuilds, stopBuildTree } from './dev-startup.mjs';
-import { loopWebDist } from '../../scripts/web-build.mjs';
+import { loopWebDist, requireWebOutput, resolveOutputParent, webBuildPath } from '../../scripts/web-build.mjs';
+import { foreignBeside } from './generations.mjs';
 import { designPath, frameOnlyByTool, formaServer } from '../../scripts/forma-server.mjs';
 import { pluginOnLoopback, remoteArgs } from '../../scripts/forma-remote.mjs'; import { openRemoteCanvas } from '../../scripts/forma-canvas.mjs';
 import { designDigest, patchDesign } from '../../scripts/forma-patch.mjs';
@@ -43,6 +45,7 @@ const arg = (name, fallback) => { const i = argv.indexOf(name); return i >= 0 ? 
 // The dev wasm links every capability (LLP 1047 D7): a new plan that adds
 // one restarts in place, never waiting on a wasm rebuild.
 const buildEnv = {...developmentBuildEnv(),EXACT_UPDATE_TRUST:'development',EXACT_WEB_LINK:'all'};
+if (process.env.EXACT_WEB_DIST) { const out = webBuildPath(process.cwd(), process.env.EXACT_WEB_DIST), path = resolveOutputParent(out.path), foreign = foreignBeside(path); requireWebOutput({ arg: out.arg, path }); if (foreign) { console.error(foreign); process.exit(2); } }
 let app, appDesign;
 try { app = resolveApp(arg('--app', undefined)); appDesign = designPath(app.dir); } catch (e) { console.error(e.message); process.exit(2); }
 if ((app.manifest.host?.web?.base ?? '/') !== '/') { console.error('host.web.base: the web/native development loop requires /; use web-build --out dist and serve dist, which rebuilds on edits'); process.exit(2); }
@@ -104,6 +107,7 @@ let lastFailed = new Set(), failedInputs = new Set();
 const plan = resolve(dist, 'app.plan');
 const graphPath = resolve(dist, 'bake.json');
 buildEnv.EXACT_DEV_BAKE = graphPath;
+if (producersOnly) buildEnv.EXACT_BAKE_SNAPSHOT = '1'; else delete buildEnv.EXACT_BAKE_SNAPSHOT;
 async function currentWebBuild() {
   if (!(producersOnly ? existsSync(plan) : await builtAppMatches(dist, app))) return false;
   try {
@@ -254,17 +258,6 @@ const DESIGN_FRAME = 32 * 1024;
 const designNotice = (s) => ({ kind: 'forma-batch', structure: s.structure, base: s.design, design: s.design, tokens: [], ...(s.scrub ? { scrub: s.scrub } : {}) }); // a scrub's mark kept
 // The TypeScript producer's last design (`{structure, digest, tokens}`).
 let moduleDesign = null;
-/** The batch and snapshot from design `from` to `to`, or null when the
- * structure differs (a token's name included). */
-function designBatch(from, to) {
-  if (from.structure !== to.structure || from.tokens.length !== to.tokens.length
-    || from.tokens.some((t, i) => t.name !== to.tokens[i].name)) return null;
-  const same = (a, b) => a.value === b.value && a.slices.length === b.slices.length && a.slices.every((s, i) => s === b.slices[i]);
-  return {
-    batch: { kind: 'forma-batch', structure: to.shape, base: from.digest, design: to.digest, tokens: to.tokens.filter((t, i) => !same(t, from.tokens[i])) },
-    snapshot: { kind: 'forma-snapshot', structure: to.shape, base: null, design: to.digest, tokens: to.tokens },
-  };
-}
 function pushDesign({ batch, snapshot }) {
   // Serving as another loop's producers, that loop is the one source of
   // batches (relayed onto these streams), so a resident loop sends none.
@@ -279,14 +272,6 @@ function pushDesign({ batch, snapshot }) {
 function scrubShown(live, frame) {
   const mark = (e) => (e && frame ? { ...e, scrub: frame } : e);
   if (live.batch?.tokens.length) pushDesign({ batch: mark(live.batch), snapshot: mark(live.snapshot) }); else if (live.snapshot) designSnapshot = mark(live.snapshot);
-}
-/** A scrub's batch and snapshot from design `from` to `to` (LLP 1121 stage
- * 4, commit 6): by the design's shape, since the TypeScript producer's scrub
- * design is unbaked and its plan structure is not the generation's. */
-function scrubBatch(from, to) {
-  if (from.shape !== to.shape || from.tokens.length !== to.tokens.length
-    || from.tokens.some((t, i) => t.name !== to.tokens[i].name)) return null;
-  return designBatch({ ...from, structure: to.structure }, to);
 }
 // A scrub's previews and its end, asked of the resident compiler (dev.rs's
 // `scrub`/`restore` lines, the TypeScript producer's `{scrub}` request).
@@ -505,6 +490,7 @@ function captureGeneration(reuseCurrentAssets = false, tableUpdate = null) {
   // Match the retained dev cache quota in serve.mjs.
   if ([planBytes, ...files.values()].some((body) => body.length > 64 * 1024 * 1024)
     || [...files.values()].reduce((sum, body) => sum + body.length, 0) > 4 * 1024 * 1024 * 1024) throw new Error('generation exceeds the payload budget');
+  if (!producersOnly && !tableUpdate) checkWebPlanBuffers([['app.plan', planBytes], ...[...files].filter(([n]) => isEntryFile(n) && n.endsWith('.plan'))]);
   const envelope = webEnvelope(app, planBytes, assets);
   const generation = devGenerationDigest({ sha256: envelope.plan.sha256, bytes: planBytes.length }, assets, module, rust);
   const prefix = `/__dev/generation/${epoch}/${seq}/`;
@@ -711,12 +697,16 @@ async function startModuleCompiler() {
         // While a scrub previews, the builds stay on it: a value-only edit
         // changes only what its end restores; a generation ends it. A
         // released scrub's edit (what it wrote) goes from it, and ends it.
-        if (live && moduleScrubbed && moduleReleased) live.batch = scrubBatch(moduleScrubbed, reply.design)?.batch ?? live.batch;
-        if (!live || moduleReleased) { moduleScrubbed = null; moduleReleased = false; }
         const source = designBytes() === request.design ? request.design : null;
-        if (reply.design) { moduleDesign = reply.design; designSource = source; }
-        if (live && moduleScrubbed) continue;
         if (live) {
+          if (moduleScrubbed && moduleReleased) live.batch = scrubBatch(moduleScrubbed, reply.design)?.batch ?? live.batch;
+          if (moduleReleased) {
+            moduleScrubbed = null;
+            moduleReleased = false;
+          }
+          moduleDesign = reply.design;
+          designSource = source;
+          if (moduleScrubbed) continue;
           // No generation, but the map may have moved (an edit of locations
           // only, under the same plan): the fresh one is kept and said.
           // Only for the plan the builds run: a value edit changes the plan
@@ -734,12 +724,22 @@ async function startModuleCompiler() {
           }
           continue;
         }
-        designSnapshot = null; designSource = source; forma?.compete(); // a new plan ends a scrub
         moduleCards(candidate, app.id);
         const previous = currentModule;
         currentModule = candidate;
         seq++;
-        try { captureGeneration(true); } catch (error) { currentModule = previous; throw error; }
+        try {
+          captureGeneration(true);
+        } catch (error) {
+          currentModule = previous;
+          throw error;
+        }
+        moduleScrubbed = null;
+        moduleReleased = false;
+        if (reply.design) moduleDesign = reply.design;
+        designSnapshot = null;
+        designSource = source;
+        forma?.compete(); // a new plan ends a scrub
         if (previous) pending.set(seq, { saved: request.saved, ready: Date.now() });
         sayReady(`module generation ready in ${Date.now() - request.started} ms (producer ${produced-request.started} ms, publish ${Date.now()-produced} ms); restart with carry, no native rebuild`);
         push(announcement());

@@ -21,7 +21,7 @@ extension Presenter {
         guard inlineHoverTransition == generation else { return }
         if let next, inlineEnabled(next) {
             #if !os(macOS)
-            if let old = hovered { hover(old, false) }
+            guard leaveHoverForInline(for: next) else { return }
             #endif
             guard inlineHoverTransition == generation else { return }
             hoveredInline = next
@@ -52,7 +52,7 @@ extension NodeView {
     }
     /// What a face draws of it: the runs `visibility` hides are left out, and an `aria-hidden` run is kept.
     var drawnParagraphText: String {
-        if props["markup"] == "markdown", props["text"] != nil { return drawnContent }
+        if usesAtomMarkup, props["text"] != nil { return drawnContent }
         guard !inlineText.isEmpty else { return paragraphText }
         return inlineText.lazy.filter { $0.paints && $0.isVisibleForReading }.map(\.readingText).joined()
     }
@@ -62,7 +62,7 @@ extension NodeView {
     var spokenParagraphText: String { spokenParagraphText(excluding: []) }
 
     func spokenParagraphText(excluding: Set<UInt32>) -> String {
-        if props["markup"] == "markdown", props["text"] != nil { return spokenContent }
+        if usesAtomMarkup, props["text"] != nil { return spokenContent }
         guard inlineText.contains(where: { $0.props["accessibilityElementsHidden"] == "true" || excluding.contains($0.id) }) else {
             return drawnParagraphText
         }
@@ -144,22 +144,48 @@ extension NodeView {
         let words = spokenParagraphText.trimmingCharacters(in: .whitespacesAndNewlines)
         return words.isEmpty || words == label ? nil : words
     }
+    /// Whether every visible painted word in this paragraph is `aria-hidden`, with
+    /// no authored label or exposed inline/atom child, so it has nothing to say.
+    var allWordsAriaHidden: Bool {
+        isParagraph && authoredLabel == nil && !inlineText.isEmpty
+            && !drawnParagraphText.isEmpty && spokenParagraphText.isEmpty
+            && interactiveRuns.isEmpty && !hasReaderAtoms
+    }
+
     func updateTextAccessibility() {
         guard isParagraph else { return }
+        let hiddenAll = allWordsAriaHidden
         let label = props["accessibilityLabel"] ?? spokenParagraphText
         #if os(macOS)
         // A live-region or dialog role is a group holding these words (`updateRoleAccessibility`).
-        guard groupSubrole == nil else { setAccessibilityElement(true); lastAccessibilityWrite.text = nil; return }
+        guard groupSubrole == nil else {
+            setAccessibilityElement(!hiddenAll)
+            lastAccessibilityWrite.text = nil
+            return
+        }
         // Each AppKit setter asks the view for its attribute names, and a
         // list's scroll rewrites every paragraph it rebinds or makes: what
         // is written again only differs. `updateRoleAccessibility` and a
         // label of the props' forget what was written when they write over it.
         let level = headingLevel
-        let written = TextAccessibilityWrite(heading: level, value: level == nil ? spokenValue ?? label : nil, label: label)
+        let written = TextAccessibilityWrite(
+            element: !hiddenAll,
+            heading: hiddenAll ? nil : level,
+            value: hiddenAll ? nil : (level == nil ? spokenValue ?? label : nil),
+            label: hiddenAll ? "" : label
+        )
         let last = lastAccessibilityWrite.text
         guard last != written else { return }
+        if hiddenAll {
+            setAccessibilityElement(false)
+            if accessibilitySubrole() != nil { setAccessibilitySubrole(nil) }
+            setAccessibilityValue(nil)
+            setAccessibilityLabel(nil)
+            lastAccessibilityWrite.text = written
+            return
+        }
         // A paragraph rebound to another item (a list's row) keeps its role: only its words are written.
-        let role = last == nil || (last?.heading == nil) != (level == nil)
+        let role = last == nil || last?.element == false || (last?.heading == nil) != (level == nil)
         if role {
             setAccessibilityElement(true)
             if accessibilitySubrole() != nil { setAccessibilitySubrole(nil) }
@@ -179,7 +205,7 @@ extension NodeView {
         // UIKit does not visit a container's children when it is itself an
         // accessibility element. Expose the paragraph plus its link/atom targets.
         // An image in the text is read in its words (LLP 1011.002 D4): no run of its own.
-        let wantElement = interactiveRuns.isEmpty && !hasReaderAtoms
+        let wantElement = interactiveRuns.isEmpty && !hasReaderAtoms && !hiddenAll
         if heldAccessibilityElement != wantElement { isAccessibilityElement = wantElement }
         let currentTraits = heldAccessibilityTraits
         var nextTraits = currentTraits
@@ -213,7 +239,8 @@ extension NodeView {
         let paragraph = ParagraphAccessibility(owner: self)
         paragraph.accessibilityLabel = props["accessibilityLabel"] ?? spokenParagraphText
         paragraph.accessibilityValue = spokenValue
-        paragraph.accessibilityLanguage = presenter?.documentLanguage
+        let lang = paragraphLanguage
+        paragraph.accessibilityLanguage = lang.isEmpty ? nil : lang
         paragraph.accessibilityTraits = headingLevel != nil ? [.staticText, .header] : .staticText
         paragraph.accessibilityFrameInContainerSpace = contentBox()
         return [paragraph] + children
@@ -274,6 +301,7 @@ extension NodeView {
 /// What `updateTextAccessibility` last wrote of a paragraph: its heading
 /// level (a static text without one), its value and its label.
 struct TextAccessibilityWrite: Equatable {
+    var element = true
     var heading: Int?
     var value: String?
     var label: String
@@ -338,7 +366,8 @@ private final class InlineAccessibility: NSAccessibilityElement, InspectionOwned
     }
     override func accessibilityPerformPress() -> Bool {
         guard owner?.canActivateInline(id) == true else { return false }
-        DispatchQueue.main.async { [weak owner, id] in _ = owner?.activateInline(id) }
+        let incarnation = owner?.incarnation // a list may renew it for another item before then
+        DispatchQueue.main.async { [weak owner, id] in if owner?.incarnation == incarnation { _ = owner?.activateInline(id) } }
         return true
     }
     // VoiceOver's show menu: the `contextmenu` of the run or the nearest run
@@ -350,14 +379,15 @@ private final class InlineAccessibility: NSAccessibilityElement, InspectionOwned
 }
 #else
 private final class InlineAccessibility: UIAccessibilityElement, InspectionOwned {
-    weak var owner: NodeView?
+    @NodeRef var owner: NodeView?
     package let id: UInt32
     var inspectionViewId: UInt32? { id } // the run's own view (LLP 1080.002 D5)
     init(owner: NodeView, run: InlineText, text: NSString) {
-        self.owner = owner; id = run.id
+        _owner = NodeRef(wrappedValue: owner); id = run.id
         super.init(accessibilityContainer: owner)
         accessibilityIdentifier = run.props["testId"]
-        accessibilityLanguage = owner.presenter?.documentLanguage
+        let lang = owner.paragraphLanguage
+        accessibilityLanguage = lang.isEmpty ? nil : lang
         accessibilityLabel = owner.inlineName(run, text: text)
         accessibilityTraits = !(run.props["href"] ?? "").isEmpty || run.props["accessibilityRole"] == "link" ? .link : run.props["accessibilityRole"] == "button" ? .button : .staticText
         if owner.presenter?.inlineAriaUnavailable(id) == true { accessibilityTraits.insert(.notEnabled) }
@@ -396,8 +426,8 @@ final class ParagraphAccessibility: UIAccessibilityElement, InspectionOwned {
         get { owner?.appendingActions(to: super.accessibilityCustomActions, offeredBy: self) }
         set { super.accessibilityCustomActions = newValue }
     }
-    weak var owner: NodeView?
-    init(owner: NodeView) { self.owner = owner; super.init(accessibilityContainer: owner) }
+    @NodeRef var owner: NodeView?
+    init(owner: NodeView) { _owner = NodeRef(wrappedValue: owner); super.init(accessibilityContainer: owner) }
     #if os(iOS)
     /// A draggable node's drag around the paragraph (D9)
     override var accessibilityDragSourceDescriptors: [UIAccessibilityLocationDescriptor]? {

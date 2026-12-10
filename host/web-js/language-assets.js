@@ -219,7 +219,8 @@ export function prepareLanguages(rows, base) {
       Chosen.tag = shown[0];
       launch.finish();
       try {
-        mount();
+        const deferred = mount();
+        if (deferred?.then) await deferred;
         // A sliced list still has the server's text in its waiting rows.
         if (translating) adoptAll();
       } catch (error) {
@@ -277,9 +278,10 @@ export async function renderedAnswers(named) {
         if (!text) throw new Error('checkpoint unavailable');
         named.textContent = text;
       }
-      checkpoint();
+      checkpoint(!!named.dataset.src);
       return;
     } catch (error) {
+      if (error?.launchFault) throw error;
       launch.report('checkpoint read failed: ' + error, document.documentElement.lang);
       launch.reveal();
       await retryAdoption();

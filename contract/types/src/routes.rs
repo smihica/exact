@@ -381,10 +381,12 @@ pub fn expand_path(
     scope: &Scope,
     shapes: &Shapes,
 ) -> Result<Expr, TypeError> {
-    let unknown = || TypeError {
-        id: "route-unknown",
-        message: "`path()` needs a known route name and its exact parameter count".into(),
-        span,
+    let unknown = || {
+        TypeError::rejected(
+            "route-unknown",
+            "`path()` needs a known route name and its exact parameter count",
+            span,
+        )
     };
     let Some(table) = &shapes.routes else {
         return err("route-unknown", "declare `routes` to use `path()`", span);
@@ -409,11 +411,7 @@ pub fn expand_path(
                 })
                 .collect::<Vec<_>>(),
         )
-        .map_err(|e| TypeError {
-            id: "route-unknown",
-            message: e.message,
-            span,
-        })?;
+        .map_err(|e| TypeError::rejected("route-unknown", e.message, span))?;
     let route = table
         .routes
         .iter()
@@ -427,11 +425,15 @@ pub fn expand_path(
         }
         if segment.starts_with(':') {
             let arg = values.next().expect("arity checked");
+            // A number's text is a template's, `${n}`, not a call: an app's
+            // `fn toString` must not take it (lowering emits the roster's
+            // `encodeRouteSegment` around each value itself, for the same reason).
             let value = match infer(arg, scope, shapes)? {
                 ty if ty.is_string() => arg.clone(),
-                Ty::Number => Expr::Call("toString".into(), vec![arg.clone()], arg.span()),
+                Ty::Number => Expr::Template(vec![TemplatePart::Expr(arg.clone())], arg.span()),
                 ty => {
-                    return err(
+                    return err_if_unknown(
+                        &ty,
                         "type-argument",
                         format!("`path()` expects a string or number, given `{ty}`"),
                         arg.span(),
@@ -486,8 +488,8 @@ pub(super) fn pages_source(
         );
     };
     let mut params = Vec::with_capacity(args.len());
-    for arg in args {
-        params.push(match arg {
+    for (i, arg) in args.iter().enumerate() {
+        let literal = match arg {
             Expr::Number(..) => Ty::Number,
             Expr::Str(..) => Ty::String,
             Expr::Bool(..) => Ty::Bool,
@@ -501,7 +503,13 @@ pub(super) fn pages_source(
                     other.span(),
                 )
             }
-        });
+        };
+        // A declared `source`'s parameter types the literal it takes, so a
+        // member of its enum is that enum, as in a resource's call.
+        let scope = Scope::default();
+        params.push(
+            crate::declared::argument(arg, i, source, &literal, &scope, shapes).unwrap_or(literal),
+        );
     }
     let list = Ty::List(Box::new(Ty::String));
     record_source(ct, source, params, list, false, field.span, shapes)

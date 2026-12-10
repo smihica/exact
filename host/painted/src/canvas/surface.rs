@@ -67,23 +67,29 @@ impl<D: DataSource + Default> CanvasHost<D> {
     /// bar): a touch (0 down, 1 up, 2 move, 3 cancel) at (`x`, `y`), pixels
     /// from the bar's own top left. What it pressed commits, and the page
     /// paints with it.
-    pub fn bar(&mut self, which: i32, what: i32, x: f32, y: f32) {
+    pub fn bar(&mut self, which: i32, what: i32, x: f32, y: f32, tool: i32) {
         self.end_scroll();
         let now = self.now();
         let (x, y) = (x / self.scale, y / self.scale);
-        self.p.bar_event(which, what, x, y, now);
+        self.p.bar_tool(which, what, (x, y), tool, now);
+        #[cfg(target_os = "android")]
+        self.hovering.bar_changed(which, what, tool);
     }
 
     /// What happened in the window the reader made for surface `serial`
     /// ([`crate::presenter::top::event`]): a touch (0 down, 1 up, 2 move,
-    /// 3 cancel) at (`x`, `y`), pixels from the window's own top left; the
-    /// system dismissed it (8); the reader could not make it (9); a key
-    /// (16 and up).
-    pub fn surface(&mut self, serial: u32, what: i32, x: f32, y: f32) {
+    /// 3 cancel) at (`x`, `y`), pixels from the window's own top left, with
+    /// Android's `MotionEvent` tool type on down and up; the system dismissed it (8);
+    /// the reader could not make it (9); a press on the backdrop outside an alert
+    /// (10); a key (16 and up).
+    pub fn surface(&mut self, serial: u32, what: i32, x: f32, y: f32, tool: i32) {
         self.end_scroll();
         let now = self.now();
         let (x, y) = (x / self.scale, y / self.scale);
-        self.p.surface_event(serial, what, x, y, now);
+        self.p.surface_tool(serial, what, (x, y), tool, now);
+        #[cfg(target_os = "android")]
+        self.hovering
+            .surface_changed(&mut self.p, serial, what, tool);
         // A row's press may have committed: the page paints with it.
         self.force = true;
     }
@@ -107,7 +113,8 @@ impl<D: DataSource + Default> CanvasHost<D> {
     }
 
     /// Begin a display tick; successful canvases cannot retry within this tick.
-    /// Live frames take Choreographer's two monotonic timestamps onto the canvas clock.
+    /// Live frames take Choreographer's monotonic timestamps onto the canvas clock
+    /// and clamp this frame's reveal allowance to Choreographer's frame deadline.
     pub fn display_frame(
         &mut self,
         vsync: i64,
@@ -115,16 +122,27 @@ impl<D: DataSource + Default> CanvasHost<D> {
         fastest: i64,
         thermal: u32,
         period: i64,
+        deadline: i64,
     ) {
         self.p.begin_display_frame();
-        if self.p.has_window_canvases() && super::agent::clock(&self.p).is_none() {
-            self.p.surfaces.period(period as f64 / 1e6);
+        if super::agent::clock(&self.p).is_none() {
             let now_ns = super::reader::monotonic_ns();
-            let now_ms = self.now();
-            let raw = super::present::monotonic_ms(vsync, now_ns, now_ms);
-            let callback = super::present::monotonic_ms(arrival, now_ns, now_ms);
-            let fastest = fastest.max(0) as f64 / 1e6;
-            self.p.surfaces.host_frame(raw, callback, fastest, thermal);
+            self.p
+                .set_frame_deadline(crate::image::Images::deadline_from_monotonic_ns(
+                    deadline,
+                    now_ns,
+                    std::time::Instant::now(),
+                ));
+            if self.p.has_window_canvases() {
+                self.p.surfaces.period(period as f64 / 1e6);
+                let now_ms = self.now();
+                let raw = super::present::monotonic_ms(vsync, now_ns, now_ms);
+                let callback = super::present::monotonic_ms(arrival, now_ns, now_ms);
+                let fastest = fastest.max(0) as f64 / 1e6;
+                self.p.surfaces.host_frame(raw, callback, fastest, thermal);
+            }
+        } else {
+            self.p.set_frame_deadline(None);
         }
     }
 }

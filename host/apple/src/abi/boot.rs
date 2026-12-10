@@ -1,7 +1,17 @@
 //! One session's boots from the input buffer: prepare, then commit.
 
 use super::*;
+use crate::launch_preloads::StoreWatch;
 use exact_runner::DataSource;
+use std::sync::Arc;
+
+/// Decode an optional UTF-8 asset root path passed across the C ABI.
+pub fn asset_root_from_bytes(bytes: &[u8]) -> Option<std::path::PathBuf> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TreeBase {
@@ -19,7 +29,10 @@ pub(super) struct PreparedHost<D: DataSource> {
     pub(super) module: bool,
     pub(super) let_go: bool,
     pub(super) carried_from: Option<exact_runner::Carried>,
+    pub(super) booted_faults: Option<exact_runner::FaultSnapshot>,
     pub(super) geometry: crate::host::LaunchGeometry,
+    pub(super) preferences: exact_runner::Preferences,
+    pub(super) tree_base: TreeBase,
 }
 
 impl<D: DataSource> Bridge<D> {
@@ -103,7 +116,26 @@ impl<D: DataSource> Bridge<D> {
                 }
             }
         }
+        self.launch_facts.cold_entry = None;
         self.replace_host(host, batch)
+    }
+
+    /// Boot from the input buffer's first `len` bytes (a plan the app
+    /// fetched — the dev loop's restart).
+    pub fn prepare_plan(
+        &mut self,
+        len: usize,
+        data: D,
+        hooks: Hooks,
+        width: f32,
+        height: f32,
+    ) -> u32 {
+        self.prepare_plan_with_delivery(len, data, hooks, width, height, None)
+    }
+
+    /// Where bundled assets resolve on disk, for admission sniffing (`link::missing_in`).
+    pub fn set_asset_root(&mut self, root: Option<std::path::PathBuf>) {
+        self.asset_root = root;
     }
 
     /// Prepare with candidate delivery facts, without publishing them globally.
@@ -165,10 +197,16 @@ impl<D: DataSource> Bridge<D> {
         );
         self.commit_candidate_boot(&mut candidate);
         if let Some(live) = &self.host {
-            candidate
-                .host
-                .runner_mut()
-                .share_faults(live.runner().faults());
+            match candidate.booted_faults.as_ref() {
+                Some(snap) => candidate
+                    .host
+                    .runner_mut()
+                    .share_faults_spent(live.runner().faults(), snap),
+                None => candidate
+                    .host
+                    .runner_mut()
+                    .share_faults(live.runner().faults()),
+            }
         }
         // The old executor lets go of everything, then says which uploads had
         // begun to go out; the rest never left (LLP 1016.000 D10).
@@ -241,6 +279,7 @@ impl<D: DataSource> Bridge<D> {
         };
         data.bind(&plan);
         let mut store = Store::new_linked(data.grants(), [], self.links.runner.grants);
+        store.set_web_callback(host.runner().delivery().web_callback.clone());
         let answer = exact_runner::time::launching_with(self.launch_facts.clone(), || {
             data.activate()?;
             data.answer(&mut store, plan.str(signature.name), &args)
@@ -276,25 +315,20 @@ impl<D: DataSource> Bridge<D> {
         hooks: Hooks,
         width: f32,
         height: f32,
+        sniff_assets: bool,
     ) -> Result<String, String> {
         data.set_document_owner(self.document_owner);
         if let Some(compat) = self.compat {
             exact_runner::delivery::refuse_analysis(compat).map_err(str::to_string)?;
         }
-        let measurer = self.measurer(&hooks);
+        let (measurer, renewed_measures) = self.measurer(&hooks);
         // The app's bindings, once (LLP 1016 D6; LLP 1018 D6): the secrets it
         // kept are read into a snapshot before the runner boots, so the first
         // frame is a returning user's; the executor thread takes the same
         // bindings for its requests. Build beside any running host: the dev
         // menu may use this fresh-state path to reload the baked plan.
-        // A fresh named drive empties leftover secrets before that read.
         // An archive that links no I/O binds nothing (LLP 1047.001).
-        crate::watch_sync::startup(data.grants(), data.app_id())?;
-        let launch_store = self
-            .links
-            .io
-            .and_then(|io| (io.preloads)())
-            .map(|launch| launch.watch_store(&|| false));
+        let (launch_store, endowed) = self.endow_boot(&data, true, &|| false)?;
         let crate::store::Endowed {
             bindings,
             snapshot,
@@ -302,10 +336,8 @@ impl<D: DataSource> Bridge<D> {
             secrets,
             unbound,
             presence,
-        } = match self.links.io {
-            Some(io) => (io.endow)(data.grants(), data.app_id(), true),
-            None => crate::store::Endowed::none(),
-        };
+            ..
+        } = endowed;
         let mut snapshot = snapshot;
         self.seed_window_state(&mut snapshot);
         let fonts = self.fonts;
@@ -315,7 +347,13 @@ impl<D: DataSource> Bridge<D> {
         let wall = self.live_clock;
         let ctx = hooks.ctx;
         let mut launch = self.launch();
+        // A reboot spends a copy of the live fault table; only its commit spends the live one.
+        let booted_on = self
+            .host
+            .as_ref()
+            .map(|live| live.runner().faults().snapshot());
         if self.host.is_some() {
+            launch.faults = booted_on.as_ref().map(|s| s.spec().to_string());
             // A fresh reboot of an already-booted host starts without any prior
             // launch's unlanded cold share tokens or claims.
             launch.shared.clear();
@@ -327,8 +365,9 @@ impl<D: DataSource> Bridge<D> {
             .host
             .as_ref()
             .map(|host| host.runner().reboot_sequence());
+        let asset_root = sniff_assets.then_some(()).and(self.asset_root.as_deref());
         match exact_runner::time::launching_with(launch, || {
-            Host::boot_stored_after_decode(
+            Host::boot_stored_after_decode_mode(
                 plan,
                 data,
                 measurer,
@@ -343,8 +382,11 @@ impl<D: DataSource> Bridge<D> {
                 self.launch.as_deref().unwrap_or("/"),
                 self.start_on_frame,
                 self.region,
+                None,
+                None,
                 self.links.clone(),
                 fonts.map(|callback| (callback, fonts_ctx)),
+                asset_root,
                 move |runner| {
                     if native_timers {
                         runner.use_native_timers(true);
@@ -359,6 +401,11 @@ impl<D: DataSource> Bridge<D> {
             )
         }) {
             Ok((mut host, batch)) => {
+                if let (Some(live), Some(snap)) = (&self.host, &booted_on) {
+                    host.runner_mut()
+                        .share_faults_spent(live.runner().faults(), snap);
+                }
+                host.renewed_measures = Some(renewed_measures);
                 host.launch_store = launch_store;
                 if let Some(why) = unbound {
                     host.log(&format!("{why}; every request is refused"));
@@ -397,11 +444,39 @@ impl<D: DataSource> Bridge<D> {
                     self.launch_facts.claims = None;
                 }
                 let batch = self.replace_host(host, batch);
+                self.launch_facts.cold_entry = None;
                 self.launch_layout.clear_geometry();
                 self.parked.clear();
                 Ok(batch)
             }
             Err(e) => Err(format!("{e:?}")),
         }
+    }
+
+    /// The app's bindings and what its stores hold, for a boot, and the watch on
+    /// the launch's store writes, marked from the start when `pending` says so. A
+    /// fresh boot takes the read made while UIKit finished launching
+    /// ([`crate::launch_preloads::LaunchPreloads::take_store`]); every boot
+    /// spends it. A fresh named drive empties leftover secrets before a read.
+    pub(super) fn endow_boot(
+        &self,
+        data: &D,
+        fresh: bool,
+        pending: &dyn Fn() -> bool,
+    ) -> Result<(Option<Arc<StoreWatch>>, crate::store::Endowed), String> {
+        let launch = self.links.io.and_then(|io| (io.preloads)());
+        let early = launch
+            .as_ref()
+            .and_then(|l| l.take_store(data.grants(), data.app_id()));
+        if let Some((watch, endowed)) = early.filter(|_| fresh) {
+            return Ok((Some(watch), endowed));
+        }
+        crate::watch_sync::startup(data.grants(), data.app_id())?;
+        let watch = launch.map(|launch| launch.watch_store(pending));
+        let endowed = match self.links.io {
+            Some(io) => (io.endow)(data.grants(), data.app_id(), fresh),
+            None => crate::store::Endowed::none(),
+        };
+        Ok((watch, endowed))
     }
 }

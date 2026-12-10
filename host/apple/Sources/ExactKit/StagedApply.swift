@@ -15,8 +15,10 @@ import QuartzCore
 /// read by nothing. Everything else the batch does waits for the reveal,
 /// which applies the whole batch in one turn with the prepared ops done.
 final class StagePlan {
-    /// Native controls and the children they own enter the window at the reveal.
+    /// Plain non-scrolling boxes eligible for bulk retirement.
     static let plainKinds: Set<String> = ["view", "text"]
+    /// Kinds prepared offstage across slices; native controls and media enter at the reveal.
+    static let preparedKinds: Set<String> = ["view", "text", "scroll"]
     /// Below this many prepared ops the batch applies in its own turn: on
     /// the Mac, 300 ops of plain boxes apply in about a frame.
     #if DEBUG
@@ -50,15 +52,11 @@ final class StagePlan {
     func prepareReveal() {
         guard rest == nil else { return }
         var reveal = batch
-        #if os(macOS)
         reveal.ops = batch.ops.indices.compactMap { i in
             if prepared[i] && earlyChildren[i] == nil { return nil }
             if i < retiredOps.count && retiredOps[i] { return nil }
             return batch.ops[i]
         }
-        #else
-        reveal.ops = batch.ops.indices.compactMap { prepared[$0] && earlyChildren[$0] == nil ? nil : batch.ops[$0] }
-        #endif
         rest = reveal
     }
     func reveal() -> Batch {
@@ -125,15 +123,25 @@ final class StagePlan {
     let styles: [UInt32: NodeStyle]
     /// Whether this batch updates the document language or direction.
     let changesLanguage: Bool
-    #if os(macOS)
     /// The views share this flag so they join the committed tree together.
     /// It can outlive the plan without retaining its views or operations.
     final class Publication {
         var committed = false
         fileprivate(set) var language: String?
+        fileprivate(set) var direction: String?
     }
     let publication = Publication()
+    #if os(macOS)
     var tips: [NodeView] = [], cursorRects: [NodeView] = []
+    /// Offstage-prepared native button nodes awaiting `ControlHost.prepareNativeButton`
+    /// once mounted in the window with final frames and appearance, and the buttons built.
+    var preparedControls: [UInt32] = []
+    var controlCursor = 0
+    var preparedButtons: [UInt32: NativeButtonMac] = [:]
+    /// Prepared nodes carrying drag/drop handlers/props or `app-region` to register at `publish`.
+    var dragNodes: [NodeView] = []
+    var titleBarRegionNodes: [NodeView] = []
+    #endif
     /// Plain destroyed descendants under a plain retiring top, pulled out of
     /// `reveal.ops` during preparation so the reveal retires them in one pass
     /// without running every per-op batch scan over them.
@@ -150,12 +158,17 @@ final class StagePlan {
     var retireCursor = 0
     var retireScanDone = false
     var retireTopValid: [UInt32: (id: UInt32, view: ObjectIdentifier)?] = [:]
-    #endif
     var frames: StageFrames?
     #if os(macOS)
-    var preparedAll: Bool { cursor == batch.ops.count && attachments.isEmpty && accessibilityCursor == madeOrder.count && retireScanDone }
+    var preparedAll: Bool {
+        cursor == batch.ops.count && attachments.isEmpty && controlCursor == preparedControls.count
+            && accessibilityCursor == madeOrder.count && retireScanDone
+    }
     #else
-    var preparedAll: Bool { cursor == batch.ops.count && attachments.isEmpty && accessibilityCursor == madeOrder.count }
+    var preparedAll: Bool {
+        cursor == batch.ops.count && attachments.isEmpty
+            && accessibilityCursor == madeOrder.count && retireScanDone
+    }
     #endif
 
     /// Nil when the batch makes too little to stage. `joins` says whether a
@@ -165,24 +178,69 @@ final class StagePlan {
         let ops = batch.ops
         guard ops.count >= Self.minimumOps else { return nil }
         var kinds: [UInt32: String] = [:], destroyed = Set<UInt32>()
+        kinds.reserveCapacity(ops.count / 4)
+        destroyed.reserveCapacity(ops.count / 4)
         for op in ops {
             if op.op == .create { kinds[op.id] = op.kind } else if op.op == .destroy { destroyed.insert(op.id) }
         }
         var parent: [UInt32: UInt32] = [:], refused = Set<UInt32>(), touchedDestroyed = Set<UInt32>()
-        let structural = Self.restructured(ops, holds: holds)
+        parent.reserveCapacity(kinds.count)
+        let structural = Self.restructured(ops, created: kinds, holds: holds)
         var written: [UInt32: Set<String>] = [:], styles: [UInt32: NodeStyle] = [:]
         for op in ops {
-            if op.op != .destroy {
-                Self.collectDestroyedReferences(in: op, destroyed: destroyed, into: &touchedDestroyed)
+            if !destroyed.isEmpty, op.op != .destroy {
+                switch op.op {
+                case .create, .props, .style, .frame, .content, .rank, .fieldContent, .present:
+                    if destroyed.contains(op.id) { touchedDestroyed.insert(op.id) }
+                default:
+                    Self.collectDestroyedReferences(in: op, destroyed: destroyed, into: &touchedDestroyed)
+                }
             }
-            if op.op != .children, op.op != .roots, let id = op.nodeID { written[id, default: []].formUnion(Self.writes(op)) }
-            if op.op == .style, kinds[op.id] == nil { styles[op.id] = op.style }
-            let made = kinds[op.id] != nil
+            let kind = kinds[op.id]
+            let made = kind != nil
+            if !made, op.op != .children, op.op != .roots, let id = op.nodeID, !structural.contains(id) {
+                written[id, default: []].formUnion(Self.writes(op))
+            }
+            if op.op == .style, !made { styles[op.id] = op.style }
             switch op.op {
-            case .create: if !Self.plainKinds.contains(op.kind) { refused.insert(op.id) }
+            case .create:
+                if !Self.preparedKinds.contains(op.kind) {
+                    #if os(macOS)
+                    if op.kind == "textarea" {
+                        if op.props["markup"] == "markdown" || op.props["hatch"] != nil { refused.insert(op.id) }
+                    } else if op.kind == "control" {
+                        let canStageButton = op.props["type"] == "button"
+                            && op.style["appearance"]?.string != "none"
+                            && op.props["hatch"] == nil
+                            && batch.controlReads?[op.id]?.face != nil
+                        if !canStageButton { refused.insert(op.id) }
+                    } else {
+                        refused.insert(op.id)
+                    }
+                    #else
+                    refused.insert(op.id)
+                    #endif
+                }
             case .children:
+                if kind == "control", !op.ids.isEmpty { refused.insert(op.id) }
                 for child in op.ids where kinds[child] != nil { parent[child] = op.id }
-            case .props, .style, .paragraph, .frame, .flow, .content, .rank: break
+            case .props:
+                #if os(macOS)
+                if kind == "textarea", op.props["markup"] == "markdown" || op.props["hatch"] != nil {
+                    refused.insert(op.id)
+                } else if kind == "control",
+                          op.clear.contains("type") || (op.props["type"] != nil && op.props["type"] != "button") || op.props["hatch"] != nil {
+                    refused.insert(op.id)
+                }
+                #endif
+            case .style:
+                #if os(macOS)
+                if kind == "control", op.style["appearance"]?.string == "none" { refused.insert(op.id) }
+                #endif
+            case .paragraph, .frame, .fieldContent, .flow, .content, .rank: break
+            // Owner/scroller geometry ops (`block`, `scrollTerms`, `reach`, ...) stay in `reveal.ops`
+            // without refusing the node or its subtree.
+            case .unknown where op.isGeometry: break
             default: if made { refused.insert(op.id) }
             }
         }
@@ -214,6 +272,7 @@ final class StagePlan {
         var earlyChildren: [Int: [UInt32]] = [:]
         var prepared = [Bool](repeating: false, count: ops.count), count = 0
         for (index, op) in ops.enumerated() where kinds[op.id] != nil {
+            if case .unknown = op.op, op.isGeometry { continue }
             guard let group = top(op.id) else { continue }
             if op.op == .children {
                 // Moving a live child now would take it off the committed screen.
@@ -237,9 +296,8 @@ final class StagePlan {
         }
         let language = batch.ops.last(where: { $0.op == .language })
         self.changesLanguage = language != nil
-        #if os(macOS)
         publication.language = language.map { $0.payload["lang"] as? String ?? "" }
-        #endif
+        publication.direction = language.map { $0.payload["dir"] as? String ?? "ltr" }
         self.depth = depth
         self.large = Set(below.filter { $0.value > Self.attachLimit }.keys)
         self.structural = structural
@@ -263,12 +321,15 @@ extension StagePlan {
     /// moved, and one another parent takes is. Both what a staged batch
     /// leaves alone (`disjoint`) and what a waiting one does
     /// (`BatchFootprint`) are read from it.
-    static func restructured(_ ops: [BatchOp], holds: (UInt32, UInt32) -> Bool) -> Set<UInt32> {
+    static func restructured(_ ops: [BatchOp], created: [UInt32: String]? = nil, holds: (UInt32, UInt32) -> Bool) -> Set<UInt32> {
         var out = Set<UInt32>()
+        out.reserveCapacity(ops.count / 2)
         for op in ops {
             switch op.op {
             case .create, .destroy: out.insert(op.id)
-            case .children: out.insert(op.id); out.formUnion(op.ids.filter { !holds(op.id, $0) })
+            case .children:
+                out.insert(op.id)
+                for child in op.ids where created?[child] == nil && !holds(op.id, child) { out.insert(child) }
             case .roots: out.formUnion(op.ids)
             case .renew, .exit, .flight, .land, .reorder: if let id = op.nodeID { out.insert(id) }; out.formUnion(op.ids)
             default: break
@@ -278,7 +339,7 @@ extension StagePlan {
     }
     /// Collect every destroyed node ID referenced by a non-destroy op, across
     /// typed fields and adapter payloads (`flight.from`, drag targets/clips, etc.).
-    private static func collectDestroyedReferences(in op: BatchOp, destroyed: Set<UInt32>, into out: inout Set<UInt32>) {
+    static func collectDestroyedReferences(in op: BatchOp, destroyed: Set<UInt32>, into out: inout Set<UInt32>) {
         guard !destroyed.isEmpty else { return }
         func mark(_ id: UInt32?) { if let id, destroyed.contains(id) { out.insert(id) } }
         func markAll(_ ids: [UInt32]?) {
@@ -434,8 +495,8 @@ final class StageFrames: NSObject {
 extension ExactSession {
     /// Whether a batch the runtime made still waits to apply: a stage being prepared or one behind it.
     package var batchesWaiting: Bool { stage != nil || !pending.isEmpty }
-    /// Under the agent's clock and `EXACT_FILL_SYNC` a staged batch leaves nothing to a later turn (T9, T12).
-    private var stagesAtOnce: Bool { clock != nil || !ExactEnv.postsLiveWork }
+    /// Under the agent's clock, `EXACT_FILL_SYNC`, or a hidden page a staged batch leaves nothing to a later frame (T9, T12).
+    private var stagesAtOnce: Bool { clock != nil || !ExactEnv.postsLiveWork || PageFacts.hidden }
 
     /// Begins preparing a large batch (LLP 1072 T13): true when `batch` is
     /// staged, or was prepared and published here. Under the agent's clock
@@ -452,11 +513,15 @@ extension ExactSession {
         followRunner(batch, shown: false)
         if stagesAtOnce { finishStage(); return true }
         // Motion its commits began on its nodes starts at the reveal; what already runs runs on (LLP 1003.001).
-        runtime.unshown(Array(plan.structural.union(plan.written.keys)))
+        var unshown = Array(plan.structural)
+        if !plan.written.isEmpty {
+            unshown.reserveCapacity(unshown.count + plan.written.count)
+            for id in plan.written.keys where !plan.structural.contains(id) { unshown.append(id) }
+        }
+        runtime.unshown(unshown)
         let frames = StageFrames(self)
         plan.frames = frames
         frames.start()
-        stepStage()
         return true
     }
 
@@ -564,6 +629,10 @@ extension ExactSession {
         entry.cause = coversCause
         #if os(iOS) || os(tvOS)
         entry.fromOwners = presenter.owners.isInTell
+        entry.ownerResizedIDs = presenter.owners.currentResizedOwners
+        #else
+        entry.fromOwners = presenter.blocks.isInTell
+        entry.ownerResizedIDs = presenter.blocks.currentResizedOwners
         #endif
         takeEventResults(&entry.batch)
         if entry.batch.sequence == 0 { entry.batch.sequence = runtime.sequence.next() }
@@ -684,9 +753,9 @@ extension ExactSession {
         }
         inCoversChain(entry.cause) {
             #if os(iOS) || os(tvOS)
-            if entry.fromOwners { presenter.owners.applyFromOwners(run) } else { run() }
+            if entry.fromOwners { presenter.owners.applyFromOwners(resizedOwners: entry.ownerResizedIDs, run) } else { run() }
             #else
-            run()
+            if entry.fromOwners { presenter.blocks.applyFromOwners(resizedOwners: entry.ownerResizedIDs, run) } else { run() }
             #endif
         }
     }
@@ -794,6 +863,7 @@ struct PendingBatch {
     /// A navigation correction keeps its chain across the wait. An owner publication has none.
     var cause: AnyObject?
     var fromOwners = false
+    var ownerResizedIDs: Set<UInt32> = []
     var epoch = 0
 }
 
@@ -855,5 +925,14 @@ struct BatchFootprint {
 
 extension Presenter {
     /// Whether live node `child` is a child of `parent` (`StagePlan.restructured`).
-    func holds(_ parent: UInt32, _ child: UInt32) -> Bool { views[child]?.nodeSuperview?.id == parent }
+    func holds(_ parent: UInt32, _ child: UInt32) -> Bool {
+        #if os(macOS)
+        views[child]?.nodeSuperview?.id == parent
+        #else
+        if let v = views[child] {
+            return v.nodeSuperview?.id == parent || navigation.logicalParent(of: v)?.id == parent
+        }
+        return flats.parent(of: child) == parent
+        #endif
+    }
 }

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { takeLock } from '../host/web/build-lock.mjs';
 import { within } from './paths.mjs';
@@ -221,7 +222,14 @@ function clearOwnedWebOutput(out) {
   rmSync(out, { recursive: true, force: true });
 }
 
-export function prepareWebOutput(output, inputs) {
+function hasPublishedSite(dir) {
+  let entries;
+  try { entries = readdirSync(dir); }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  return entries.some(name => name !== WEB_OUTPUT_MARK && name !== '.gen');
+}
+
+export function prepareWebOutput(output, inputs, { checkOnly = false } = {}) {
   const { arg, path: out } = output;
   if (dirname(out) === out) { console.error(`--out ${arg} cannot be a filesystem root`); process.exit(2); }
   mkdirSync(dirname(out), { recursive: true });
@@ -233,14 +241,29 @@ export function prepareWebOutput(output, inputs) {
       if (refusal === MISSING) continue;
       if (refusal) { console.error(refusal); process.exit(2); }
       requireWebInputs(inputs);
+      // Preserve an existing published site during `--check` by running compiler/typecheck products in a private scratch dir.
+      if (checkOnly && hasPublishedSite(out)) return realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-web-js-check-')));
       clearOwnedWebOutput(out);
       continue;
     }
     writeFileSync(resolve(out, WEB_OUTPUT_MARK), '', { flag: 'wx' });
-    return;
+    return out;
   }
   console.error(`--out ${arg} changed during the output check; retry the build`);
   process.exit(2);
+}
+
+/** Validate `dist` and allocate a private stage beside it (on the same filesystem so `replaceBuild` never hits EXDEV). */
+export function createOutputStage(dist, check) {
+  const target = resolveOutputParent(resolve(dist));
+  const checkOutput = () => {
+    const refusal = webOutputRefusal({ arg: dist, path: target }) ?? check?.(target);
+    if (refusal) throw new Error(refusal);
+  };
+  checkOutput();
+  mkdirSync(dirname(target), { recursive: true });
+  const stage = realpathSync(mkdtempSync(`${target}.stage-`));
+  return { target, stage, checkOutput };
 }
 
 // LLP 1172.010 E11: a frontend owns its publication; checks own one per invocation.
@@ -254,7 +277,19 @@ export function privateWebBuild(app, kind) {
   mkdirSync(root, { recursive: true });
   const directory = mkdtempSync(resolve(root, `${kind}-`));
   const dist = resolve(directory, 'dist');
-  return { dist, env: { EXACT_WEB_DIST: dist, EXACT_BAKE_OUTPUT: resolve(directory, 'bake'), EXACT_WEB_TYPES: 'private' }, close: () => rmSync(directory, { recursive: true, force: true }) };
+  return {
+    dist,
+    env: { EXACT_WEB_DIST: dist, EXACT_BAKE_OUTPUT: resolve(directory, 'bake'), EXACT_WEB_TYPES: 'private' },
+    async seed(options) {
+      const { seedWebBuild } = await import('./web-build-reuse.mjs');
+      return seedWebBuild(app, dist, options);
+    },
+    async publish(warnings = [], options) {
+      const { publishWebBuild } = await import('./web-build-reuse.mjs');
+      return publishWebBuild(app, dist, warnings, options);
+    },
+    close: () => rmSync(directory, { recursive: true, force: true }),
+  };
 }
 
 export function privateNativeBuild(app, kind) {
@@ -406,9 +441,114 @@ export function cargoContractReads(roots, began = Infinity) {
 
 /** Hashes of the text the compiler consumed, never a reread of moving sources. */
 export function contractReadReceipt(directory) {
-  const map = JSON.parse(readFileSync(resolve(directory, 'app.plan.map.json'), 'utf8'));
+  const sidecar = resolve(directory, 'plan-sources.json');
+  const mapPath = resolve(directory, 'app.plan.map.json');
+  if (existsSync(sidecar)) {
+    try {
+      const sideStat = statSync(sidecar), mapStat = existsSync(mapPath) ? statSync(mapPath) : null;
+      if (!mapStat || sideStat.mtimeMs >= mapStat.mtimeMs) {
+        const list = JSON.parse(readFileSync(sidecar, 'utf8'));
+        if (Array.isArray(list)) {
+          return Object.fromEntries(list.filter(([file]) => typeof file === 'string' && !file.startsWith('exact:'))
+            .map(([file, sha256]) => [resolve(file), sha256]));
+        }
+      }
+    } catch { /* fall through to app.plan.map.json */ }
+  }
+  const map = JSON.parse(readFileSync(mapPath, 'utf8'));
   return Object.fromEntries(map.sources.filter(source => !source.file.startsWith('exact:'))
     .map(source => [resolve(source.file), source.sha256]));
+}
+
+/** The compiler's source map as a development web root carries it (LLP 1012.001.000 D6), naming each file and
+ * holding no directory of the building machine: a source's `home`, else an absolute path's base name, else the file
+ * as written, with ` (2)`, ` (3)`… appended while an earlier source of the map holds the name. A name is text to
+ * print: code that opens a source reads the compiler's map, in the build's `.gen`. */
+export function siteSourceMap(bytes) {
+  const text = typeof bytes === 'string' ? bytes : bytes.toString('utf8');
+  const fast = fastSiteSourceMap(text);
+  if (fast !== null) return fast;
+  const map = JSON.parse(text), names = new Map(), taken = new Set();
+  const name = (file, home) => {
+    if (names.has(file)) return names.get(file);
+    const plain = home ?? (isAbsolute(file) ? basename(file) : file);
+    let named = plain;
+    for (let n = 2; taken.has(named); n++) {
+      // Of `plain` and its first taken.size suffixed names, one is free.
+      if (n > taken.size + 1) throw new Error(`cannot happen: no free name for ${plain} among ${taken.size}`);
+      named = `${plain} (${n})`;
+    }
+    names.set(file, named); taken.add(named);
+    return named;
+  };
+  for (const source of map.sources) name(source.file, source.home);
+  return JSON.stringify(map, (key, value) => (key === 'file' && typeof value === 'string' ? name(value) : value));
+}
+
+/** Fast path for canonical compact JSON produced by `contract`'s `SourceMap::json`:
+ * parses only the small `"sources"` array and stream-replaces `"file":"..."` values
+ * without parsing/re-stringifying multi-megabyte `"nodes"` arrays. Returns null to
+ * fall back to full `JSON.parse`/`JSON.stringify` on any non-canonical input. */
+function fastSiteSourceMap(text) {
+  if (!text.startsWith('{"digest":"') || text.includes(',"file":')) return null;
+  const mark = '],"sources":[';
+  const markAt = text.lastIndexOf(mark);
+  if (markAt < 0) return null;
+  const arrStart = markAt + mark.length - 1;
+  let depth = 0, inStr = false, arrEnd = -1;
+  for (let i = arrStart; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (inStr) {
+      if (ch === 92 /* \ */) { i++; continue; }
+      if (ch === 34 /* " */) inStr = false;
+    } else if (ch === 34 /* " */) {
+      inStr = true;
+    } else if (ch === 91 /* [ */) {
+      depth++;
+    } else if (ch === 93 /* ] */) {
+      if (--depth === 0) { arrEnd = i; break; }
+    }
+  }
+  if (arrEnd < 0) return null;
+  let sources;
+  try { sources = JSON.parse(text.slice(arrStart, arrEnd + 1)); } catch { return null; }
+  if (!Array.isArray(sources)) return null;
+  const names = new Map(), taken = new Set(), encoded = new Map();
+  for (const source of sources) {
+    if (!source || typeof source.file !== 'string') return null;
+    const file = source.file;
+    if (names.has(file)) continue;
+    const plain = source.home ?? (isAbsolute(file) ? basename(file) : file);
+    let named = plain;
+    for (let n = 2; taken.has(named); n++) {
+      if (n > taken.size + 1) return null;
+      named = `${plain} (${n})`;
+    }
+    names.set(file, named);
+    taken.add(named);
+    encoded.set(JSON.stringify(file), JSON.stringify(named));
+  }
+  const needle = '{"file":"';
+  let out = '', cur = 0;
+  for (;;) {
+    const pos = text.indexOf(needle, cur);
+    if (pos < 0) break;
+    const valStart = pos + 8; // points to opening quote of value
+    let j = valStart + 1;
+    while (j < text.length) {
+      const ch = text.charCodeAt(j);
+      if (ch === 92 /* \ */) { j += 2; continue; }
+      if (ch === 34 /* " */) break;
+      j++;
+    }
+    if (j >= text.length) return null;
+    const rawVal = text.slice(valStart, j + 1);
+    const rep = encoded.get(rawVal);
+    if (rep === undefined) return null;
+    out += text.slice(cur, valStart) + rep;
+    cur = j + 1;
+  }
+  return out + text.slice(cur);
 }
 
 export function changedContractReads(reads) {
@@ -480,14 +620,24 @@ export function recordLinkedSources(app, out, generated, began) {
   return digest(bytes);
 }
 
-/** A copied site can recover its local inputs by rebuilding once beside its source checkout. */
-export function linkedSourcesChanged(app, out, expected) {
+/** Read the raw linked-sources receipt bytes recorded for `out`, or null if absent. */
+export function readLinkedSourcesReceipt(app, out) {
+  try { return readFileSync(linkedReceipt(app, out)); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+/** Check linked-sources receipt bytes directly against `expected` without requiring `out`'s parent dir to still exist. */
+export function linkedSourcesBytesChanged(bytes, expected) {
   if (!expected) return false;
-  const path = linkedReceipt(app, out);
-  let bytes;
-  try { bytes = readFileSync(path); } catch (error) { if (error.code === 'ENOENT') return true; throw error; }
-  if (digest(bytes) !== expected) return true;
+  if (!bytes || digest(bytes) !== expected) return true;
   const { sources, lookups } = JSON.parse(bytes);
   return changedContractReads(sources).length > 0 ||
     Object.entries(lookups).some(([file, was]) => JSON.stringify(lookup(file, sources)) !== JSON.stringify(was));
+}
+
+/** A copied site can recover its local inputs by rebuilding once beside its source checkout. */
+export function linkedSourcesChanged(app, out, expected) {
+  if (!expected) return false;
+  const bytes = readLinkedSourcesReceipt(app, out);
+  return linkedSourcesBytesChanged(bytes, expected);
 }

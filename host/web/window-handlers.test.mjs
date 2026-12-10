@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import vm from 'node:vm';
 import { declaration, fixture } from './glue-fixture.mjs';
-import { scrollDrag } from './navigation/scroll.js';
+import { scrollDrag, scrollValues } from './navigation/scroll.js';
 
 test.each(['destroy', 'reload', 'editor replacement'])('beforeunload listeners end on %s', async mode => {
   const f = fixture(false);
@@ -25,7 +25,7 @@ test.each(['destroy', 'reload', 'editor replacement'])('beforeunload listeners e
     inputHandlers: { mouse: (el, kind, event, fire) => fire(36, ''), arrive() {} },
     keyEvent: null, prepareContexts() {}, listSelection: null, pendingStore: { flush() {} },
     focusAutofocus() {}, positionContexts() {}, markScrollDocument() {}, refreshSymbols() {}, syncLists() {},
-    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dropSurface() {},
+    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dismissalLeaves: () => false, dropSurface() {},
     markupPending: new WeakSet(), composing: new WeakSet(),
   });
   f.pieces.canvas2d = () => {};
@@ -82,7 +82,7 @@ test.each(['destroy', 'reload'])('a pan retires with its view on %s', async mode
     inputHandlers: { pan: (el, id) => Object.assign(() => {}, { retire: () => retired.push(id) }), arrive() {} },
     keyEvent: null, prepareContexts() {}, listSelection: null, pendingStore: { flush() {} },
     focusAutofocus() {}, positionContexts() {}, markScrollDocument() {}, refreshSymbols() {}, syncLists() {},
-    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dropSurface() {},
+    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dismissalLeaves: () => false, dropSurface() {},
     markupPending: new WeakSet(), composing: new WeakSet(),
   });
   f.pieces.canvas2d = () => {};
@@ -145,14 +145,14 @@ test('wasm scroll document forwards window scroll and scrollend only to live non
       docEl.hasAttribute('data-scrolldocument'),
     scrollPort: el => (f.pageScroller(el) ? scrollingElement : el),
     isDocumentScroll: ev => ev.target === doc || ev.target === windowTarget || ev.target === scrollingElement || ev.target === docEl,
-    scrollDrag,
+    scrollDrag, scrollValues,
     addEventListener: (type, fn, opts) => windowTarget.addEventListener(type, fn, opts),
     removeEventListener: (type, fn, opts) => windowTarget.removeEventListener(type, fn, opts),
     log: message => { throw new Error(message); },
     writeIn: value => value,
     keyEvent: null, prepareContexts() {}, listSelection: null, pendingStore: { flush() {} },
     focusAutofocus() {}, positionContexts() {}, refreshSymbols() {}, syncLists() {},
-    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dropSurface() {},
+    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dismissalLeaves: () => false, dropSurface() {},
     markupPending: new WeakSet(), composing: new WeakSet(),
   });
   f.pieces.canvas2d = () => {};

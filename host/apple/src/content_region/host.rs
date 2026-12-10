@@ -291,6 +291,10 @@ impl<D: DataSource> Host<D> {
                 .chain(&receipt.shell.flow_changed)
                 .copied(),
         );
+        self.pending_restyle
+            .extend(receipt.shell.restyled.iter().copied());
+        self.svg
+            .note_layout_updated(self.runner.kernel(), &receipt.shell.updated);
         if region.native.is_some()
             && receipt.shell.flow_changed.iter().any(|key| {
                 self.runner
@@ -383,6 +387,7 @@ impl<D: DataSource> Host<D> {
                 Some(limits),
                 None,
                 crate::link::Links::ALL,
+                None,
                 None,
                 |_| Ok(()),
             )?;
@@ -911,16 +916,13 @@ impl<D: DataSource> Host<D> {
                     .engine
                     .value(motion_node(node.header.key), property)
                     .unwrap_or(target);
-                staged.present(
-                    node.header.id,
-                    property.name(),
-                    value.x,
-                    if property == Property::Translate {
-                        value.y
-                    } else {
-                        0.0
-                    },
-                );
+                let values = match property {
+                    Property::Translate | Property::Rotate | Property::Scale => {
+                        [value.x, value.y, value.z, value.w]
+                    }
+                    _ => [value.x, 0.0, 0.0, 0.0],
+                };
+                super::presence::emit_present_op(&mut staged, node.header.id, property, values);
             }
         }
         // The global collection op contains outside live rows plus this exact B.

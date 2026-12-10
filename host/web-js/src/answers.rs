@@ -25,6 +25,8 @@ struct StatusSites {
 pub(super) struct Answers<'a> {
     plan: &'a Plan,
     dependencies: Option<SiteIndex>,
+    /// Three-column split root and middle sites (`exact_runner::instance::tabs::split_middle_sites`).
+    split_middles: Option<exact_runner::instance::tabs::SplitMiddleSites>,
     /// Whether a type or family token varies by an app axis (`rows.rs`).
     pub varying: bool,
     /// Whether the plan has modes on the web ([`crate::modes::active`]).
@@ -60,6 +62,7 @@ impl<'a> Answers<'a> {
         Answers {
             plan,
             dependencies: None,
+            split_middles: None,
             varying: plan.theme.iter().any(|r| {
                 r.slices.len > 0
                     && matches!(crate::measures::kind(r), Some(Kind::Type | Kind::Family))
@@ -85,6 +88,22 @@ impl<'a> Answers<'a> {
         self.dependencies
             .get_or_insert_with(|| SiteIndex::new(self.plan))
             .row_dependencies(RegionsId(region))
+    }
+
+    /// Paired three-column split sites, computed once per emission (LLP 1127 D1).
+    pub fn split_middles(&mut self) -> &exact_runner::instance::tabs::SplitMiddleSites {
+        let plan = self.plan;
+        if self.split_middles.is_none() {
+            let sites = if exact_runner::instance::tabs::may_have_split_middle(plan) {
+                self.dependencies
+                    .get_or_insert_with(|| SiteIndex::new(plan))
+                    .split_middle_sites(plan)
+            } else {
+                Default::default()
+            };
+            self.split_middles = Some(sites);
+        }
+        self.split_middles.as_ref().unwrap()
     }
 
     pub fn status_owner(&self, node: u32) -> bool {
@@ -367,7 +386,9 @@ fn status_sites(plan: &Plan, sites: &super::Sites) -> StatusSites {
         }
         if property(plan, n, PropId::Id).is_some() {
             if let Some(id) = text(plan, n, PropId::Id) {
-                ids.entry(id).or_insert_with(Vec::new).push(n);
+                if !id.is_empty() {
+                    ids.entry(id).or_insert_with(Vec::new).push(n);
+                }
             } else {
                 let mut at = parents[n as usize];
                 while let Some(i) = at {
@@ -414,7 +435,8 @@ fn status_sites(plan: &Plan, sites: &super::Sites) -> StatusSites {
             if text(plan, tab, PropId::AccessibilityRole).as_deref() != Some("tab") {
                 continue;
             }
-            let Some(id) = text(plan, tab, PropId::AccessibilityControls) else {
+            let Some(id) = text(plan, tab, PropId::AccessibilityControls).filter(|s| !s.is_empty())
+            else {
                 continue;
             };
             let Some(candidates) = ids.get(&id) else {
@@ -489,6 +511,7 @@ fn status_sites(plan: &Plan, sites: &super::Sites) -> StatusSites {
         let root = property(plan, n, PropId::NavigationBack).is_some();
         for prop in [
             PropId::NavigationKey,
+            PropId::NavigationVisit,
             PropId::NavigationBack,
             PropId::AccessibilityRole,
             PropId::AccessibilityControls,
@@ -517,14 +540,17 @@ fn status_sites(plan: &Plan, sites: &super::Sites) -> StatusSites {
                 .filter(|&owner| {
                     prop != PropId::NavigationBack
                         && (prop != PropId::Id || tabs[owner as usize])
-                        && (prop != PropId::NavigationKey
+                        && (!matches!(prop, PropId::NavigationKey | PropId::NavigationVisit)
                             || tabs[owner as usize]
                             || parents[n as usize] == Some(owner as usize))
                 })
                 .collect();
             if root
                 && nodes[n as usize]
-                && matches!(prop, PropId::NavigationKey | PropId::NavigationBack)
+                && matches!(
+                    prop,
+                    PropId::NavigationKey | PropId::NavigationVisit | PropId::NavigationBack
+                )
             {
                 targets.push(n);
             }

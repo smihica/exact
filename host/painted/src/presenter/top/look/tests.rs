@@ -155,7 +155,12 @@ fn rtl_surfaces_keep_each_projected_labels_direction() {
         let plan = if name == "select" {
             p.select_plan(id)
         } else {
-            p.surface_plan(id, name == "alert")
+            let mode = if name == "alert" {
+                super::super::SurfaceOpen::Modal
+            } else {
+                super::super::SurfaceOpen::Popover
+            };
+            p.surface_plan(id, mode)
         }
         .unwrap();
         let layout = Layout::of(&mut engine, &plan, id, &inputs);
@@ -416,8 +421,10 @@ fn material_surface_paragraphs_measure_with_one_bold_text_step() {
     let alert = Plan::Alert {
         font_family: None,
         title: Some("Headline".into()),
+        title_node: None,
         title_direction: Direction::Ltr,
         message: Some("Supporting text".into()),
+        message_nodes: Vec::new(),
         message_directions: vec![Direction::Ltr],
         rows: vec![row.clone()],
         cancellable: true,

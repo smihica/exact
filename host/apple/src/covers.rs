@@ -19,6 +19,18 @@ use exact_kernel::{
 };
 use exact_runner::DataSource;
 
+/// Border-box placement, block and flip state for a block-`anchor()` popover
+/// (`Host::place_anchor_popover`, LLP 1021 D2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnchorPlacement {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub block: HostBlock,
+    pub flipped: bool,
+}
+
 /// A host's restyle of a box under the claims' layout.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Restyle {
@@ -69,7 +81,6 @@ impl<D: DataSource> Host<D> {
             &[],
             &[],
             &[],
-            &[],
             OwnerReports::default(),
         )
     }
@@ -94,6 +105,65 @@ impl<D: DataSource> Host<D> {
     pub fn measure_block(&mut self, view: ViewId, block: HostBlock) -> Option<BlockMeasure> {
         self.runner.count_kernel_layout();
         self.runner.kernel_mut().measure_block(view, block).ok()
+    }
+
+    /// Place a block-`anchor()` popover card (`anchor::place` +
+    /// `Kernel::viewport_origin_measured`, LLP 1021 D2) against `source` in
+    /// `viewport` without mutating the kernel's committed block state.
+    pub fn place_anchor_popover(
+        &mut self,
+        view: ViewId,
+        source: Option<(f32, f32, f32, f32)>,
+        viewport: (f32, f32),
+        flipped: bool,
+    ) -> Option<AnchorPlacement> {
+        let (style, env) = {
+            let k = self.runner.kernel();
+            if !k.is_top_layer(view) {
+                return None;
+            }
+            let node = k.node(view)?;
+            (node.style.clone(), k.env_of(view))
+        };
+        if !exact_kernel::position_try::anchor::card_form(&style, &env) {
+            return None;
+        }
+        let mut measured: Vec<(HostBlock, BlockMeasure)> = Vec::with_capacity(2);
+        let placed = exact_kernel::position_try::anchor::place(
+            &style,
+            &env,
+            source,
+            viewport,
+            flipped,
+            |block| {
+                let measure = self
+                    .runner
+                    .kernel()
+                    .laid_block_measure(view, block)
+                    .or_else(|| self.measure_block(view, block))
+                    .ok_or(())?;
+                measured.push((block, measure));
+                Ok::<_, ()>(measure)
+            },
+        )
+        .ok()??;
+        let m = measured
+            .iter()
+            .rev()
+            .find(|(b, _)| *b == placed.block)
+            .map(|(_, m)| *m)?;
+        let (x, _) = self
+            .runner
+            .kernel()
+            .viewport_origin_measured(view, viewport, m.border, m.margin)?;
+        Some(AnchorPlacement {
+            x,
+            y: placed.y,
+            width: m.border.0,
+            height: m.border.1,
+            block: placed.block,
+            flipped: placed.flipped,
+        })
     }
 
     /// One candidate step of a multi-sample fitted transaction (`Kernel::step_owner_fit`, LLP 1123 D7).
@@ -176,16 +246,13 @@ impl<D: DataSource> Host<D> {
             &[],
             &[],
             &[],
-            &[],
             OwnerReports::default(),
         )
     }
 
     /// Covers, containing blocks and the blocks' placements under one
     /// layout, and the canvases' work after it: a canvas in a box given
-    /// back is laid out and drawn in this batch. And content owners' local
-    /// insets (`None` for the session root's; LLP 1123 D9), which change
-    /// only the lengths that read them. And content owners' updates (LLP
+    /// back is laid out and drawn in this batch. And content owners' updates (LLP
     /// 1123 D2), each applied after its block, and registered targets (D9):
     /// every one is checked before the call changes anything, and one the
     /// kernel refuses, or two for one owner or one name, refuses the call; an
@@ -201,7 +268,6 @@ impl<D: DataSource> Host<D> {
         margins: &[(ViewId, Option<GroupedMargins>)],
         list_margins: &[(ViewId, Option<[f32; 2]>)],
         restyles: &[(ViewId, Restyle)],
-        locals: &[(Option<ViewId>, Option<[f32; 4]>)],
         shown: &[(ViewId, BlockShown)],
         in_place: &[(ViewId, bool)],
         owners: OwnerReports,
@@ -210,7 +276,7 @@ impl<D: DataSource> Host<D> {
             return self.refuse_call(why);
         }
         self.presence.unauthored = true;
-        let (mut local_layout, mut released) = (false, false);
+        let mut released = false;
         let mut error = None;
         // Which stacks show the route above their root in place, read by the next commit; a stack said off lays out
         // its route that waits (`Kernel::set_stack_in_place`). A stack gone since is passed over.
@@ -221,22 +287,11 @@ impl<D: DataSource> Host<D> {
                 .set_stack_in_place(root, on)
                 .unwrap_or(false);
         }
-        // A claim inside a subtree that waits for its block (a route shown in place: the insets it borrows arriving,
-        // its header lifted into the bar) moves nothing until the block lays the subtree out
+        // A claim inside a subtree that waits for its block (a route shown in place: its header lifted into the bar)
+        // moves nothing until the block lays the subtree out
         let waits = |host: &Self, view: ViewId| host.runner.kernel().inside_pending(view);
-        for &(view, insets) in locals {
-            let set = match view {
-                Some(view) => self.runner.kernel_mut().set_local_insets(view, insets),
-                None => self.runner.kernel_mut().set_root_local_insets(insets),
-            };
-            match set {
-                Ok(owed) => local_layout |= owed && !view.is_some_and(|v| waits(self, v)),
-                Err(e) => drop(error.get_or_insert(format!("local insets: {e:?}"))),
-            }
-        }
         let moving = covers.iter().any(|&(view, _)| !waits(self, view));
-        let mut needs_layout = local_layout
-            || released
+        let mut needs_layout = released
             || moving
             || !(blocks.is_empty() && margins.is_empty() && list_margins.is_empty());
         if needs_layout {
@@ -285,8 +340,9 @@ impl<D: DataSource> Host<D> {
         }
         error = error.or(blocked);
         // A report that changed what a layout measures brings the geometry facts current in the
-        // same pass, though no style owes the layout (LLP 1123 D6)
-        needs_layout |= owed || self.runner.kernel().facts_await_layout();
+        // same pass, though no style owes the layout, while a geometry resource reads them
+        // (LLP 1123 D6)
+        needs_layout |= owed || self.runner.facts_owe_layout();
         for &(view, list) in margins {
             if let Err(e) = self.runner.kernel_mut().set_grouped_margins(view, list) {
                 error.get_or_insert(format!("grouped margins: {e:?}"));
@@ -335,6 +391,7 @@ impl<D: DataSource> Host<D> {
             if block.is_none() {
                 self.fit_states.remove(&view);
                 self.fit_carries.remove(&view);
+                let _ = self.runner.set_bar_item(view, false);
                 let _ = self.runner.kernel_mut().set_fit_unsettled(view, false);
             }
             match self.runner.kernel_mut().set_host_block(view, block) {
@@ -363,7 +420,7 @@ impl<D: DataSource> Host<D> {
             if refused.contains(&view) {
                 continue;
             }
-            match self.runner.kernel_mut().set_bar_item(view, item) {
+            match self.runner.set_bar_item(view, item) {
                 Ok(changed) => owed |= changed,
                 Err(e) => drop(error.get_or_insert(format!("bar item: {e:?}"))),
             }

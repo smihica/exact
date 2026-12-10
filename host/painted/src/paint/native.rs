@@ -77,6 +77,10 @@ pub(crate) struct Media {
     pub(crate) commands: std::collections::BTreeMap<exact_kernel::NodeKey, Commands>,
     /// A partitioned iframe's commands (LLP 1020.002 D3), for its reader to run.
     pub(crate) frames: std::collections::BTreeMap<exact_kernel::NodeKey, FrameCommands>,
+    /// Whether the presenter drives the web engine and draws its frames
+    /// itself (`presenter/web_host.rs`), and each frame's picture there.
+    pub(crate) draws_frames: bool,
+    pub(crate) web_pixels: std::collections::BTreeMap<ViewId, WebPicture>,
     /// The nodes asked since the last paint: their rows paint again.
     pub(crate) asked: Vec<exact_kernel::NodeKey>,
     /// The media nodes whose player has shown their source's first frame
@@ -97,11 +101,21 @@ impl Default for Media {
             timed: Default::default(),
             commands: Default::default(),
             frames: Default::default(),
+            draws_frames: false,
+            web_pixels: Default::default(),
             asked: Vec::new(),
             framed: Default::default(),
             held: Vec::new(),
         }
     }
+}
+
+/// A frame's picture, for the frame of allocation `key` in the runner's
+/// `session`: a replaced runner's frame of the same allocation is another.
+pub(crate) struct WebPicture {
+    pub(crate) key: exact_kernel::NodeKey,
+    pub(crate) session: u64,
+    pub(crate) paint: crate::canvas2d::CanvasPaint,
 }
 
 /// A media node's commands so far.
@@ -553,6 +567,21 @@ impl Painter {
         if empty && node.node_type != NodeType::NativeView {
             return;
         }
+        // A frame the presenter draws gets and changes its picture after its
+        // row is recorded, so no row that holds one is kept. Its picture is
+        // drawn here, in its content box under its clips and radius, as a 2D
+        // canvas's is.
+        if node.node_type == NodeType::WebView && self.media.draws_frames {
+            self.row_refuse();
+        }
+        let picture = (self.media.web_pixels.get(&node.id))
+            .filter(|p| p.key == node.key && p.session == self.native_session);
+        if let Some(paint) = picture.map(|p| p.paint.clone()) {
+            let clips = std::slice::from_ref(edge);
+            self.backend
+                .canvas_frame(&paint.pixels, paint.update, edge.rect, clips, ts);
+            return;
+        }
         let (kind, props) = match node.node_type {
             NodeType::Video => {
                 let mut props = self.media_props(node);
@@ -629,7 +658,6 @@ impl Painter {
 
 impl PaintedBox {
     /// The content bounds through the paint walk's placement, as Android's Player maps op 28.
-    #[cfg(any(target_os = "android", test))]
     pub(crate) fn native_content(&self, kernel: &Kernel, node: &NodeRef<'_>) -> Option<Rect4> {
         let (left, top, width, height) = exact_kernel::svg::scene::content_box(kernel, node);
         let local = self.scroll_rect();

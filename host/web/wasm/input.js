@@ -1,861 +1,13 @@
-import { host, root, views, authoredDisabled, motion, focusAutofocus, messageFrames, retiredViews, writeIn, now, moduleReady, messageViews, focus, compositionFlush, composing, heldValues, markupPending, iframeLoading, frameNav, loadAfterPaint, log, track, documentsGlue, agentMode, picker, inflight, encoder, keyChord, notifyKeyboardGeometry } from "../glue.js";
-import { guestMessageAuthorized, scrollDrag, pageScroller, scrollPort, sourceField, controlEvent, onSelection, inertAncestor } from "../navigation.js";
-import { send } from "./commit.js";
+import { traversed, host, root, views, authoredDisabled, motion, focusAutofocus, messageFrames, retiredViews, writeIn, now, moduleReady, messageViews, focus, compositionFlush, composing, heldValues, markupPending, iframeLoading, frameNav, loadAfterPaint, log, track, documentsGlue, agentMode, picker, inflight, encoder, keyChord, notifyKeyboardGeometry } from "../glue.js";
+import { guestMessageAuthorized, scrollDrag, pageScroller, scrollPort, scrollValues, sourceField, fieldSelection, controlEvent, compositionSession, onSelection, inertAncestor, pressPointerType, moveDialogExitLast, syncVirtualRow, virtualRowFor } from "../navigation.js";
+import { send, sendBatch, applyBatch } from "./commit.js";
 import { writeValue, syncMarkup, imageEvents } from "./views.js";
-import { loadOnce } from '../load-once.js';
+import { loadOnce, pasteFiles } from '../load-once.js';
+import { guardFileDrops } from '../drag-input.js';
+import { EARLY_STATE, earlyDragLine, earlyDeliverDrop, earlyStateOf, guardEarlyRefusal } from "./early-drag.js";
 
-const PRE_INPUT_GUARD = Symbol.for("exact.preInputDropGuard");
-const EARLY_STATE = Symbol.for("exact.earlyDragState");
-const RETIRE_EARLY = Symbol.for("exact.retireEarlyDrag");
-const LAST_DROP_OUTCOME = Symbol.for("exact.lastDropOutcome");
-const EARLY_COPY_ALLOWED = new Set(["copy", "copyLink", "copyMove", "all", "uninitialized"]);
-const EARLY_TEXT_CONTROL = ':is(input:is(:not([type]),[type=text i],[type=search i],[type=url i],[type=tel i],[type=email i],[type=password i],[type=number i]),textarea):not(:disabled,[readonly])';
-const EARLY_CE = ':is([contenteditable=""],[contenteditable="true" i],[contenteditable="plaintext-only" i]):not(:disabled,[readonly])';
-const EARLY_IANA_FAMILIES = new Set(["application", "audio", "font", "haptics", "image", "message", "model", "multipart", "text", "video"]);
-const EARLY_FILE_MIME_RE = /^(?:application|audio|font|haptics|image|message|model|multipart|text|video)\/(?:\*|[a-z0-9][a-z0-9.+-]*)$/;
-const EARLY_CUSTOM_RE = /^x-exact\/[a-z0-9][a-z0-9.-]*$/;
-const earlyIsOfferFileMime = (m) => { const s = m.indexOf("/"); return s > 0 && EARLY_IANA_FAMILIES.has(m.slice(0, s)) && s + 1 < m.length; };
-const EARLY_EXT_MIMES = {
-  txt: "text/plain", text: "text/plain", log: "text/plain", md: "text/markdown", markdown: "text/markdown",
-  html: "text/html", htm: "text/html", csv: "text/csv", tsv: "text/tab-separated-values", css: "text/css",
-  json: "application/json", xml: "application/xml", xhtml: "application/xhtml+xml", yaml: "application/yaml", yml: "application/yaml",
-  pdf: "application/pdf", zip: "application/zip",
-  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif",
-  svg: "image/svg+xml", heic: "image/heic", heif: "image/heif", tif: "image/tiff", tiff: "image/tiff", bmp: "image/bmp", ico: "image/vnd.microsoft.icon",
-  mp4: "video/mp4", mov: "video/quicktime", m4v: "video/x-m4v", webm: "video/webm",
-  m4a: "audio/mp4", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", flac: "audio/flac",
-};
-const earlyAsciiLower = (s) => s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
-const earlyTrimLower = (s) => earlyAsciiLower(s.replace(/^[\t\n\x0c\r ]+|[\t\n\x0c\r ]+$/g, ""));
-function earlyIsWellFormed(s) {
-  if (typeof s !== "string") return false;
-  if (typeof s.isWellFormed === "function") return s.isWellFormed();
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c >= 0xd800 && c <= 0xdbff) {
-      if (i + 1 >= s.length || s.charCodeAt(i + 1) < 0xdc00 || s.charCodeAt(i + 1) > 0xdfff) return false;
-      i++;
-    } else if (c >= 0xdc00 && c <= 0xdfff) return false;
-  }
-  return true;
-}
-const earlyIsHtml = (el) => !el.namespaceURI || el.namespaceURI === "http://www.w3.org/1999/xhtml";
-const earlyIsEditableHtml = (el) => Boolean(el && earlyIsHtml(el) && (typeof el.isContentEditable === "boolean" ? el.isContentEditable : el.matches?.(EARLY_CE)));
-function earlyEditableFieldAt(hit) {
-  if (!hit) return null;
-  const el = hit.nodeType === 3 ? hit.parentElement : hit;
-  if (!el) return null;
-  const control = el.closest?.(EARLY_TEXT_CONTROL) ?? null;
-  if (control) return control;
-  let cur = el;
-  while (cur && (cur.nodeType == null || cur.nodeType === 1) && !earlyIsHtml(cur)) cur = cur.parentElement ?? cur.parentNode;
-  if (!cur || (cur.nodeType != null && cur.nodeType !== 1) || !earlyIsEditableHtml(cur)) return null;
-  let parent = cur.parentElement ?? cur.parentNode;
-  while (parent && (parent.nodeType == null || parent.nodeType === 1)) {
-    if (!earlyIsHtml(parent)) { parent = parent.parentElement ?? parent.parentNode; continue; }
-    if (!earlyIsEditableHtml(parent)) break;
-    cur = parent;
-    parent = cur.parentElement ?? cur.parentNode;
-  }
-  return cur;
-}
-function earlyMime(file, entryType) {
-  const raw = earlyTrimLower(String(file?.type || entryType || "").split(";")[0]);
-  if (raw) return raw;
-  const name = String(file?.name ?? ""), dot = name.lastIndexOf(".");
-  if (dot > 0 && dot < name.length - 1) {
-    const ext = earlyAsciiLower(name.slice(dot + 1));
-    if (Object.hasOwn(EARLY_EXT_MIMES, ext)) return EARLY_EXT_MIMES[ext];
-  }
-  return file ? "application/octet-stream" : "";
-}
-function earlyIsDir(item) {
-  try { return Boolean(item?.webkitGetAsEntry?.()?.isDirectory); } catch { return false; }
-}
-const earlyIsFileTok = (p) => p === "files" || (EARLY_FILE_MIME_RE.test(p) && p !== "text/plain" && p !== "text/uri-list");
-const earlyIsValidTok = (p) => p === "text/plain" || p === "text/uri-list" || earlyIsFileTok(p) || (EARLY_CUSTOM_RE.test(p) && p.length <= 100);
-const earlyDropRefused = (globalThis[Symbol.for("exact.dropRefused")] ??= new WeakMap());
-function earlyLogRefusal(el, line) {
-  let seen = earlyDropRefused.get(el);
-  if (!seen) earlyDropRefused.set(el, seen = new Set());
-  if (seen.has(line)) return;
-  seen.add(line);
-  log(line);
-}
-function earlyParseAccept(el) {
-  const raw = el.getAttribute?.("data-dropaccept");
-  if (raw == null) return { kind: "omitted", tokens: [] };
-  if (!earlyTrimLower(raw)) return { kind: "none", tokens: [] };
-  const parts = raw.split(",").map(earlyTrimLower);
-  if (parts.includes("none")) {
-    if (parts.length > 1) earlyLogRefusal(el, "dropAccept: refused: `none` cannot be combined with other tokens");
-    return { kind: "none", tokens: [] };
-  }
-  const tokens = [];
-  for (const p of parts) {
-    if (!p) earlyLogRefusal(el, "dropAccept: refused: empty token");
-    else if (earlyIsValidTok(p)) { if (!tokens.includes(p)) tokens.push(p); }
-    else earlyLogRefusal(el, `dropAccept: refused: invalid token ${JSON.stringify(p)}`);
-  }
-  return tokens.length ? { kind: "tokens", tokens } : { kind: "none", tokens: [] };
-}
-function earlyRejectSet(el) {
-  const raw = el.getAttribute?.("data-dropreject");
-  if (!raw || !raw.endsWith("\n")) return [];
-  try { return raw.slice(0, -1).split("\n").map(decodeURIComponent); } catch { return []; }
-}
-function earlyMatchesFileToken(tok, mime) {
-  if (tok === "files") return true;
-  if (!mime) return false;
-  if (tok.endsWith("/*")) {
-    const s = mime.indexOf("/");
-    return s > 0 && mime.slice(0, s + 1) === tok.slice(0, -1) && s + 1 < mime.length;
-  }
-  return mime === tok;
-}
-function earlyDragLine(el, e) {
-  const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
-  const sx = el.offsetWidth ? r.width / el.offsetWidth : 1, sy = el.offsetHeight ? r.height / el.offsetHeight : 1;
-  const x = (e.clientX - r.left) / (sx || 1) - parseFloat(cs.borderLeftWidth) - parseFloat(cs.paddingLeft);
-  const y = (e.clientY - r.top) / (sy || 1) - parseFloat(cs.borderTopWidth) - parseFloat(cs.paddingTop);
-  const mods = (e.shiftKey ? "Shift+" : "") + (e.ctrlKey ? "Control+" : "") + (e.altKey ? "Alt+" : "") + (e.metaKey ? "Meta+" : "");
-  return `${x},${y},${e.clientX},${e.clientY},${mods}`;
-}
-function earlyEndLift(lift) {
-  const s = globalThis[Symbol.for("exact.pageDrag")];
-  if (!lift || s?.activeLift !== lift) return;
-  s.activeLift = null;
-  const cleanup = lift.cleanup;
-  lift.startEvent = null;
-  lift.source = null;
-  lift.node = null;
-  lift.presenterId = null;
-  lift.cleanup = null;
-  cleanup?.();
-}
-function earlyVerifiedLift(ev, dt) {
-  if (ev.isTrusted === false || ev.exactProbe) return null;
-  const s = globalThis[Symbol.for("exact.pageDrag")];
-  const lift = s?.activeLift;
-  if (!lift) return null;
-  if (!lift.confirmed) {
-    if (lift.startEvent?.defaultPrevented || (lift.startEvent && !lift.restored)) {
-      earlyEndLift(lift);
-      return null;
-    }
-    lift.confirmed = true;
-    lift.startEvent = null;
-  }
-  const allowed = dt?.effectAllowed;
-  if (allowed && allowed !== "copy" && allowed !== "uninitialized") return null;
-  const types = [...(dt?.types ?? [])];
-  const rawItems = dt?.items ? [...dt.items] : [];
-  if (types.includes("Files") || rawItems.some((i) => i?.kind === "file")) return null;
-  if (lift.hasText && !types.includes("text/plain")) return null;
-  if ((lift.hasUrl || lift.filesMeta?.length) && !types.includes("text/uri-list")) return null;
-  const customStrings = rawItems.filter((i) => i?.kind === "string" && typeof i.type === "string" && EARLY_CUSTOM_RE.test(i.type) && i.type.length <= 100).map((i) => i.type);
-  if (lift.customType) {
-    if (!customStrings.includes(lift.customType) || customStrings.some((ty) => ty !== lift.customType)) return null;
-  } else if (customStrings.length > 0 || types.some((ty) => typeof ty === "string" && EARLY_CUSTOM_RE.test(ty) && ty.length <= 100)) {
-    return null;
-  }
-  return lift;
-}
-function earlyIsSameLiftSource(lift, el) {
-  if (!lift || !el || lift.node == null || el !== lift.node) return false;
-  if (lift.presenterId != null && el.ownerDocument != null && lift.presenterId !== el.ownerDocument) return false;
-  if (lift.nodeId != null && el.dataset?.view !== lift.nodeId) return false;
-  return (lift.incarnation ?? 0) === (el.exactIncarnation ?? 0);
-}
-function earlyOwnFiles(dt, lift) {
-  if (!lift?.filesMeta?.length) return [];
-  const urls = new Set((dt?.getData?.("text/uri-list") || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#")));
-  return lift.filesMeta.filter((f) => urls.has(f.href));
-}
-function earlyDeliverDrop(el, e, info, { fire, live, track: trackFn, glue, say }) {
-  e.preventDefault();
-  e.stopPropagation();
-  e.exactTaken = true;
-  const dt = e.dataTransfer;
-  const at = info.line ?? earlyDragLine(el, e);
-  let lift = info.lift;
-  let text = "", url = "", dropTypes = [], admittedCustom = [], handles = [], entries = [], files = [], filteredOwn = [];
-  const isOmitted = info.rule.kind === "omitted";
-  const toks = info.rule.tokens;
-  const allowDirs = isOmitted || toks.includes("files");
-  try {
-    const rawItems = dt?.items ? [...dt.items] : [];
-    const fileItems = rawItems.filter((i) => i?.kind === "file");
-    const stringItems = rawItems.filter((i) => i?.kind === "string");
-    const dtFiles = dt?.files ? [...dt.files] : [];
-    const dtTypes = [...(dt?.types ?? [])];
-    const allowText = isOmitted || toks.includes("text/plain");
-    const allowUrl = isOmitted || toks.includes("text/uri-list");
-    const allowFiles = isOmitted || toks.some(earlyIsFileTok);
-    const own = !fileItems.length && !dtFiles.length && (allowFiles || allowUrl) ? earlyOwnFiles(dt, lift) : [];
-    const whole = (s) => s.toWellFormed?.() ?? s;
-    text = allowText ? whole(dt?.getData?.("text/plain") || "") : "";
-    if (allowUrl) {
-      const ownCounts = new Map();
-      for (const f of own) ownCounts.set(f.href, (ownCounts.get(f.href) ?? 0) + 1);
-      const uriLines = (dt?.getData?.("text/uri-list") || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
-      const kept = [];
-      for (let i = uriLines.length - 1; i >= 0; i--) {
-        const rem = ownCounts.get(uriLines[i]) ?? 0;
-        if (rem > 0) ownCounts.set(uriLines[i], rem - 1);
-        else kept.push(uriLines[i]);
-      }
-      kept.reverse();
-      url = whole(kept.find((l) => !/^file:/i.test(l)) ?? "");
-    }
-    const customTypes = [];
-    for (const it of stringItems) if (typeof it.type === "string" && EARLY_CUSTOM_RE.test(it.type) && it.type.length <= 100 && !customTypes.includes(it.type)) customTypes.push(it.type);
-    const winner = toks.find((t) => customTypes.includes(t)) ?? null;
-    if (winner != null) {
-      const val = dt?.getData?.(winner);
-      if (typeof val !== "string" || val.length > 65536 || encoder.encode(val).length > 65536) {
-        say?.("drop: custom drag data exceeds 65536 UTF-8 bytes");
-      } else if (!earlyIsWellFormed(val)) {
-        say?.("drop: custom drag data is not valid Unicode");
-      } else if (!info.reject.includes(val)) {
-        admittedCustom.push([0, winner, val]);
-      }
-    }
-    const typeSet = new Set();
-    const hasTextC = stringItems.some((i) => i.type === "text/plain") || (!stringItems.length && !fileItems.some((i) => i.type === "text/plain") && dtTypes.includes("text/plain"));
-    const rawHasUrlC = stringItems.some((i) => i.type === "text/uri-list") || (!stringItems.length && !fileItems.some((i) => i.type === "text/uri-list") && dtTypes.includes("text/uri-list"));
-    const liftOwnFiles = !fileItems.length && !dtFiles.length ? (allowFiles || allowUrl ? own : (lift?.filesMeta ?? [])) : [];
-    const hasUrlC = lift && typeof lift.hasUrl === "boolean" && liftOwnFiles.length ? rawHasUrlC && lift.hasUrl : rawHasUrlC && (url !== "" || !liftOwnFiles.length);
-    if (hasTextC) typeSet.add("text/plain");
-    if (hasUrlC) typeSet.add("text/uri-list");
-    for (const c of customTypes) typeSet.add(c);
-    if (fileItems.length || dtFiles.length) {
-      typeSet.add("files");
-      const count = fileItems.length || dtFiles.length;
-      for (let i = 0; i < count; i++) {
-        if (earlyIsDir(fileItems[i])) continue;
-        const m = earlyMime(dtFiles[i], fileItems[i]?.type);
-        if (m && earlyIsOfferFileMime(m)) typeSet.add(m);
-      }
-    } else if (liftOwnFiles.length) {
-      typeSet.add("files");
-      for (const f of liftOwnFiles) {
-        const m = earlyTrimLower(String(f.type || "").split(";")[0]);
-        if (m && earlyIsOfferFileMime(m)) typeSet.add(m);
-      }
-    }
-    dropTypes = [...typeSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    if (allowFiles) {
-      const fileToks = isOmitted ? ["files"] : toks.filter(earlyIsFileTok);
-      filteredOwn = own.filter((f) => fileToks.some((tok) => earlyMatchesFileToken(tok, earlyTrimLower(String(f.type || "").split(";")[0]))));
-      const count = fileItems.length || dtFiles.length;
-      for (let i = 0; i < count; i++) {
-        const item = fileItems[i], file = dtFiles[i];
-        let entry = null;
-        try { entry = item?.webkitGetAsEntry?.() ?? null; } catch {}
-        if (entry?.isDirectory) {
-          if (!allowDirs) continue;
-        } else {
-          const mime = earlyMime(file, item?.type);
-          if (!fileToks.some((tok) => earlyMatchesFileToken(tok, mime))) continue;
-        }
-        handles.push(item?.getAsFileSystemHandle?.().catch(() => null) ?? null);
-        entries.push(entry);
-        files.push(file);
-      }
-    }
-  } finally {
-    info.retireLift?.();
-  }
-  const outcome = globalThis[LAST_DROP_OUTCOME];
-  if (!files.length && !filteredOwn.length) {
-    const any = Boolean(text || url || admittedCustom.length);
-    if (any && live()) {
-      e.exactDelivered = true;
-      try {
-        fire(38, `${at}\n${JSON.stringify([[], text, url, dropTypes, admittedCustom])}`);
-      } catch (err) {
-        e.exactDelivered = false;
-        if (dt) dt.dropEffect = "none";
-        if (lift) lift.refusedOnDrop = true;
-        if (outcome) outcome.claimed = false;
-        try { e.exactLeave?.(); } catch {}
-        lift = null;
-        throw err;
-      }
-      if (outcome) outcome.claimed = true;
-      e.exactRelease?.();
-      e.exactLands?.();
-    } else {
-      if (dt) dt.dropEffect = "none";
-      if (lift) lift.refusedOnDrop = true;
-      if (outcome) outcome.claimed = false;
-      e.exactLeave?.();
-      say?.(any ? "drop: refused: the node it dropped on is gone" : "drop: refused: nothing it carried arrived");
-    }
-    lift = null;
-    return;
-  }
-  lift = null;
-  const pendingVisit = e.exactWaits ? e.exactWaits() : live;
-  const stillLive = () => live() && pendingVisit();
-  const pending = Promise.resolve(glue()).then(async (m) => {
-    if (!m) return [];
-    const ready = await Promise.all(handles);
-    if (!stillLive()) return [];
-    if (filteredOwn.length) {
-      const offered = await Promise.all(filteredOwn.map(async ({ href, name, type }) => {
-        const r = await fetch(href);
-        if (!r.ok) throw new Error(`${name}: ${r.status}`);
-        return new File([await r.blob()], name, { type });
-      }));
-      return stillLive() ? m.dropped([], offered, [], stillLive) : [];
-    }
-    const kR = [], kF = [], kE = [];
-    for (let i = 0; i < files.length; i++) {
-      if (ready[i]?.kind === "directory" && !allowDirs) continue;
-      kR.push(ready[i]); kF.push(files[i]); kE.push(entries[i]);
-    }
-    return kF.length && stillLive() ? m.dropped(kR, kF, kE, stillLive) : [];
-  }).catch((err) => { if (stillLive()) say?.(`drop: its files could not be read: ${err?.message ?? err}`); return []; }).then((found) => {
-    if (!stillLive()) { if (outcome) outcome.claimed = false; e.exactLeave?.(); return; }
-    if (!found.length) say?.("drop: the browser handed over no file");
-    if (found.length || text || url || admittedCustom.length) {
-      e.exactDelivered = true;
-      try {
-        fire(38, `${at}\n${JSON.stringify([found, text, url, dropTypes, admittedCustom])}`);
-      } catch (err) {
-        e.exactDelivered = false;
-        if (outcome) outcome.claimed = false;
-        try { e.exactLeave?.(); } catch {}
-        throw err;
-      }
-      if (outcome) outcome.claimed = true;
-      e.exactLands?.();
-    } else {
-      if (outcome) outcome.claimed = false;
-      e.exactLeave?.();
-      say?.("drop: refused: nothing it carried arrived");
-    }
-  }).finally(() => { if (outcome) outcome.pending = null; });
-  if (outcome) outcome.pending = pending;
-  trackFn(pending);
-  e.exactRelease?.();
-}
-const earlyStateOf = (doc) => (doc[EARLY_STATE] ??= { over: new Map(), waiting: new Map(), held: new Set(), heard: new Map(), hovering: new Set(), frame: 0, at: null, seen: 0, last: null, resume: null, owe: null });
-const earlyDragBinding = (el) => el?.exactDrags ?? el?.exactEarlyDrags ?? null;
-const earlyCanEnter = (el) => {
-  const b = earlyDragBinding(el);
-  return Boolean(b && el.isConnected !== false && !el.exactRetired && !el.closest?.("[data-exiting]") && b.allowed());
-};
-function earlyPointOf(ev) {
-  return { clientX: ev.clientX, clientY: ev.clientY, shiftKey: Boolean(ev.shiftKey), ctrlKey: Boolean(ev.ctrlKey), altKey: Boolean(ev.altKey), metaKey: Boolean(ev.metaKey) };
-}
-function earlyTaken(el, point, types, answer = undefined) {
-  const b = earlyDragBinding(el);
-  const e = { ...point, ...(answer !== undefined ? { exactAnswer: answer } : {}), exactTypes: types ?? [] };
-  e.exactLine = b?.capture?.(e);
-  return e;
-}
-function earlyStopFrame(state) {
-  if (state?.frame && typeof cancelAnimationFrame === "function") cancelAnimationFrame(state.frame);
-  if (state) state.frame = 0;
-}
-function earlyCloseVisit(state, visit, e, leave, retiring = false) {
-  const el = visit?.el;
-  if (!el) return;
-  visit.el = null;
-  visit.claim = null;
-  if (visit.leaveAt !== undefined && visit.leaveAt !== null) {
-    const drops = state.waiting.get(el);
-    if (drops) {
-      drops.delete(visit);
-      if (!drops.size) state.waiting.delete(el);
-    }
-    visit.leaveAt = null;
-  } else if (visit.waitingEl) {
-    const drops = state.waiting.get(visit.waitingEl);
-    if (drops) {
-      drops.delete(visit);
-      if (!drops.size) state.waiting.delete(visit.waitingEl);
-    }
-    visit.waitingEl = null;
-  }
-  if (!visit.entered) return;
-  const b = earlyDragBinding(el);
-  const fire = leave && b?.kinds.get("dragleave");
-  const connected = retiring && el.isConnected !== false;
-  return () => {
-    if (fire && (connected || el.isConnected !== false)) fire(e);
-    else b?.retainLeave?.(false);
-  };
-}
-const earlyHasDropAccept = (el) => (el.hasAttribute ? el.hasAttribute("data-dropaccept") === true : el.getAttribute?.("data-dropaccept") != null);
-function earlyCrossings(state, target, evalResult, types, point) {
-  const was = state.over;
-  const now = new Map();
-  const hit = target?.nodeType === 3 ? target.parentElement : target;
-  for (let el = hit; el; el = el.parentNode) {
-    if (!earlyCanEnter(el)) continue;
-    if (earlyHasDropAccept(el) && !(evalResult.verdict === "copy" && evalResult.owner === el)) continue;
-    const visit = was.get(el) ?? { el, entered: false, types };
-    visit.types = types;
-    now.set(el, visit);
-  }
-  state.over = now;
-  const records = [];
-  for (const [el, visit] of now) {
-    if (was.has(el)) continue;
-    state.heard.delete(el);
-    if (state.waiting.has(el)) state.held.add(el);
-    else records.push(["dragenter", visit, earlyTaken(el, point, visit.types)]);
-  }
-  for (const [el, visit] of was) {
-    if (now.has(el)) continue;
-    state.heard.delete(el);
-    const leaveTypes = types ?? visit.types;
-    visit.types = leaveTypes;
-    if (!state.held.delete(el)) records.push(["dragleave", visit, el.isConnected !== false ? earlyTaken(el, point, leaveTypes) : null]);
-  }
-  return records;
-}
-function earlyHear(state, records) {
-  let ranAny = false, threw = false, firstErr;
-  for (const [kind, visit, e] of records) {
-    const el = visit.el;
-    if (!el) continue;
-    try {
-      if (kind === "dragleave") {
-        const end = earlyCloseVisit(state, visit, e, true);
-        if (end) { end(); ranAny = true; }
-      } else if (earlyCanEnter(el)) {
-        const b = earlyDragBinding(el);
-        visit.entered = true; b?.retainLeave?.(true); b?.kinds.get("dragenter")?.(e);
-        ranAny = true;
-      } else if (state.over.get(el) === visit) state.over.delete(el);
-    } catch (err) { if (!threw) { threw = true; firstErr = err; } }
-  }
-  if (threw) throw firstErr;
-  return ranAny;
-}
-function earlySyncOver(state, target, evalResult, types, point) { return earlyHear(state, earlyCrossings(state, target, evalResult, types, point)); }
-function earlyClearOver(state, point, leave = true) {
-  earlyStopFrame(state);
-  const was = state.over; state.over = new Map(); state.heard.clear(); state.last = null;
-  if (!was.size) return;
-  const ends = [];
-  for (const [el, visit] of was) {
-    if (state.held.delete(el)) continue;
-    ends.push(earlyCloseVisit(state, visit, el.isConnected !== false && point ? earlyTaken(el, point, visit.types) : null, leave));
-  }
-  let threw = false, firstErr;
-  for (const end of ends) { try { end?.(); } catch (err) { if (!threw) { threw = true; firstErr = err; } } }
-  if (threw) throw firstErr;
-}
-function earlyBuildOffer({ fileItems, dtFiles, ownFilesMeta, types, hasText, hasUrl, customTypes, offerTypes, copyAllowed, lift, probeFiles = null }) {
-  const items = [];
-  if (fileItems.length) {
-    for (let i = 0; i < fileItems.length; i++) {
-      const probeMeta = Array.isArray(probeFiles) ? probeFiles[i] : null;
-      const isDir = probeMeta ? Boolean(probeMeta.isDirectory) : earlyIsDir(fileItems[i]);
-      const rawType = isDir
-        ? ""
-        : probeMeta
-          ? (probeMeta.unknown ? "" : earlyTrimLower(String(probeMeta.mime || "").split(";")[0]))
-          : (dtFiles[i] ? earlyMime(dtFiles[i]) : earlyTrimLower(String(fileItems[i].type || "").split(";")[0]));
-      items.push({ has_text: false, has_url: false, has_file: true, file_mimes: rawType ? [rawType] : [], unknown_file_type: !isDir && (probeMeta?.unknown ? true : !rawType), provisional_uri_list: false, provisional_text_link: false, custom_types: [], local_custom_data: null });
-    }
-  } else if (types.includes("Files")) {
-    if (dtFiles.length) {
-      for (const f of dtFiles) {
-        const rawType = earlyMime(f);
-        items.push({ has_text: false, has_url: false, has_file: true, file_mimes: rawType ? [rawType] : [], unknown_file_type: !rawType, provisional_uri_list: false, provisional_text_link: false, custom_types: [], local_custom_data: null });
-      }
-    } else {
-      items.push({ has_text: false, has_url: false, has_file: true, file_mimes: [], unknown_file_type: true, provisional_uri_list: false, provisional_text_link: false, custom_types: [], local_custom_data: null });
-    }
-  } else if (ownFilesMeta.length) {
-    for (const f of ownFilesMeta) {
-      const rawType = earlyTrimLower(String(f.type || "").split(";")[0]);
-      items.push({ has_text: false, has_url: false, has_file: true, file_mimes: rawType ? [rawType] : [], unknown_file_type: !rawType, provisional_uri_list: false, provisional_text_link: false, custom_types: [], local_custom_data: null });
-    }
-  }
-  if (hasText || hasUrl || customTypes.length) {
-    const localCustomData = lift && lift.customType != null && lift.customData != null && customTypes.includes(lift.customType) ? [lift.customType, lift.customData] : null;
-    items.push({ has_text: hasText, has_url: hasUrl, has_file: false, file_mimes: [], unknown_file_type: false, provisional_uri_list: false, provisional_text_link: false, custom_types: customTypes, local_custom_data: localCustomData });
-  }
-  return { items, types: offerTypes, copy: copyAllowed, liftRef: lift ? new WeakRef(lift) : null, localProvenance: Boolean(lift), dataTransfer: null };
-}
-function guardEarlyRefusal(doc) {
-  if (!doc || typeof doc.addEventListener !== "function" || doc[Symbol.for("exact.fullDropTracked")] || doc[Symbol.for("exact.preGlueDropGuard")] || doc[PRE_INPUT_GUARD]) return;
-  const state = earlyStateOf(doc);
-  earlyStopFrame(state);
-  globalThis[RETIRE_EARLY] = (el) => {
-    const visit = state.over.get(el);
-    state.over.delete(el);
-    state.held.delete(el);
-    state.heard.delete(el);
-    for (const drop of [...(state.waiting.get(el) ?? [])]) {
-      const end = earlyCloseVisit(state, drop, drop.leaveAt, !drop.claim?.exactDelivered, true);
-      if (end) queueMicrotask(end);
-    }
-    if (visit) {
-      const point = state.at ?? state.last?.at ?? null;
-      const end = earlyCloseVisit(state, visit, visit.entered && point ? earlyTaken(el, point, visit.types) : null, true, true);
-      if (end) queueMicrotask(end);
-    }
-  };
-  const ac = new AbortController();
-  doc[PRE_INPUT_GUARD] = ac;
-  const evalOfferAt = (target, offer, isDrop, dt) => {
-    const t = target?.nodeType === 3 ? target.parentElement : target;
-    const f = earlyEditableFieldAt(t);
-    const items = offer?.items ?? [];
-    const hasExactItems = items.length > 0;
-    const copyAllowed = Boolean(offer?.copy);
-    const lift = offer?.liftRef?.deref() ?? null;
-    const hasFiles = items.some((it) => it.has_file || it.unknown_file_type);
-    const hasText = items.some((it) => it.has_text);
-    const hasUrl = items.some((it) => it.has_url);
-    const customTypes = [];
-    for (const it of items) for (const c of it.custom_types ?? []) if (!customTypes.includes(c)) customTypes.push(c);
-    const invalidByType = new Map();
-    for (let el = t; el; el = el.parentNode) {
-      if (!el.exactDrop || !el.isConnected || !el.exactDrop.allowed() || el.closest?.("[data-exiting]")) continue;
-      const rule = earlyParseAccept(el);
-      const isOmitted = rule.kind === "omitted";
-      const toks = rule.tokens;
-      const acceptsAnyFile = isOmitted || toks.includes("files");
-      const fileToks = isOmitted ? ["files"] : toks.filter(earlyIsFileTok);
-      const fileClaim = hasFiles && fileToks.length > 0 && (acceptsAnyFile || items.some((it) => {
-        if (!it.has_file && !it.unknown_file_type) return false;
-        if (it.unknown_file_type) return true;
-        return (it.file_mimes ?? []).some((m) => fileToks.some((tok) => earlyMatchesFileToken(tok, m)));
-      }));
-      const winner = toks.find((p) => customTypes.includes(p)) ?? null;
-      const reject = winner != null ? earlyRejectSet(el) : [];
-      const customVal = isDrop && winner != null ? dt?.getData?.(winner) : null;
-      const customErr = isDrop && winner != null
-        ? (typeof customVal !== "string" || customVal.length > 65536 || encoder.encode(customVal).length > 65536
-          ? "drop: custom drag data exceeds 65536 UTF-8 bytes"
-          : !earlyIsWellFormed(customVal) ? "drop: custom drag data is not valid Unicode" : null)
-        : null;
-      const customValid = customErr == null;
-      const customNotRejected = isDrop
-        ? (customValid && !reject.includes(customVal))
-        : !(lift && lift.customType === winner && lift.customData != null && reject.includes(lift.customData));
-      const customFieldClaim = winner != null && customNotRejected;
-      const customAccepts = winner != null && (isDrop ? (!customValid || !reject.includes(customVal)) : customNotRejected);
-      let provisionalFieldClaim = false;
-      if (f && f !== el && el.contains?.(f)) {
-        if (!hasExactItems) continue;
-        if (isOmitted) {
-          if (!hasFiles && hasText) continue;
-        } else if (hasText) {
-          if (!fileClaim && !customFieldClaim) {
-            if (customErr && !invalidByType.has(winner)) invalidByType.set(winner, customErr);
-            continue;
-          }
-          const definitiveLocalFile = Boolean(offer?.localProvenance && items.some((it) =>
-            it.has_file && !it.unknown_file_type && (it.file_mimes ?? []).some((m) => Boolean(m) && fileToks.some((tok) => earlyMatchesFileToken(tok, m)))
-          ));
-          const definitiveLocalCustom = Boolean(offer?.localProvenance && lift && winner != null && lift.customType === winner && lift.customData != null && customFieldClaim);
-          if (!isDrop && !(acceptsAnyFile && hasFiles) && !definitiveLocalFile && !definitiveLocalCustom) provisionalFieldClaim = true;
-        }
-      }
-      const accepts = hasExactItems && rule.kind !== "none" && (isOmitted
-        ? (hasFiles || hasText || hasUrl)
-        : (fileClaim || (hasText && toks.includes("text/plain")) || (hasUrl && toks.includes("text/uri-list")) || customAccepts));
-      const isSelfHover = Boolean(offer?.localProvenance && earlyIsSameLiftSource(lift, el));
-      const verdict = copyAllowed && accepts ? "copy" : (isSelfHover ? "cancel" : "forbidden");
-      if (verdict === "copy" && winner != null) invalidByType.delete(winner);
-      return {
-        owner: el,
-        verdict,
-        rule,
-        reject,
-        provisionalFieldClaim: verdict === "copy" && provisionalFieldClaim,
-        isSelfHover,
-        invalidCustomErrors: [...new Set(invalidByType.values())],
-      };
-    }
-    return { owner: null, verdict: "cancel", rule: null, reject: [], provisionalFieldClaim: false, isSelfHover: false, invalidCustomErrors: [...new Set(invalidByType.values())] };
-  };
-  const earlyLook = () => {
-    state.frame = 0;
-    const last = state.last;
-    if (!last?.at || !last.offer || !(state.over.size || last)) return;
-    const point = last.at;
-    if (last.ref && !last.ref.deref()?.isConnected && performance.now() - (state.seen ?? 0) > 1000) {
-      earlyClearOver(state, point, true);
-      return;
-    }
-    const hit = typeof doc.elementFromPoint === "function" ? doc.elementFromPoint(point.clientX, point.clientY) : last.ref?.deref();
-    const res = hit ? evalOfferAt(hit, last.offer, false, null) : { owner: null, verdict: "cancel", rule: null, reject: [] };
-    const taker = res.verdict === "copy" ? res.owner : null;
-    const types = last.offer.types ?? [];
-    const crossed = earlyCrossings(state, hit, res, types, point);
-    const records = [...state.over.keys()].filter((el) => !state.held.has(el) && earlyDragBinding(el)?.kinds.has("dragover")).map((el) => {
-      const e = earlyTaken(el, point, types, taker === el ? "copy" : "none");
-      return [el, e, JSON.stringify([e.exactLine, e.clientX, e.clientY, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey, e.exactAnswer, e.exactTypes])];
-    });
-    earlyHear(state, crossed);
-    for (const [el, e, record] of records) {
-      if (!state.over.has(el) || state.held.has(el) || !earlyCanEnter(el) || state.heard.get(el) === record) continue;
-      state.heard.set(el, record);
-      earlyDragBinding(el)?.kinds.get("dragover")?.(e);
-    }
-    earlyOwe();
-  };
-  const earlyOwe = (force = false) => {
-    if (state.frame || typeof requestAnimationFrame !== "function" || !(state.over.size || state.last)) return;
-    let needs = force;
-    if (!needs && state.hovering) {
-      for (const ref of state.hovering) {
-        const el = ref.deref();
-        if (!el) state.hovering.delete(ref);
-        else if (el.isConnected !== false) { needs = true; break; }
-      }
-    }
-    if (!needs) {
-      for (const el of state.over.keys()) {
-        if (earlyDragBinding(el)?.kinds.has("dragover")) { needs = true; break; }
-      }
-    }
-    if (!needs && doc.querySelector?.('[data-dropaccept],[data-dropreject],[data-springload]:not([data-springload="false"])')) {
-      needs = true;
-    }
-    if (needs) state.frame = requestAnimationFrame(earlyLook);
-  };
-  state.owe = earlyOwe;
-  const resumeLocal = (fallbackPoint = null) => {
-    const last = state.last;
-    const point = last?.at ?? fallbackPoint;
-    let owed = [];
-    if (state.over.size && point) {
-      const hit = typeof doc.elementFromPoint === "function" ? doc.elementFromPoint(point.clientX, point.clientY) : last?.ref?.deref();
-      const res = hit && last?.offer ? evalOfferAt(hit, last.offer, false, null) : { owner: null, verdict: "cancel", rule: null, reject: [] };
-      owed = earlyCrossings(state, hit, res, last?.offer?.types ?? null, point);
-    }
-    for (const [el, visit] of [...state.over]) {
-      if (state.waiting.has(el) || !state.held.delete(el)) continue;
-      if (earlyCanEnter(el) && (!earlyHasDropAccept(el) || last?.offer)) {
-        owed.push(["dragenter", visit, point ? earlyTaken(el, point, visit.types) : { exactTypes: visit.types }]);
-      } else state.over.delete(el);
-    }
-    earlyHear(state, owed);
-    earlyOwe();
-  };
-  state.resume = resumeLocal;
-  const handle = (ev) => {
-    const isDrop = ev.type === "drop";
-    if (isDrop && ev.exactProbe) return;
-    const dt = ev.dataTransfer;
-    const types = [...(dt?.types ?? [])];
-    const items = dt?.items ? [...dt.items] : [];
-    if (!types.length && !items.length) return;
-    const point = earlyPointOf(ev);
-    let lift = earlyVerifiedLift(ev, dt);
-    const fileItems = items.filter((i) => i?.kind === "file");
-    const stringItems = items.filter((i) => i?.kind === "string");
-    const dtFiles = dt?.files ? [...dt.files] : [];
-    const ownFilesMeta = !fileItems.length && !types.includes("Files") && lift?.filesMeta?.length ? lift.filesMeta : [];
-    const hasFiles = fileItems.length > 0 || types.includes("Files") || ownFilesMeta.length > 0;
-    const hasText = stringItems.some((i) => i.type === "text/plain") || (!stringItems.length && !fileItems.some((i) => i.type === "text/plain") && types.includes("text/plain"));
-    const rawHasUrl = stringItems.some((i) => i.type === "text/uri-list") || (!stringItems.length && !fileItems.some((i) => i.type === "text/uri-list") && types.includes("text/uri-list"));
-    const hasUrl = rawHasUrl && !(ownFilesMeta.length && !lift.hasUrl);
-    const customTypes = [];
-    for (const i of stringItems) if (typeof i.type === "string" && EARLY_CUSTOM_RE.test(i.type) && i.type.length <= 100 && !customTypes.includes(i.type)) customTypes.push(i.type);
-    const hasExactItems = hasFiles || hasText || hasUrl || customTypes.length > 0;
-    const offerTypeSet = new Set();
-    if (hasText) offerTypeSet.add("text/plain");
-    if (hasUrl) offerTypeSet.add("text/uri-list");
-    for (const c of customTypes) offerTypeSet.add(c);
-    if (hasFiles) {
-      offerTypeSet.add("files");
-      if (ownFilesMeta.length) {
-        for (const of of ownFilesMeta) {
-          const m = earlyTrimLower(String(of.type || "").split(";")[0]);
-          if (m && earlyIsOfferFileMime(m)) offerTypeSet.add(m);
-        }
-      } else {
-        const count = fileItems.length || dtFiles.length;
-        for (let i = 0; i < count; i++) {
-          if (earlyIsDir(fileItems[i])) continue;
-          const m = earlyMime(dtFiles[i], fileItems[i]?.type);
-          if (m && earlyIsOfferFileMime(m)) offerTypeSet.add(m);
-        }
-      }
-    }
-    const offerTypes = [...offerTypeSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    const copyAllowed = Boolean(ev.exactProbe) || EARLY_COPY_ALLOWED.has(dt?.effectAllowed ?? "uninitialized");
-    const t = ev.target?.nodeType === 3 ? ev.target.parentElement : ev.target;
-    const probeFiles = ev.exactProbe && Array.isArray(ev.exactProbeFiles) ? ev.exactProbeFiles : null;
-    const curOffer = earlyBuildOffer({ fileItems, dtFiles, ownFilesMeta, types, hasText, hasUrl, customTypes, offerTypes, copyAllowed, lift, probeFiles });
-    const res = evalOfferAt(t, curOffer, isDrop, isDrop ? dt : null);
-    if (!isDrop) {
-      if (!hasExactItems) {
-        if (res.verdict === "forbidden") {
-          ev.preventDefault?.();
-          if (dt) dt.dropEffect = "none";
-          if (ev.type === "dragover" && !ev.exactProbe) globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: "forbidden", dropped: false, claimed: false, tracked: true, pending: null };
-        }
-        return;
-      }
-      const applyEarly = (r) => {
-        if (ev.exactProbe) {
-          ev.exactProbeVerdict = r.verdict;
-          ev.exactProbeField = Boolean(earlyEditableFieldAt(t));
-        }
-        if (r.verdict === "copy") {
-          if (!r.provisionalFieldClaim || ev.exactProbe) { ev.preventDefault?.(); if (dt) dt.dropEffect = "copy"; }
-        } else if (r.verdict === "forbidden") {
-          ev.preventDefault?.();
-          if (dt) dt.dropEffect = "none";
-        }
-      };
-      if (ev.exactProbe) { applyEarly(res); return; }
-      state.at = point;
-      state.seen = performance.now();
-      state.last = { ref: ev.target ? new WeakRef(ev.target) : null, at: point, offer: curOffer };
-      const enteredAny = earlySyncOver(state, t, res, offerTypes, point);
-      const finalRes = enteredAny ? evalOfferAt(t, curOffer, false, null) : res;
-      applyEarly(finalRes);
-      if (ev.type === "dragover") globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: finalRes.verdict, dropped: false, claimed: false, tracked: true, pending: null };
-      earlyOwe();
-      return;
-    }
-    if (res.invalidCustomErrors?.length) for (const err of res.invalidCustomErrors) log(err);
-    earlyStopFrame(state);
-    state.at = point;
-    state.seen = performance.now();
-    if (!hasExactItems) {
-      if (res.verdict === "forbidden") {
-        globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: "forbidden", dropped: true, claimed: false, tracked: true, pending: null };
-        ev.preventDefault?.();
-        if (dt) dt.dropEffect = "none";
-        if (lift) { lift.refusedOnDrop = true; earlyEndLift(lift); lift = null; }
-        ev.stopPropagation?.();
-        earlyClearOver(state, point, true);
-      } else if (lift) {
-        earlyEndLift(lift); lift = null;
-      }
-      return;
-    }
-    const taker = res.verdict === "copy" ? res.owner : null;
-    const takerLine = taker ? earlyDragLine(taker, ev) : null;
-    if (res.verdict === "forbidden") {
-      ev.preventDefault?.();
-      if (dt) dt.dropEffect = "none";
-      if (lift) lift.refusedOnDrop = true;
-      ev.stopPropagation?.();
-    } else if (res.verdict === "cancel" && res.owner && res.isSelfHover && lift) {
-      lift.refusedOnDrop = true;
-    }
-    const rawRecords = earlyCrossings(state, t, res, offerTypes, point);
-    const nativeFieldKeeps = !taker && res.verdict === "cancel" && Boolean(earlyEditableFieldAt(t)) && hasText;
-    globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: res.verdict, dropped: true, claimed: nativeFieldKeeps, tracked: true, pending: null };
-    const records = [], deferredLeaves = [];
-    for (const rec of rawRecords) {
-      const el = rec[1]?.el;
-      if (
-        rec[0] === "dragleave"
-        && el
-        && (
-          (taker && el !== taker && (el.contains?.(taker) || el.contains?.(ev.target) || (taker.contains?.(el) && !earlyCanEnter(el))))
-          || (nativeFieldKeeps && el.contains?.(ev.target))
-        )
-      ) {
-        deferredLeaves.push(rec);
-      } else {
-        records.push(rec);
-      }
-    }
-    for (const [el, visit] of [...state.over]) {
-      if (state.held.delete(el)) {
-        if (earlyCanEnter(el)) records.push(["dragenter", visit, earlyTaken(el, point, visit.types)]);
-        else state.over.delete(el);
-      }
-    }
-    let pending = [...state.over.values()];
-    for (const visit of pending) {
-      const el = visit.el;
-      let drops = state.waiting.get(el);
-      if (!drops) state.waiting.set(el, drops = new Set());
-      drops.add(visit);
-      visit.waitingEl = el;
-      if (el === taker) visit.claim = ev;
-      visit.leaveAt = el.isConnected !== false ? earlyTaken(el, point, visit.types) : null;
-      state.heard.delete(el);
-    }
-    for (const [, visit, leaveAt] of deferredLeaves) {
-      const el = visit.el;
-      let drops = state.waiting.get(el);
-      if (!drops) state.waiting.set(el, drops = new Set());
-      drops.add(visit);
-      visit.waitingEl = el;
-      visit.leaveAt = leaveAt;
-      pending.push(visit);
-    }
-    state.over = new Map();
-    state.last = null;
-    let waits = false;
-    const finish = (visits, leave) => {
-      const ends = visits.map((visit) => earlyCloseVisit(state, visit, visit.leaveAt, leave));
-      let threw = false, firstErr;
-      for (const end of ends) { try { end?.(); } catch (err) { if (!threw) { threw = true; firstErr = err; } } }
-      return threw ? { firstErr } : null;
-    };
-    const settle = (leave) => {
-      if (!pending) return;
-      const all = pending;
-      pending = null;
-      if (!all.length || all.some((v) => v.el)) {
-        const failed = finish(all, leave);
-        state.resume?.(point);
-        if (failed) throw failed.firstErr;
-      }
-    };
-    ev.exactRelease = () => {
-      if (!pending) return;
-      const others = pending.filter((visit) => visit.el && visit.el !== taker);
-      if (!others.length) return;
-      pending = pending.filter((visit) => visit.el === taker);
-      const leaving = others.map((visit) => visit.el);
-      const failed = finish(others, true);
-      if (leaving.some((el) => state.held.has(el) && !state.waiting.has(el))) state.resume?.(point);
-      if (failed) throw failed.firstErr;
-    };
-    ev.exactLeave = () => settle(true);
-    ev.exactWaits = () => {
-      waits = true;
-      return () => pending !== null && Boolean(taker && taker.isConnected !== false && !taker.exactRetired && !taker.closest?.("[data-exiting]"));
-    };
-    ev.exactLands = () => settle(false);
-    const refused = res.verdict === "forbidden" || (res.verdict === "cancel" && res.owner && res.isSelfHover);
-    const info = refused ? null : { el: taker, line: takerLine, rule: res.rule, reject: res.reject, lift, retireLift: null };
-    if (info) {
-      info.retireLift = () => { const l = lift; lift = null; info.lift = null; if (l) earlyEndLift(l); };
-      if (taker) ev.exactEarlyDrop = info;
-    }
-    let hearThrew = false, hearErr;
-    try { earlyHear(state, records); } catch (err) { hearThrew = true; hearErr = err; }
-    if (refused) {
-      if (lift) { earlyEndLift(lift); lift = null; }
-      try { settle(true); } catch (err) { if (!hearThrew) { hearThrew = true; hearErr = err; } }
-    } else {
-      setTimeout(() => { info.retireLift(); if (!ev.exactTaken) ev.exactLeave(); else if (!waits) settle(false); });
-    }
-    if (hearThrew) throw hearErr;
-  };
-  for (const type of ["dragenter", "dragover", "drop"]) doc.addEventListener(type, handle, { capture: true, signal: ac.signal });
-  doc.addEventListener("dragleave", (ev) => {
-    const last = state.last;
-    if (!last?.ref || ev.target !== last.ref.deref()) return;
-    earlyClearOver(state, earlyPointOf(ev), true);
-  }, { capture: true, signal: ac.signal });
-  doc.addEventListener("dragend", () => earlyClearOver(state, state.last?.at ?? null, true), { capture: true, signal: ac.signal });
-}
+// An exiting view can still be shown after its id leaves views.
+const isDropView = el => views.get(Number(el.dataset?.view)) === el || retiredViews.has(el) || !!el.exactNative;
 
 export function setInputReady(ready) {
   host.inputReady = ready;
@@ -865,6 +17,8 @@ export function setInputReady(ready) {
       if (authoredDisabled.has(el)) {
         el.disabled = authoredDisabled.get(el);
         authoredDisabled.delete(el);
+        const w = virtualRowFor(el);
+        if (w) syncVirtualRow(w);
       }
     }
   }
@@ -921,6 +75,105 @@ export function rootStop(el, first) {
   if (first) el.removeAttribute("tabindex");
   else el.tabIndex = 0;
 }
+function trackResize(pending) {
+  host.mediaAttaching.add(pending);
+  host.sizes.add(pending);
+  pending.then(() => {
+    host.mediaAttaching.delete(pending);
+    host.sizes.delete(pending);
+  });
+}
+
+// The next node on the runner's event path: a moved view's declaration parent (LLP 1013.002 D1), else the DOM's. A walk
+// may start at any element of the page (a focus event's `relatedTarget`), where a `<form>`'s controls shadow its
+// `parentNode` and any expando by name, so it reads the DOM's own getter and the declaration only of a view this host made.
+const parentNode = Object.getOwnPropertyDescriptor(Node.prototype, "parentNode").get;
+const eventParent = node => (views.get(Number(node.dataset?.view)) === node && node.exactPortalParent) || parentNode.call(node);
+/** DOM's `el.contains(node)` on the runner's tree as it stands: along its event paths, with a view it removed (one an
+ * exit keeps on the page) inside nothing. A rendered page's replay reads it too (boot.js `main`). */
+export function within(el, node) {
+  for (; node; node = eventParent(node)) {
+    if (retiredViews.has(node)) {
+      return false;
+    }
+    if (node === el) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Run work due by now before a cancelable input dispatches, applying each batch
+// where the runner yields (such as a `change()` task), so the input's own
+// action answers inside this DOM listener without a second dispatch path
+// (LLP 1021 §4, §5.1, #2778). All drained work runs under no event, so none of
+// it can cancel or stop the arriving one.
+function drainDue(label) {
+  let at = now();
+  const outerKey = host.keyEvent, outerPointer = host.pointerEvent;
+  host.keyEvent = null;
+  host.pointerEvent = null;
+  try {
+    for (let yields = 0; host.wasm?.exact_advance && host.inputReady; ) {
+      const before = at, { batch } = sendBatch(host.wasm.exact_advance(at, 0));
+      if (typeof batch.clock === "number" && batch.clock > at) at = batch.clock;
+      if (batch.error) break;
+      const due = typeof batch.timers === "number" && batch.timers <= at;
+      if (!batch.needsApply && !(due && at > before)) break;
+      // The runner's own bound on the work one advance runs (`TIMER_FIRE_LIMIT`)
+      if (++yields === 4096) {
+        log(`${label}: the work due before it yielded 4096 times, so its action waits behind the rest`);
+        break;
+      }
+    }
+  } finally {
+    host.keyEvent = outerKey;
+    host.pointerEvent = outerPointer;
+  }
+  return at;
+}
+
+// Focus events are not copied to a moved view's declaration, since a copy would tell the page's own focus listeners
+// that focus moved to the declaration parent. The views on the event path from the target whose handlers hear it (each
+// `exactFocus`) are read as the event is first heard, before one can change the tree, and each is heard once, in that
+// order. One is heard where the dispatch reaches it if that is its turn, so a listener on the way that stops the event
+// (an exit's, presence-glue.js) stops it there; one the dispatch has passed or never reaches is heard at the next
+// listener after. The JS target's is portal.js `focus`.
+function focusPath(e, kind) {
+  let path = e.exactFocusPath;
+  if (!path) {
+    const heard = [];
+    for (let n = e.target; n && n !== root; n = eventParent(n)) {
+      if (n.exactFocus?.[kind]) {
+        heard.push(n);
+      }
+    }
+    path = e.exactFocusPath = { heard, dispatch: e.composedPath(), next: 0 };
+  }
+  const at = path.dispatch.indexOf(e.currentTarget);
+  while (path.next < path.heard.length && !e.exactStopped) {
+    const n = path.heard[path.next];
+    if (path.dispatch.indexOf(n) > at) {
+      return;
+    }
+    path.next++;
+    n.exactFocus[kind](e);
+  }
+}
+
+/** `el` is a `portal` mover declared under `parent`, or shown at its declaration (null). Its focus events reach the
+ * views on its declaration path that the DOM's dispatch does not (`focusPath`). */
+export function declare(el, parent) {
+  el.exactPortalParent = parent;
+  // What a rendered page said of it before this host held it (document-glue.js `chain`).
+  delete el.dataset.exactDeclared;
+  if (el.exactFocusForwarded) return;
+  el.exactFocusForwarded = true;
+  for (const kind of ["focusin", "focusout"]) {
+    el.addEventListener(kind, (e) => focusPath(e, kind));
+  }
+}
+
 export function attach(el, id, handlers) {
   el.dataset.view = String(id);
   el.exactHandlers = handlers;
@@ -946,17 +199,19 @@ export function attach(el, id, handlers) {
   if (handlers.includes("message")) {
     messageViews.add(id);
   }
+  // `handle`, where this view hears `event`. A blur's detaching is asked once for each element (`focus.detached`).
+  const heeding = (event, handle) => (e) => {
+    if ((views.get(id) === el && !retiredViews.has(el) || event === "focusout" && focus.detached(el, e)) && (host.inputReady || event === "load" || event === "error" && el instanceof HTMLIFrameElement) && !(host.page?.restoringFocus && [
+      "focus",
+      "blur",
+      "focusin",
+      "focusout"
+    ].includes(event))) {
+      handle(e);
+    }
+  };
   const on = (event, handle, capture = false) => {
-    const heard = (e) => {
-      if ((views.get(id) === el && !retiredViews.has(el) || event === "focusout" && focus.detached(el, e)) && (host.inputReady || event === "load" || event === "error" && el instanceof HTMLIFrameElement) && !(host.page?.restoringFocus && [
-        "focus",
-        "blur",
-        "focusin",
-        "focusout"
-      ].includes(event))) {
-        handle(e);
-      }
-    };
+    const heard = heeding(event, handle);
     el.addEventListener(event, heard, capture);
     return heard;
   }, atBody = (kind, heard) => {
@@ -980,13 +235,17 @@ export function attach(el, id, handlers) {
       }
     }));
   };
+  let heldEnded;
   // with nothing focused a key or a clipboard event targets `<body>`, outside the app, where the DOM's `window` listeners hear it: the first root's handlers hear any event whose target is `<body>` or `<html>` (never a node a flow forwards a copy to, detached), on `<html>` as it bubbles, so after the shortcuts and before the document's defaults, its `keycapture` before its `key` (rt.js `atBody`)
   if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-    on("compositionstart", () => {
-      clearTimeout(compositionFlush.get(el));
+    if (el.exactComposing) {
       composing.add(el);
-    });
-    on("compositionend", () => {
+    }
+    // A `compositionstart` handler that takes the focus hands the composition to the field that took it (Chromium),
+    // and no `compositionend` reaches this one: a field composes only while it holds the focus. One that takes the
+    // field's editing ends the hold (`compositionSession`'s `release`).
+    heldEnded = () => {
+      clearTimeout(compositionFlush.get(el));
       compositionFlush.set(el, setTimeout(() => {
         composing.delete(el);
         if (views.get(id) !== el || retiredViews.has(el)) {
@@ -998,14 +257,26 @@ export function attach(el, id, handlers) {
         markupPending.delete(el);
         syncMarkup(el);
       }, 0));
+    };
+    on("compositionstart", () => {
+      clearTimeout(compositionFlush.get(el));
+      if (el === document.activeElement) {
+        composing.add(el);
+      }
+    });
+    on("compositionend", heldEnded);
+    on("blur", () => {
+      if (composing.has(el)) {
+        heldEnded();
+      }
     });
   }
   if (el.localName === "img" && (handlers.includes("load") || handlers.includes("error"))) {
-    imageEvents(el, (failure) => {
-      // kind 8, or a media `error` (kind 19) with its message
+    imageEvents(el, (failure, size) => {
+      // kind 8 with the natural size, or a media `error` (kind 19) with its message
       const go = () => {
         if (views.get(id) === el && !retiredViews.has(el) && handlers.includes(failure == null ? "load" : "error")) {
-          send(failure == null ? host.wasm.exact_dispatch(id, 8, 0, now()) : host.wasm.exact_dispatch(id, 19, writeIn("error\n" + failure), now()));
+          send(failure == null ? host.wasm.exact_dispatch(id, 8, writeIn(size.join(",")), now()) : host.wasm.exact_dispatch(id, 19, writeIn("error\n" + failure), now()));
         }
       };
       if (host.inputReady) {
@@ -1099,7 +370,10 @@ export function attach(el, id, handlers) {
             return;
           }
         }
-        focus.press(e, el, () => send(host.wasm.exact_dispatch(id, 0, writeIn(`${e.clientX},${e.clientY},` + (e.shiftKey ? "Shift+" : "") + (e.ctrlKey ? "Control+" : "") + (e.altKey ? "Alt+" : "") + (e.metaKey ? "Meta+" : "")), now())));
+        const held = (e.shiftKey ? "Shift+" : "") + (e.ctrlKey ? "Control+" : "") + (e.altKey ? "Alt+" : "") + (e.metaKey ? "Meta+" : "");
+        const payload = `${e.clientX},${e.clientY},${held},${e.detail ?? 0},${pressPointerType(e)}`, t = e.exactTraversal;
+        // A press of a Back control carries the Back it stands for (navigation.js `capturePress`)
+        focus.press(e, el, () => t ? (applyBatch(traversed(id, 0, payload, t)), t.done || (t.held = true)) : send(host.wasm.exact_dispatch(id, 0, writeIn(payload), now())));
       });
     } else if (kind === "pan") {
       let pan;
@@ -1108,8 +382,7 @@ export function attach(el, id, handlers) {
     } else if (kind === "scroll") {
       // The offsets, then the extents an action's `ScrollEvent` reads (chat F4).
       const sendScroll = () => {
-        const port = scrollPort(el);
-        const n = writeIn(`${port.scrollLeft},${port.scrollTop},${port.scrollWidth},${port.scrollHeight},${port.clientWidth},${port.clientHeight}`);
+        const n = writeIn(scrollValues(scrollPort(el)).join(","));
         send(host.wasm.exact_dispatch(id, 13, n, now()));
       };
       on("scroll", () => { if (!pageScroller(el)) sendScroll(); });
@@ -1145,23 +418,32 @@ export function attach(el, id, handlers) {
       const first = new Promise((r) => {
         landed = r;
       });
-      host.mediaAttaching.add(first);
-      host.sizes.add(first);
-      first.finally(() => {
-        host.mediaAttaching.delete(first);
-        host.sizes.delete(first);
-      });
+      trackResize(first);
       el.exactResize = landed;
       (loadOnce(host, "resizes", () => Promise.all([loadAfterPaint("./resize-glue.js", "observeResize"), host.geometryLoading?.catch(() => {})]).then(([o]) => o))).then((observe) => {
-        observe(el, (r) => {
+        if (views.get(id) !== el || retiredViews.has(el)) {
+          landed();
+          return;
+        }
+        const watched = (host.watchedResizes ??= new Set());
+        watched.add(el);
+        const stop = observe(el, (r) => {
+          host.reportingResize = el;
           try {
             if (views.get(id) === el && !retiredViews.has(el)) {
               send(host.wasm.exact_dispatch(id, 39, writeIn(`${r.x},${r.y},${r.width},${r.height}`), now()));
             }
           } finally {
+            host.reportingResize = null;
             landed();
           }
-        });
+        }, log, trackResize);
+        el.exactResize = () => {
+          watched.delete(el);
+          host.ownResizes?.delete(el);
+          stop();
+          landed();
+        };
         if (!el.isConnected || !el.getClientRects().length) {
           landed();
         } else {
@@ -1216,11 +498,15 @@ export function attach(el, id, handlers) {
         if (views.get(id) !== el || retiredViews.has(el)) {
           return;
         }
+        const at = k === 31 ? now() : drainDue(k === 29 ? "pointerdown" : "pointer");
+        if (k !== 31 && (!host.inputReady || !el.isConnected || views.get(id) !== el || retiredViews.has(el) || e.exactStopped || k === 29 && (el.matches(":disabled") || el.hasAttribute("disabled") || inertAncestor(el)))) {
+          return;
+        }
         const outer = [host.pointerEvent, host.pointerDepth];
         host.pointerEvent = k === 31 ? null : e;
         host.pointerDepth = host.sending + 1;
         try {
-          send(host.wasm.exact_dispatch(id, k, writeIn(r), now()));
+          send(host.wasm.exact_dispatch(id, k, writeIn(r), at));
         } finally {
           [host.pointerEvent, host.pointerDepth] = outer;
         }
@@ -1239,12 +525,39 @@ export function attach(el, id, handlers) {
           "Meta+"
         ].filter((_, i) => held[i]).join("")}\n${k}\n${href}\n${source}`), now()));
       });
+    } else if ((kind === "compositionstart" || kind === "compositionend") && !el.$compose) {
+      const live = () => el.isConnected && views.get(id) === el && !retiredViews.has(el);
+      const has = (k) => el.exactHandlers?.includes(k);
+      const s = el.$compose = compositionSession(el, {
+        has,
+        live,
+        deliver: (k, value) => {
+          if (has(k) && host.inputReady && live()) {
+            send(host.wasm.exact_dispatch(id, k === "compositionstart" ? 74 : 75, writeIn(value), now()));
+          }
+        },
+        release: () => {
+          if (composing.has(el)) heldEnded();
+          el.exactMarkup?.releaseComposition?.();
+        },
+      });
+      el.exactComposeClear = () => {
+        s.clear();
+        s.open = s.pre = false;
+      };
     } else if (kind === "beforeinput" || kind === "selectionchange" && sourceField(el)) {
       controlEvent(el, kind, on, (k, text, e) => {
+        const at = k === 53 ? drainDue("beforeinput") : now();
+        if (k === 53 && (!host.inputReady || !el.isConnected || views.get(id) !== el || retiredViews.has(el) || el.matches(":disabled") || inertAncestor(el))) {
+          return;
+        }
+        const payload = k === 53
+          ? `${e.inputType ?? ""},${+e.cancelable},${+!!e.isComposing},${e.data == null ? -1 : encoder.encode(e.data).length},${e.data ?? ""}${fieldSelection(el)}${el.value}`
+          : text;
         const outer = host.keyEvent;
         host.keyEvent = e;
         try {
-          send(host.wasm.exact_dispatch(id, k, writeIn(text), now()));
+          send(host.wasm.exact_dispatch(id, k, writeIn(payload), at));
         } finally {
           host.keyEvent = outer;
         }
@@ -1263,23 +576,31 @@ export function attach(el, id, handlers) {
         }
       });
     } else if (kind === "copy" || kind === "cut" || kind === "paste") {
-      // the clipboard's events at the focused node, the nearest handler's (spreadsheet F4); a field's own paste proceeds; a paste's files are minted `doc:` handles at once (57: their count, a line each, then the text; documents-glue.js `pasted`), the driver's standing in under the agent
+      // the clipboard's events at the focused node, the nearest handler's (spreadsheet F4); a field's own paste proceeds; a paste's files are `[path, name, type, size]` records minted at once (57: JSON `[files, text]`; `pasteFiles` via documents-glue.js or early synchronous minting), the driver's standing in under the agent
       if (kind === "paste") {
-        documentsGlue();
+        documentsGlue()?.catch?.(() => {});
       }
       atBody(kind, on(kind, (e) => {
+        const at = drainDue(kind);
+        if (!host.inputReady || !el.isConnected || views.get(id) !== el || retiredViews.has(el) || el.matches(":disabled") || inertAncestor(el)) {
+          return;
+        }
         e.stopPropagation();
         const outer = host.keyEvent;
         host.keyEvent = e;
         try {
-          const text = e.clipboardData?.getData("text/plain") ?? "", driver = agentMode ? globalThis.exact.agentPaste : null;
+          // Well-formed, as `TextEncoder` makes a text-only paste: JSON keeps a lone surrogate that serde refuses
+          const raw = e.clipboardData?.getData("text/plain") ?? "", text = raw.toWellFormed?.() ?? raw, driver = agentMode ? globalThis.exact.agentPaste : null;
           globalThis.exact.agentPaste = null;
-          const files = kind === "paste" && (e.clipboardData?.files?.length || driver) ? globalThis.exact.documents?.pasted(e.clipboardData, driver) ?? [] : [];
+          const files = kind === "paste"
+            ? pasteFiles(e.clipboardData, driver, text, globalThis.exact?.documents, log, host.grantSet)
+            : [];
+          if (!files) return;
           send(host.wasm.exact_dispatch(id, files.length ? 57 : 32 + [
             "copy",
             "cut",
             "paste"
-          ].indexOf(kind), writeIn(files.length ? `${files.length}\n${files.join("\n")}\n${text}` : text), now()));
+          ].indexOf(kind), writeIn(files.length ? JSON.stringify([files, text]) : text), at));
         } finally {
           host.keyEvent = outer;
         }
@@ -1294,12 +615,20 @@ export function attach(el, id, handlers) {
       "dragover",
       "dragleave"
     ].includes(kind)) {
-      // with their records (input-glue `mouse`; studio diary R22, R3, R19, R17); a running wheel or beforeunload is the event its `preventDefault()` prevents
+      // with their records (input-glue `mouse`; studio diary R22, R3, R19, R17); a running wheel or beforeunload is the event its `preventDefault()` prevents, and a `contextmenu` answers through `batch.prevented` alone unless queued behind an existing hold (LLP 1021 §5.1)
       const fire = (n, line, e) => {
+        const cancelable = n === 10 || n === 11 || n === 36 || n === 37;
+        const at = cancelable ? drainDue(kind) : now();
+        if (cancelable && (!host.inputReady || !el.isConnected || !live() || n !== 36 && (el.matches(":disabled") || inertAncestor(el)))) {
+          return;
+        }
         const outer = host.keyEvent;
-        host.keyEvent = e;
+        host.keyEvent = n === 10 ? null : e;
         try {
-          send(host.wasm.exact_dispatch(id, n, writeIn(line), now()));
+          const { batch, queued } = sendBatch(host.wasm.exact_dispatch(id, n, writeIn(line), at), (b) => {
+            if (n === 10 && b.prevented === true) e.preventDefault();
+          });
+          if (n === 10 && (queued || batch.prevented !== false)) e.preventDefault();
         } finally {
           host.keyEvent = outer;
         }
@@ -1371,7 +700,12 @@ export function attach(el, id, handlers) {
       if (kind === "drop") {
         // The single document-level owner in documents-glue.js owns dragenter/dragover/drop verdicts (LLP 1094.002 D3).
         // Before documents-glue.js loads, input-glue.js's full guard (or the zero-import early guard) blocks dropAccept="none".
-        el.exactDrop = { allowed: () => live() && host.inputReady && !disabled() && !inertAncestor(el), capture: (e) => dragLine(e) };
+        el.exactDrop = {
+          allowed: () => live() && host.inputReady && !disabled() && !inertAncestor(el),
+          capture: (e) => dragLine(e),
+          retire: guardFileDrops(root, isDropView, () => el.isConnected && live(),
+            node => node.exactPortalParent, () => host.hatchWords),
+        };
         host.hasDropTarget = true;
         if (globalThis.exact?.documents?.registerDrop) globalThis.exact.documents.registerDrop(el);
         else {
@@ -1409,25 +743,53 @@ export function attach(el, id, handlers) {
         finally { host.inputField = outer; }
       });
     } else if (kind === "hover") {
-      // pointerenter/pointerleave: the element's own, not a bubbling mouseover. A finger has no hover, as on iOS
-      // (LLP 1008): its tap sends both around itself.
-      on("pointerenter", (e) => e.pointerType === "touch" || send(host.wasm.exact_dispatch(id, 2, 0, now())));
-      on("pointerleave", (e) => e.pointerType === "touch" || send(host.wasm.exact_dispatch(id, 3, 0, now())));
+      // pointerenter/pointerleave: the element's own, not a bubbling mouseover or an SVG <use> shadow copy
+      // (LLP 1055.000 D17). A finger has no hover, as on iOS (LLP 1008): its tap sends both around itself.
+      on("pointerenter", (e) => e.pointerType === "touch" || e.target !== el || send(host.wasm.exact_dispatch(id, 2, 0, now())));
+      on("pointerleave", (e) => e.pointerType === "touch" || e.target !== el || send(host.wasm.exact_dispatch(id, 3, 0, now())));
     } else if (kind === "focusin" || kind === "focusout") {
-      on(kind, (e) => {
+      // Heard in its turn on the event's path, which each listener the dispatch reaches advances (`focusPath`).
+      (el.exactFocus ??= {})[kind] = heeding(kind, (e) => {
         if (e.exactStopped) {
           return;
         }
         const target = e.target?.exactExitId ?? e.target?.id ?? "", related = e.relatedTarget?.exactExitId ?? e.relatedTarget?.id, outer = host.keyEvent;
+        // `Event::focus_payload`: the related element's mark is 2 when it is this element or inside it.
+        const mark = related === undefined ? "0" : `${within(el, e.relatedTarget) ? 2 : 1}${related}`;
         host.keyEvent = e;
         try {
-          send(host.wasm.exact_dispatch(id, kind === "focusin" ? 46 : 47, writeIn(`${encoder.encode(target).length}:${target}${related === undefined ? "0" : `1${related}`}`), now()));
+          send(host.wasm.exact_dispatch(id, kind === "focusin" ? 46 : 47, writeIn(`${encoder.encode(target).length}:${target}${mark}`), now()));
         } finally {
           host.keyEvent = outer;
         }
       });
+      el.addEventListener(kind, (e) => focusPath(e, kind));
+    } else if (kind === "cancel" && el.localName === "dialog") {
+      // The dialog's own `cancel` runs its action inside the browser's dispatch, and the action's `preventDefault()`
+      // cancels it, which keeps the dialog open while the event is cancelable (LLP 1021 §4). The work due by then runs
+      // first, here, each batch applied where the runner yields for one (a `change()` task), so the runner need not
+      // hold the action past this dispatch; all of it runs under no event, so none of it prevents this event or a later
+      // one. A descendant's (a file input's) bubbles here and refuses nothing.
+      on(kind, (e) => {
+        const at = drainDue("a dialog's cancel");
+        if (!host.inputReady || !el.isConnected || views.get(id) !== el || retiredViews.has(el)) return;
+        const outer = host.keyEvent;
+        host.keyEvent = null;
+        try {
+          sendBatch(host.wasm.exact_dispatch(id, 27, 0, at), (b) => {
+            if (e.target === el && b.prevented === true) e.preventDefault();
+          });
+        } finally {
+          host.keyEvent = outer;
+        }
+      });
+      moveDialogExitLast(el);
     } else if (kind === "close") {
       on(kind, () => send(host.wasm.exact_dispatch(id, 49, 0, now())));
+    } else if (kind === "cancel") {
+      on(kind, (e) => {
+        if (e.target === el) send(host.wasm.exact_dispatch(id, 27, 0, now()));
+      });
     } else if (kind === "scrollend") {
       const sendEnd = () => send(host.wasm.exact_dispatch(id, 51, 0, now()));
       on(kind, () => { if (!pageScroller(el)) sendEnd(); });
@@ -1435,7 +797,8 @@ export function attach(el, id, handlers) {
         if (views.get(id) === el && !retiredViews.has(el) && host.inputReady) sendEnd();
       });
     } else if (kind === "focus" || kind === "blur") {
-      on(kind, () => {
+      on(kind, (e) => {
+        if (e.target !== el) return;
         const dispatch = () => send(host.wasm.exact_dispatch(id, kind === "focus" ? 4 : 5, 0, now()));
         kind === "blur" ? focus.blur(el, dispatch) : dispatch();
       });
@@ -1445,11 +808,16 @@ export function attach(el, id, handlers) {
         if (e.exactStopped || kind === "keycapture" && e.exactFlowCapture && !e.exactFlowCapture.includes(el)) {
           return;
         }
+        const cancelable = kind !== "keyup";
+        const at = cancelable ? drainDue(kind) : now();
+        if (cancelable && (e.exactStopped || !host.inputReady || !el.isConnected || views.get(id) !== el || retiredViews.has(el) || el.matches(":disabled") || inertAncestor(el))) {
+          return;
+        }
         const outer = host.keyEvent;
         host.keyEvent = e;
         try {
           const n = writeIn(keyChord(e));
-          send(host.wasm.exact_dispatch(id, kind === "keycapture" ? 44 : kind === "key" ? 6 : 43, n, now()));
+          send(host.wasm.exact_dispatch(id, kind === "keycapture" ? 44 : kind === "key" ? 6 : 43, n, at));
         } finally {
           host.keyEvent = outer;
         }

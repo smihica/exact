@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync,
 import { tmpdir } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { captureWebProducts, cargoContractReads, changedContractReads, contractReadReceipt, loopWebDist, privateNativeBuild, privateWebBuild } from './web-build.mjs';
+import { captureWebProducts, cargoContractReads, changedContractReads, contractReadReceipt, loopWebDist, privateNativeBuild, privateWebBuild, siteSourceMap } from './web-build.mjs';
 import { appleArtifacts } from '../host/apple/build.mjs';
 import { buildFirst, failureSummary, nativeBuild, planOverride } from './agent-build.mjs';
 import { oneScheme, webBuildFailure } from './app-cli.mjs';
@@ -14,6 +14,7 @@ import { bakeTarget, buildBake, pendingBuildInputs, resolveApp } from './app.mjs
 import { pinned } from './test-workspace.mjs';
 import { receiptChanges, webChanges, webInputDigests, webInputPresent } from './agent-launch.mjs';
 import { replaceBuild } from '../host/web/serve.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 // A recorded input in a tree the build copies whole is still one only when no part of its path from the tree's root is a
 // link, as the copy requires; elsewhere the build reads through links.
@@ -40,6 +41,31 @@ test("a failed build's summary keeps the compiler's first error", () => {
   const tail = ['  Compiling app', '  Finished preparing', '  Running compiler'];
   expect(webBuildFailure(['earlier output', ...tail, ''].join('\r\n'))).toEqual(tail);
   expect(webBuildFailure('')).toEqual([]);
+  // Rolldown's refusals are said by their headlines, not only its count (it colours them even when piped; #3899).
+  const red = (code) => `\x1b[31m[${code}] \x1b[0m`, unresolved = (m) => `Could not resolve './${m}' in .gen/language-assets.js`;
+  const rolldown = [
+    'error: Build failed with 3 errors:', '',
+    `${red('UNRESOLVED_IMPORT')}${unresolved('strings.js')}`, '   \x1b[38;5;246m╭─[\x1b[0m .gen/language-assets.js:3:28 ]', '   │', '',
+    `${red('UNRESOLVED_IMPORT')}${unresolved('mount.js')}`, '   │', '',
+    `${red('UNRESOLVED_IMPORT')}${unresolved('fetch-table.js')}`, '   ╰───', '', '', 'Bun v1.4.2 (macOS arm64)',
+  ].join('\n');
+  expect(webBuildFailure(rolldown)).toEqual([[
+    'error: Build failed with 3 errors:',
+    `[UNRESOLVED_IMPORT] ${unresolved('strings.js')}`,
+    `[UNRESOLVED_IMPORT] ${unresolved('mount.js')}`,
+    `[UNRESOLVED_IMPORT] ${unresolved('fetch-table.js')}`,
+  ].join('\n')]);
+  const rolldownPlugin = [
+    'error: Build failed with 1 error:', '',
+    '[plugin exact-mounts] /app/entry.js:1:1',
+    'Error: mount target missing',
+    '    at load (/exact/host/web-js/build.mjs:1:1)', '', 'Bun v1.4.2 (macOS arm64)',
+  ].join('\n');
+  expect(webBuildFailure(rolldownPlugin)).toEqual([[
+    'error: Build failed with 1 error:',
+    '[plugin exact-mounts] /app/entry.js:1:1',
+    'Error: mount target missing',
+  ].join('\n')]);
   // A native build: from the first when the tail would leave it out.
   const many = Array.from({ length: 12 }, (_, i) => error(i + 1, 'type-unknown-name', `unknown name \`n${i}\``)).join('\n');
   expect(failureSummary(`app: the bake failed:\n${many}\n`, { host: 'macos', code: 1, log: 'x.log' })).toStartWith(error(1, 'type-unknown-name', 'unknown name `n0`'));
@@ -153,6 +179,76 @@ test('Contract freshness compares compiled reads, including deletion and edits a
     writeFileSync(included, 'changed Rust input');
     expect(webChanges(dist, app).app).toContain(included);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a web root's source map names each file by its source's home, else its base name, else as written, and nothing else changes", () => {
+  const at = (file, line) => ({ file, line, col: 5, end_col: 9, component: 'Card' });
+  const compiled = {
+    digest: 'd'.repeat(64),
+    nodes: [{ ...at('/w/app/widgets/card.contract', 3), chain: [at('/w/app/node_modules/widgets/card.contract', 3)], bindings: [{ row: 'opacity', origin: 'own', at: at('/w/app/widgets/card.contract', 3) }] }],
+    sources: [
+      { file: '/w/app/widgets/card.contract', sha256: 'a', home: 'widgets/card.contract' },
+      { file: '/w/app/node_modules/widgets/card.contract', sha256: 'b', home: 'widgets/card.contract' },
+      { file: '/w/shared/theme.forma', sha256: 'c' },
+      { file: '/w/other/theme.forma', sha256: 'd' },
+      { file: 'exact:app', sha256: 'e', home: 'exact:app' },
+      { file: 'relative/entry.contract', sha256: 'f' },
+    ],
+    // A file the sources lack, named where it is first met.
+    derives: [{ name: 'Tint', at: at('/w/generated/theme.forma', 1) }, { name: 'Shade', at: at('/w/generated/theme.forma', 2) }],
+  };
+  const site = JSON.parse(siteSourceMap(Buffer.from(JSON.stringify(compiled))));
+  expect(site.sources.map(s => s.file)).toEqual(['widgets/card.contract', 'widgets/card.contract (2)', 'theme.forma', 'theme.forma (2)', 'exact:app', 'relative/entry.contract']);
+  expect([site.nodes[0].file, site.nodes[0].chain[0].file, site.nodes[0].bindings[0].at.file]).toEqual(['widgets/card.contract', 'widgets/card.contract (2)', 'widgets/card.contract']);
+  expect(site.derives.map(d => d.at.file)).toEqual(['theme.forma (3)', 'theme.forma (3)']);
+  const unplaced = map => JSON.stringify(map, (key, value) => (key === 'file' ? '' : value));
+  expect(unplaced(site)).toBe(unplaced(compiled));
+});
+
+test('siteSourceMap fast path matches canonical compact maps and falls back on non-canonical JSON; contractReadReceipt reads plan-sources.json when fresh', () => {
+  const at = (file, line) => ({ file, line, col: 3, end_col: 12, component: 'Button' });
+  const canonical = {
+    digest: 'a'.repeat(64),
+    nodes: [
+      { ...at('/tmp/my "app"/a.contract', 2), bindings: [{ row: 'color', origin: 'class', class: 'B', at: at('/tmp/my "app"/styles.contract', 4) }] },
+      { ...at('/tmp/other/a.contract', 5), bindings: [] },
+    ],
+    sources: [
+      { file: '/tmp/my "app"/a.contract', sha256: '1'.repeat(64) },
+      { file: '/tmp/other/a.contract', sha256: '2'.repeat(64) },
+      { file: '/tmp/my "app"/styles.contract', sha256: '3'.repeat(64), home: 'styles.contract' },
+    ],
+    slots: [],
+    derives: [],
+    resources: [],
+    actions: [],
+  };
+  const compact = JSON.stringify(canonical);
+  const pretty = JSON.stringify(canonical, null, 2);
+  const fastOut = siteSourceMap(Buffer.from(compact));
+  const fallbackOut = siteSourceMap(Buffer.from(pretty));
+  expect(fastOut).toBe(fallbackOut);
+  expect(JSON.parse(fastOut).sources.map(s => s.file)).toEqual(['a.contract', 'a.contract (2)', 'styles.contract']);
+
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-plan-sources-'));
+  try {
+    writeFileSync(resolve(dir, 'app.plan.map.json'), compact);
+    const fromMap = contractReadReceipt(dir);
+    writeFileSync(resolve(dir, 'plan-sources.json'), JSON.stringify([
+      ['/tmp/my "app"/a.contract', '1'.repeat(64)],
+      ['/tmp/other/a.contract', '2'.repeat(64)],
+      ['/tmp/my "app"/styles.contract', '3'.repeat(64)],
+      ['exact:builtin', '4'.repeat(64)],
+    ]));
+    expect(contractReadReceipt(dir)).toEqual(fromMap);
+    // A stale plan-sources.json older than app.plan.map.json is ignored in favor of the map.
+    writeFileSync(resolve(dir, 'plan-sources.json'), JSON.stringify([['/stale.contract', 'f'.repeat(64)]]));
+    const stale = new Date(Date.now() - 60_000);
+    utimesSync(resolve(dir, 'plan-sources.json'), stale, stale);
+    expect(contractReadReceipt(dir)).toEqual(fromMap);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test.each(['asset edit', 'asset deletion', 'Cargo alias', 'loop fallback', 'loop deletion'])('%s stays a Contract input', kind => {
@@ -605,14 +701,15 @@ test('Windows test, agent and verify allocate private outputs before preparing c
   expect(result.status, result.stderr).toBe(0);
 });
 
+// The last case's plan is fixed and makes no iframe, so it ships no web view; the others can show one.
 test.each([
-  [[], undefined, false, 'development', false],
-  [['--release'], undefined, false, 'production', true],
-  [['--release'], 'development', false, 'development', true],
-  [['--release'], undefined, true, 'production', false],
-])('Windows packaging selects executable, CRT runtime and trust for %j (trust=%p, staticCrt=%p)', async (args, trust, staticCrt, expected, expectsRuntime) => {
+  [[], undefined, false, 'development', false, true],
+  [['--release'], undefined, false, 'production', true, true],
+  [['--release'], 'development', false, 'development', true, true],
+  [['--release'], undefined, true, 'production', false, false],
+])('Windows packaging selects executable, CRT runtime, web view and trust for %j (trust=%p, staticCrt=%p)', async (args, trust, staticCrt, expected, expectsRuntime, expectsWeb) => {
   const { copyFileSync } = await import('node:fs');
-  const { assertNoVcRuntimeImports, readPackagedProducts, removeStalePackagedDlls, windowsRuntime, writeAtomic, writePackagedReceipt } = await import('../host/windows/build.mjs');
+  const { assertNoVcRuntimeImports, carriesWebView, readPackagedProducts, removeStalePackagedDlls, windowsRuntime, writeAtomic, writePackagedCompat, writePackagedReceipt } = await import('../host/windows/build.mjs');
   const { windowsBuild } = await import('./agent-build.mjs');
   const source = readFileSync(resolve(import.meta.dir, '../host/windows/build.mjs'), 'utf8');
   const start = source.indexOf('if (import.meta.main) {') + 'if (import.meta.main) {'.length;
@@ -646,28 +743,36 @@ test.each([
         { path: 'msvcp140.dll', sha256: oldModifiedSha },
       ] },
     }));
-    let runtimeCalls = 0;
+    let runtimeCalls = 0, webCrt = null;
     const warnings = [];
+    const webPath = resolve(dir, 'exact_web.dll'), webSha = createHash('sha256').update('web view').digest('hex');
     const env = { process: { platform: 'win32', argv: [], env: { ...build.env, EXACT_UPDATE_TRUST: trust } }, guardFlags: () => args, resolveApp: () => app, noWindowsHost: () => null, prepareShaders() {},
       bakeTarget: () => 'x86_64-pc-windows-msvc', prepareWindowsIcon: () => '', resolve, tmpdir, mkdirSync, realpathSync: p => p, developmentBuildEnv: () => build.env,
       copyFileSync, readFileSync, writeFileSync, createHash, windowsFile: (_app, path) => path.endsWith('.exe') ? 'fixture.exe' : basename(path), closeOpened() {}, packageStaticTrees() {}, copyShaders() {},
       awaitBuildOutput: () => () => {}, readPackagedProducts, assertNoVcRuntimeImports, writeAtomic,
       windowsRuntime: target => { runtimeCalls++; return windowsRuntime(target, { VCToolsRedistDir: redist }); },
       removeStalePackagedDlls: (out, prev, kept, opts) => removeStalePackagedDlls(out, prev, kept, { ...opts, warn: line => warnings.push(line) }),
-      writePackagedReceipt, unclaimedNote: () => null, console: { log() {}, error(line) { warnings.push(line); } },
+      writePackagedCompat, writePackagedReceipt, unclaimedNote: () => null, console: { log() {}, error(line) { warnings.push(line); } },
+      carriesWebView,
+      buildWebView(_app, _target, _profile, crt) { webCrt = crt; writeFileSync(webPath, 'web view'); return [{ path: webPath, sha256: webSha }]; },
       buildBake(app, kind, target, options) {
         expect(options.env.EXACT_UPDATE_TRUST).toBe(expected);
         options.beforeBuild?.({ staticCrt });
-        const receipt = { products: [{ path, sha256: createHash('sha256').update('first executable').digest('hex') }], compat: {} };
+        const fixed = { trust: expected, compat: { inputs: { store: { L: '0' } } }, graph: { loads: [] } };
+        const receipt = { products: [{ path, sha256: createHash('sha256').update('first executable').digest('hex') }], ...(expectsWeb ? { compat: {} } : fixed) };
         options.capture(receipt); writeFileSync(path, 'later executable'); return receipt;
       },
     };
     await new Function('env', `return (async()=>{const {${Object.keys(env).join(',')}} = env; ${body}})();`)(env);
     expect(runtimeCalls).toBe(expectsRuntime ? 1 : 0);
+    // The web view is built with the executable's C runtime and packaged beside it.
+    expect(webCrt).toBe(expectsWeb ? staticCrt : null);
+    expect(existsSync(resolve(output, 'exact_web.dll'))).toBe(expectsWeb);
     const selected = windowsBuild(app).bin;
     expect(selected).toBe(resolve(output, 'fixture.exe'));
     expect(readFileSync(selected, 'utf8')).toBe('first executable');
     const receipt = JSON.parse(readFileSync(resolve(output, 'receipt.json'), 'utf8')).build;
+    if (expectsWeb) expect(receipt.products).toContainEqual({ path: 'exact_web.dll', sha256: webSha });
     expect(existsSync(resolve(output, 'vcruntime140.dll'))).toBe(expectsRuntime);
     if (expectsRuntime) {
       for (const dll of ['vcruntime140.dll', 'msvcp140.dll']) {
@@ -675,7 +780,7 @@ test.each([
         expect(receipt.products).toContainEqual({ path: dll, sha256: createHash('sha256').update('x64').digest('hex') });
       }
     } else {
-      expect(receipt.products.map(product => product.path)).toEqual(['fixture.exe']);
+      expect(receipt.products.map(product => product.path)).toEqual(['fixture.exe', ...(expectsWeb ? ['exact_web.dll'] : [])]);
       // User-modified replacement DLL is left untouched with a warning rather than deleted.
       expect(readFileSync(resolve(output, 'msvcp140.dll'), 'utf8')).toBe('user-replacement');
       expect(warnings.some(line => line.includes('msvcp140.dll'))).toBe(true);
@@ -725,6 +830,18 @@ test('a failed type check keeps its error in a form no pattern knows', () => {
   const unknown = 'Command failed: tsc --noEmit\napp.ts: the staged origin is not a string\n      at check (/x/typescript.mjs:1445:9)';
   expect(webBuildFailure(`warning: one\n${unknown}\nerror: app: app.ts failed the type check every host's build runs\n`))
     .toEqual(['warning: one', `Command failed: tsc --noEmit\napp.ts: the staged origin is not a string\nerror: app: app.ts failed the type check every host's build runs`]);
+});
+
+test('webBuildFailure keeps TypeScript errors in files whose names start with warning', () => {
+  const first = "warnings.ts(1,2): error TS2322: Type 'string' is not assignable to type 'number'.";
+  const second = "warning: a.ts(3,4): error TS2322: Type 'boolean' is not assignable to type 'number'.";
+  const note = 'note: check tsconfig';
+  const closing = "error: app: app.ts failed the type check every host's build runs";
+  const stderr = ['warning: real warning', first, second, note, closing].join('\n');
+  expect(webBuildFailure(stderr)).toEqual([
+    'warning: real warning',
+    [first, second, note, closing].join('\n'),
+  ]);
 });
 
 // LLP 1156.006.000 D4: a built app.js past 8 MiB is said, with the compiler's plan code by component when it gave it.

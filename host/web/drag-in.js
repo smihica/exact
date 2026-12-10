@@ -24,7 +24,7 @@ import {
   offerTypes,
   parseDropAcceptBound,
   ruleAllowsAnyFile,
-  ruleAllowsFileMime,
+  ruleAllowsFile,
   ruleAllowsText,
   ruleAllowsUrl,
   utf8ByteLength,
@@ -36,6 +36,8 @@ const CONTENT_EDITABLE = ':is([contenteditable=""], [contenteditable="true" i], 
 /** A field that inserts a drop's text itself while it can be edited: a text input, a textarea or an editable element.
  * The agent's Chrome drop asks it too (scripts/agent-drag.mjs). */
 export const FIELDS = ':is(input:is(:not([type]), [type=text i], [type=search i], [type=url i], [type=tel i], [type=email i], [type=password i], [type=number i]), textarea, [contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i]):not(:disabled, [readonly])';
+/** An enabled `<input type="file">`, which takes a dropped file natively unless an Exact `drop` owner claims or refuses it. */
+export const FILE_INPUT = 'input[type=file i]:not(:disabled)';
 
 const COPY_ALLOWED = new Set(['copy', 'copyLink', 'copyMove', 'all', 'uninitialized']);
 
@@ -85,8 +87,10 @@ export function readTargetPolicy(el, logRefusal = null) {
 
 /** Builds the canonical per-item `OfferItem[]` snapshot from `dataTransfer` and verified same-page `lift`
  * without calling `dataTransfer.getData()` (safe during hover protected mode, D1/D2/D4). */
-export function offerItemsOf(dataTransfer, lift = currentLift(), probeFiles = null) {
+export function offerItemsOf(dataTransfer, lift = currentLift(), probe = null) {
   if (!dataTransfer) return [];
+  const isProbe = Boolean(probe);
+  const probeFiles = Array.isArray(probe) ? probe : null;
   const types = [...(dataTransfer.types ?? [])];
   const hasItems = dataTransfer.items != null;
   const rawItems = hasItems ? [...dataTransfer.items] : [];
@@ -97,21 +101,23 @@ export function offerItemsOf(dataTransfer, lift = currentLift(), probeFiles = nu
   const stringEntries = hasItems ? rawItems.filter((it) => it.kind === 'string') : [];
 
   if (fileEntries.length) {
-    const dtFiles = dataTransfer.files ? [...dataTransfer.files] : [];
     for (let i = 0; i < fileEntries.length; i++) {
       const entry = fileEntries[i];
-      const probeMeta = Array.isArray(probeFiles) ? probeFiles[i] : null;
+      const probeMeta = probeFiles ? probeFiles[i] : null;
       const isDir = probeMeta ? Boolean(probeMeta.isDirectory) : isDirectoryItem(entry);
-      // During hover protected mode `dtFiles` is empty, so an unlabeled file stays `unknown_file_type: true` (D2).
-      // At release `dtFiles[i]` carries the filename, so filename-extension fallback resolves its concrete MIME
-      // (e.g. `Cargo.lock` -> `application/octet-stream`) before ownership/field-precedence evaluation (D2, D4).
-      // A directory (e.g. `Pictures.png`) has no file MIME and is not an unknown-type regular file: it matches
-      // `files`/omitted only and never claims a MIME-filtered drop away from an editable field (D2, D4).
+      // An item's File is its own `getAsFile()`, not `files[i]` (see `receive`). During hover
+      // protected mode it has none, and during the driver's synthetic probe it must not be read
+      // (the real browser hides file names until drop), so a regular file carries
+      // `unknown_file_name: true` until release (D2, D4).
+      // A directory (e.g. `data.csv` or `Pictures.png`) carries neither MIME nor filename: it
+      // matches `files`/omitted only and never claims a MIME- or ending-filtered drop (D2, D4).
+      const file = !isProbe && !isDir ? entry.getAsFile?.() ?? null : null;
       const rawType = isDir
         ? ''
         : probeMeta
           ? (probeMeta.unknown ? '' : normalizeMime(probeMeta.mime || ''))
-          : (dtFiles[i] ? mimeOfFile(dtFiles[i]) : normalizeMime(entry.type || ''));
+          : (file ? mimeOfFile(file) : normalizeMime(entry.type || ''));
+      const fileName = !isDir && file && typeof file.name === 'string' && file.name ? file.name : null;
       items.push({
         has_text: false,
         has_url: false,
@@ -120,12 +126,14 @@ export function offerItemsOf(dataTransfer, lift = currentLift(), probeFiles = nu
         unknown_file_type: !isDir && (probeMeta?.unknown ? true : !rawType),
         provisional_uri_list: false,
         provisional_text_link: false,
+        file_name: fileName,
+        unknown_file_name: !isDir && !file,
         custom_types: [],
         local_custom_data: null,
       });
     }
   } else if (types.includes('Files')) {
-    const dtFiles = dataTransfer.files ? [...dataTransfer.files] : [];
+    const dtFiles = !isProbe && dataTransfer.files ? [...dataTransfer.files] : [];
     if (dtFiles.length) {
       for (const f of dtFiles) {
         const rawType = mimeOfFile(f);
@@ -137,6 +145,8 @@ export function offerItemsOf(dataTransfer, lift = currentLift(), probeFiles = nu
           unknown_file_type: !rawType,
           provisional_uri_list: false,
           provisional_text_link: false,
+          file_name: typeof f.name === 'string' && f.name ? f.name : null,
+          unknown_file_name: false,
           custom_types: [],
           local_custom_data: null,
         });
@@ -150,6 +160,8 @@ export function offerItemsOf(dataTransfer, lift = currentLift(), probeFiles = nu
         unknown_file_type: true,
         provisional_uri_list: false,
         provisional_text_link: false,
+        file_name: null,
+        unknown_file_name: true,
         custom_types: [],
         local_custom_data: null,
       });
@@ -158,6 +170,7 @@ export function offerItemsOf(dataTransfer, lift = currentLift(), probeFiles = nu
     // Same-page drag carries shipped files as links in `text/uri-list` during hover.
     for (const f of lift.filesMeta) {
       const rawType = normalizeMime(f.type || '');
+      const fileName = typeof f.name === 'string' && f.name ? f.name : null;
       items.push({
         has_text: false,
         has_url: false,
@@ -166,6 +179,8 @@ export function offerItemsOf(dataTransfer, lift = currentLift(), probeFiles = nu
         unknown_file_type: !rawType,
         provisional_uri_list: false,
         provisional_text_link: false,
+        file_name: fileName,
+        unknown_file_name: fileName === null,
         custom_types: [],
         local_custom_data: null,
       });
@@ -198,6 +213,8 @@ export function offerItemsOf(dataTransfer, lift = currentLift(), probeFiles = nu
       unknown_file_type: false,
       provisional_uri_list: false,
       provisional_text_link: false,
+      file_name: null,
+      unknown_file_name: false,
       custom_types: customTypes,
       local_custom_data: localCustomData,
     });
@@ -210,8 +227,7 @@ export function offerItemsOf(dataTransfer, lift = currentLift(), probeFiles = nu
  * Pass `atRelease = true` on `drop` so release-time ownership and field precedence can consult
  * unlocked `dataTransfer.getData()` for permitted custom `x-exact/*` types against `dropReject`. */
 export function offerFromTransfer(dataTransfer, lift = currentLift(), atRelease = false, probe = false) {
-  const probeFiles = Array.isArray(probe) ? probe : null;
-  const items = offerItemsOf(dataTransfer, lift, probeFiles);
+  const items = offerItemsOf(dataTransfer, lift, probe);
   const allowed = dataTransfer?.effectAllowed ?? 'uninitialized';
   const localProvenance = liftMatchesTransfer(lift, dataTransfer);
   return {
@@ -297,6 +313,13 @@ export function editableFieldAt(hit) {
   return field;
 }
 
+/** Returns an enabled `<input type="file">` owning `hit`, else `null`. */
+export function fileInputAt(hit) {
+  if (!hit) return null;
+  const el = hit.nodeType === 3 ? hit.parentElement : hit;
+  return el?.closest?.(FILE_INPUT) ?? null;
+}
+
 /** Evaluates semantic verdict (`cancel` / `copy` / `forbidden`) for a specific `owner` node at `hit` (D2, D3).
  * Sets `provisionalFieldClaim` when hovering an editable field inside an explicit ancestor whose claim over the
  * field relies solely on hover-unverified data (an `unknown_file_type` file or an external `x-exact/*` item while
@@ -339,7 +362,7 @@ export function evaluateOwner(owner, hit, offer, logRefusal = null) {
           const definitiveClaim = items.some((it) => {
             const definitiveFile =
               (ruleAcceptsAnyFile && it.has_file)
-              || (localProvenance && !it.unknown_file_type && !it.provisional_uri_list && itemMatchesFile(it, rule));
+              || (localProvenance && it.has_file && !it.provisional_uri_list && ruleAllowsFile(rule, it.file_mimes, it.file_name));
             const definitiveCustom =
               localProvenance && it.local_custom_data != null && itemMatchesCustom(it, rule, reject, true);
             return definitiveFile || definitiveCustom;
@@ -450,6 +473,9 @@ export function receive(event, glue, deliver, say, target = null, track = null) 
     const fileItems = rawItems.filter((item) => item.kind === 'file');
     const stringEntries = hasItems ? rawItems.filter((item) => item.kind === 'string') : [];
     const allDtFiles = [...(dataTransfer?.files ?? [])];
+    // Each file item's own File: `files` lists only the items that have one (some browsers give a
+    // folder none), so `files[i]` need not be item i's
+    const itemFiles = fileItems.map((item) => item.getAsFile?.() ?? null);
     const allowFiles = ruleAllowsAnyFile(rule);
     const allowText = ruleAllowsText(rule);
     const allowUrl = ruleAllowsUrl(rule);
@@ -517,7 +543,7 @@ export function receive(event, glue, deliver, say, target = null, track = null) 
     if (fileItems.length) {
       for (let i = 0; i < fileItems.length; i++) {
         const isDir = isDirectoryItem(fileItems[i]);
-        const f = allDtFiles[i];
+        const f = itemFiles[i];
         const mime = isDir ? '' : (f ? mimeOfFile(f) : normalizeMime(fileItems[i].type || ''));
         dropOfferItems.push({
           has_text: false, has_url: false, has_file: true,
@@ -569,17 +595,17 @@ export function receive(event, glue, deliver, say, target = null, track = null) 
     filteredOwn = [];
     if (allowFiles) {
       const allowDirs = ruleAllowsDirectories(rule);
-      filteredOwn = own.filter((f) => ruleAllowsFileMime(rule, f.type));
+      filteredOwn = own.filter((f) => ruleAllowsFile(rule, f.type, f.name ?? null));
       if (fileItems.length) {
         for (let i = 0; i < fileItems.length; i++) {
           const item = fileItems[i];
-          const file = allDtFiles[i];
+          const file = itemFiles[i];
           const entry = item.webkitGetAsEntry?.() ?? null;
           if (entry?.isDirectory) {
             if (!allowDirs) continue;
           } else {
             const mime = file ? mimeOfFile(file) : normalizeMime(item.type || '');
-            if (!ruleAllowsFileMime(rule, mime)) continue;
+            if (!ruleAllowsFile(rule, mime, file?.name ?? null)) continue;
           }
           items.push(item);
           handles.push(item.getAsFileSystemHandle?.().catch(() => null) ?? null);
@@ -588,7 +614,7 @@ export function receive(event, glue, deliver, say, target = null, track = null) 
         }
       } else if (allDtFiles.length) {
         for (const file of allDtFiles) {
-          if (!ruleAllowsFileMime(rule, mimeOfFile(file))) continue;
+          if (!ruleAllowsFile(rule, mimeOfFile(file), file?.name ?? null)) continue;
           items.push(file);
           handles.push(null);
           entries.push(null);
@@ -633,6 +659,8 @@ export function receive(event, glue, deliver, say, target = null, track = null) 
       if (lift) lift.refusedOnDrop = true;
     }
     event.exactLeave?.();
+    // Mark the refusal on the release's record so a driver reports it as the host's (LLP 1094.002 D6)
+    if (outcome) outcome.refused = true;
     say(any ? 'drop: refused: the node it dropped on is gone' : 'drop: refused: nothing it carried arrived');
   };
 
@@ -981,6 +1009,8 @@ export function installPreGlueDropGuard(doc = globalThis.document, logRefusal = 
   doc.addEventListener('dragend', () => earlyClearOver(state, state.last?.at ?? null, true), { capture: true, signal });
   doc.addEventListener('drop', (ev) => {
     if (ev.exactProbe) return;
+    // A drop seen here is recorded as one before anything returns early, so the last hover's verdict never stands for it (LLP 1094.002 D6)
+    globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: null, dropped: true, claimed: false, tracked: true, pending: null };
     const point = earlyPointOf(ev);
     let rawLift = ev.isTrusted !== false ? captureLiftForDrop() : null;
     let dropOffer = offerFromTransfer(ev.dataTransfer, rawLift, true);
@@ -990,12 +1020,13 @@ export function installPreGlueDropGuard(doc = globalThis.document, logRefusal = 
       if (hasTransferData(ev.dataTransfer)) {
         const res = evaluateAt(ev.target, dropOffer, null, logRefusal);
         if (res.verdict === 'forbidden') {
-          globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: 'forbidden', dropped: true, claimed: false, tracked: true, pending: null };
+          const dropRecord = globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: 'forbidden', dropped: true, claimed: false, tracked: true, pending: null };
           if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'none';
           if (verifiedLift) { verifiedLift.refusedOnDrop = true; endLift(verifiedLift); verifiedLift = null; }
           ev.preventDefault?.();
           ev.stopPropagation?.();
           earlyClearOver(state, point, true);
+          dropRecord.refused = true;
         }
       }
       dropOffer = null;
@@ -1013,6 +1044,7 @@ export function installPreGlueDropGuard(doc = globalThis.document, logRefusal = 
     const meta = { rule: res.rule, reject: res.reject, types: dropOffer.types, lift: verifiedLift, retireLift: null };
     const offerTypesList = dropOffer.types;
     const offerHasText = dropOffer.items.some((it) => it.has_text);
+    const offerFileCount = ev.dataTransfer?.files?.length || dropOffer.items.filter((it) => it.has_file).length;
     dropOffer = null;
     meta.retireLift = () => {
       const l = verifiedLift;
@@ -1035,8 +1067,12 @@ export function installPreGlueDropGuard(doc = globalThis.document, logRefusal = 
     // Mirror documents-glue.js release order (D3): capture all crossings and every visit's leave record
     // BEFORE any handler runs, defer non-owner leaves until after taker claims, then dispatch enters/leaves.
     const rawRecords = earlyCrossings(state, ev.target, res, offerTypesList, point);
-    const nativeFieldKeeps = !taker && res.verdict === 'cancel' && Boolean(editableFieldAt(ev.target)) && offerHasText;
-    globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: res.verdict, dropped: true, claimed: nativeFieldKeeps, tracked: true, pending: null };
+    const nativeFileInput = fileInputAt(ev.target);
+    const nativeFieldKeeps = !taker && res.verdict === 'cancel'
+      && ((Boolean(editableFieldAt(ev.target)) && offerHasText)
+        || (Boolean(nativeFileInput) && offerFileCount > 0 && (Boolean(nativeFileInput.multiple) || offerFileCount === 1)));
+    // `refused` and `faulted` (a crossing or leave of this release threw, which no driver counts as a refusal) come later
+    const dropRecord = globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: res.verdict, dropped: true, claimed: nativeFieldKeeps, tracked: true, pending: null };
     const records = [], deferredLeaves = [];
     for (const rec of rawRecords) {
       const el = rec[1]?.el;
@@ -1097,7 +1133,7 @@ export function installPreGlueDropGuard(doc = globalThis.document, logRefusal = 
       if (!all.length || all.some((v) => v.el)) {
         const failed = finish(all, leave);
         state.resume?.(point);
-        if (failed) throw failed.firstErr;
+        if (failed) { dropRecord.faulted = true; throw failed.firstErr; }
       }
     };
     ev.exactRelease = () => {
@@ -1108,7 +1144,7 @@ export function installPreGlueDropGuard(doc = globalThis.document, logRefusal = 
       const leaving = others.map((visit) => visit.el);
       const failed = finish(others, true);
       if (leaving.some((el) => state.held.has(el) && !state.waiting.has(el))) state.resume?.(point);
-      if (failed) throw failed.firstErr;
+      if (failed) { dropRecord.faulted = true; throw failed.firstErr; }
     };
     ev.exactLeave = () => settle(true);
     ev.exactWaits = () => {
@@ -1118,10 +1154,12 @@ export function installPreGlueDropGuard(doc = globalThis.document, logRefusal = 
     ev.exactLands = () => settle(false);
     const refused = res.verdict === 'forbidden' || (res.verdict === 'cancel' && res.owner && !res.fieldKeepsNative);
     let hearThrew = false, hearErr;
-    try { earlyHear(state, records); } catch (err) { hearThrew = true; hearErr = err; }
+    try { earlyHear(state, records); } catch (err) { hearThrew = true; hearErr = err; dropRecord.faulted = true; }
     if (refused) {
       meta.retireLift();
       try { settle(true); } catch (err) { if (!hearThrew) { hearThrew = true; hearErr = err; } }
+      // The release's record says the page refused it only once its leaves went out (LLP 1094.002 D6)
+      if (!hearThrew && res.verdict === 'forbidden') dropRecord.refused = true;
     } else {
       setTimeout(() => {
         meta.retireLift();

@@ -105,7 +105,7 @@ extension ExactSession {
             return
         }
         guard state != .destroyed, booted else { return }
-        apply(runtime.clipboard(0, 0xFFFF_FFFF, "", now: now()))
+        applyUnlessEmpty(runtime.clipboard(0, 0xFFFF_FFFF, "", now: now()))
     }
 }
 
@@ -184,8 +184,12 @@ package final class WindowActs {
 
     /// Dispatch `event` with `send`, its acts open around it.
     package static func dispatching(_ event: UIEvent, _ send: () -> Void) {
-        let personal: Set<UIEvent.EventType> = [.touches, .presses, .scroll, .hover, .transform]
-        guard current == nil, personal.contains(event.type) else { return send() }
+        // A switch, not a `Set` of the types: the window's first event would pay to instantiate the set's generic type
+        switch event.type {
+        case .touches, .presses, .scroll, .hover, .transform: break
+        default: return send()
+        }
+        guard current == nil else { return send() }
         let acts = WindowActs()
         current = acts
         defer {
@@ -195,6 +199,11 @@ package final class WindowActs {
         if event.type == .touches {
             let views = (event.allTouches ?? []).compactMap(\.view)
             for session in ExactApp.shared.sessions where views.contains(where: { session.presenter.mounts($0) }) {
+                _ = acts.act(for: session)
+            }
+        } else if event.type == .presses, let presses = event as? UIPressesEvent {
+            // Open acts on remote and hardware key presses too, so they renew the budget (LLP 1123 D6)
+            for session in ExactApp.shared.sessions where presses.allPresses.contains(where: { $0.window != nil && $0.window === session.view?.window }) {
                 _ = acts.act(for: session)
             }
         }

@@ -74,12 +74,13 @@ let allCapabilities: [(name: String, target: String)] = [
     ("drag_out", "ExactDragOut"),
     ("drag_in", "ExactDragIn"),
     ("calls", "ExactCalls"),
+    ("frame_health", "ExactFrameHealth"),
 ]
 // What a family imports beyond ExactKit and CExact: another family's product,
 // which the roster links with it, or ExactCore's package API. Surfaces' Canvas
 // 2D images fetch and decode through the images family's static API, which
 // needs no install.
-let capabilityNeeds: [String: [Target.Dependency]] = ["ExactCollections": ["ExactCore"], "ExactContentRegions": ["ExactCore"], "ExactPickers": ["ExactCore"], "ExactTraces": ["ExactCore"], "ExactNativeViews": ["ExactFormaBinding", "ExactHeavyLeaves", "ExactAudioHost"], "ExactVideo": ["ExactHeavyLeaves", "ExactAudioHost"], "ExactSound": ["ExactAudioHost"], "ExactCalls": ["ExactAudioHost"], "ExactWebViews": ["ExactHeavyLeaves"], "ExactSvg": ["ExactCore", "ExactEffects", "ExactAnimations"], "ExactSurfaces": ["ExactImages", "ExactAudioHost"], "ExactGradients": ["ExactCore"], "ExactNavigation": ["ExactCore"], "ExactDrag": ["ExactCore"], "ExactTextSelection": ["ExactCore"], "ExactWidgetPublication": ["ExactCore"], "ExactActivities": ["ExactCore", "ExactWidgetPublication"], "ExactIndexMirror": ["ExactCore"], "ExactDragOut": ["ExactCore"], "ExactDragIn": ["ExactCore"], "ExactFlights": ["ExactCore"]]
+let capabilityNeeds: [String: [Target.Dependency]] = ["ExactCollections": ["ExactCore"], "ExactContentRegions": ["ExactCore"], "ExactPickers": ["ExactCore"], "ExactTraces": ["ExactCore"], "ExactFrameHealth": ["ExactCore"], "ExactNativeViews": ["ExactFormaBinding", "ExactHeavyLeaves", "ExactAudioHost"], "ExactVideo": ["ExactHeavyLeaves", "ExactAudioHost"], "ExactSound": ["ExactAudioHost"], "ExactCalls": ["ExactAudioHost"], "ExactWebViews": ["ExactHeavyLeaves"], "ExactSvg": ["ExactCore", "ExactEffects", "ExactAnimations"], "ExactSurfaces": ["ExactImages", "ExactAudioHost"], "ExactGradients": ["ExactCore"], "ExactNavigation": ["ExactCore"], "ExactDrag": ["ExactCore"], "ExactTextSelection": ["ExactCore"], "ExactWidgetPublication": ["ExactCore"], "ExactActivities": ["ExactCore", "ExactWidgetPublication"], "ExactIndexMirror": ["ExactCore"], "ExactDragOut": ["ExactCore"], "ExactDragIn": ["ExactCore"], "ExactFlights": ["ExactCore"]]
 // The host lowers a box's transitions, drags and motion to the same
 // `animations` op as its CSS animations, which ExactAnimations plays, so any
 // of them links that product without the keyframe grammar the `animations`
@@ -95,23 +96,20 @@ let capabilities = allCapabilities.filter { $0.name == "animations" ? played.con
 let testing = ProcessInfo.processInfo.environment["EXACT_TESTS"] == "1"
 let intentFiles = testing || ProcessInfo.processInfo.environment["EXACT_APPLE_INTENT_FILES"] == "1"
 let intentFileSettings: [SwiftSetting] = intentFiles ? [.define("EXACT_INTENT_FILES")] : []
-// Inspect mode (LLP 1122 T2c, Inspect.swift) is a development build's: a
-// production one (`EXACT_UPDATE_TRUST=production`) compiles none of it, nor
-// the agent's private API (LLP 1035.003 §3): UIKit's alert views
-// (`Agent.shownButton`), AppKit's events made in a window (`AgentMouseMac`),
-// Core Animation's filter keys (`backdropRects`).
-let devTools: [SwiftSetting] = ProcessInfo.processInfo.environment["EXACT_UPDATE_TRUST"] == "production" ? [] : [.define("EXACT_INSPECT"), .define("EXACT_AGENT")]
-// A production trust bake cannot enter agent mode (LLP 1069.007 D2), so its
-// ExactKit target does not compile the carrier or inspection implementation,
-// nor hatch diagnostics (LLP 1047.001 D11), nor the plan from a URL and its
-// live design: network plan loading is compiled only into dev-capable hosts
-// (LLP 1023 §8), nor the build channel that reports to the design server
-// over it. Development keeps the same sources and API it has always had.
-let agentSources = ProcessInfo.processInfo.environment["EXACT_UPDATE_TRUST"] == "production" ? [
+// Development tooling compiles only when `EXACT_UPDATE_TRUST=development` (or
+// under `EXACT_TESTS=1`). Missing or non-development values fail closed to
+// production so neither inspect mode (LLP 1122 T2c) nor the agent's private API
+// (LLP 1035.003 §3) nor network plan loading (LLP 1023 §8) enters a shipped
+// binary by omission.
+let development = testing || ProcessInfo.processInfo.environment["EXACT_UPDATE_TRUST"] == "development"
+let devTools: [SwiftSetting] = development ? [.define("EXACT_INSPECT"), .define("EXACT_AGENT")] : []
+let agentSources = development ? [] : [
     "ActivityAgent.swift",
     "Agent.swift",
     "AgentAccessibility.swift",
     "AgentAddressedTap.swift",
+    "AgentClock.swift",
+    "AgentHeldMotion.swift",
     "AgentMediaSession.swift",
     "AgentNative.swift",
     "AgentParts.swift",
@@ -140,17 +138,17 @@ let agentSources = ProcessInfo.processInfo.environment["EXACT_UPDATE_TRUST"] == 
     "Mac/AgentMouseMac.swift",
     "Mac/AgentNativeMac.swift",
     "Mac/AgentStdio.swift",
-] : []
+]
 
 // Attached agent sessions (LLP 1012.000 D2): the listener and its controls
 // are a local development build's alone, a Mac app or an iOS simulator app.
 // `build.mjs` sets EXACT_ATTACH for one and stamps its Info.plist to match;
 // nothing else compiles the files.
-let attach = ProcessInfo.processInfo.environment["EXACT_ATTACH"] == "1" && ProcessInfo.processInfo.environment["EXACT_UPDATE_TRUST"] != "production"
+let attach = ProcessInfo.processInfo.environment["EXACT_ATTACH"] == "1" && development
 let attachSettings: [SwiftSetting] = attach ? [.define("EXACT_ATTACH")] : []
 let attachSources = ["AgentAttach.swift", "Mac/AgentAttachMac.swift", "IOS/AgentAttachIOS.swift"]
 
-let gallery = ProcessInfo.processInfo.environment["EXACT_UPDATE_TRUST"] != "production"
+let gallery = development
     && (testing || ProcessInfo.processInfo.environment["EXACT_WIDGET_GALLERY"] == "1")
 let gallerySettings: [SwiftSetting] = gallery ? [.define("EXACT_WIDGET_GALLERY")] : []
 
@@ -162,10 +160,11 @@ let sharedCore = ProcessInfo.processInfo.environment["EXACT_CORE_FRAMEWORK"]
 let watchSync = ProcessInfo.processInfo.environment["EXACT_WATCH_SYNC"] == "1"
 let watchSyncDependency: [Target.Dependency] = watchSync ? [.target(name: "ExactWatchSync")] : []
 let watchSyncSettings: [SwiftSetting] = watchSync ? [.define("EXACT_WATCH_SYNC")] : []
-// In `balanced` production builds, hot rendering/scroll targets keep `-O` while cold capability
-// targets and entrypoints optimize for size (LLP 1047.001 D9).
+// In `balanced` production builds, hot rendering/scroll targets, and frame health, whose hooks run
+// in every frame, keep `-O` while cold capability targets and entrypoints optimize for size (LLP
+// 1047.001 D9).
 let coldSizeSettings: [SwiftSetting] = ProcessInfo.processInfo.environment["EXACT_SWIFT_COLD_SIZE"] == "1" ? [.unsafeFlags(["-Osize"])] : []
-let hotBalancedTargets: Set<String> = ["ExactCore", "ExactKit", "ExactCollections", "ExactImages"]
+let hotBalancedTargets: Set<String> = ["ExactCore", "ExactKit", "ExactCollections", "ExactImages", "ExactFrameHealth"]
 func optSettings(for target: String) -> [SwiftSetting] { hotBalancedTargets.contains(target) ? [] : coldSizeSettings }
 var core: [Target] = [
     .systemLibrary(name: "CExact", path: "Sources/CExact"),

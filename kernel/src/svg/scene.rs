@@ -56,6 +56,11 @@ pub trait Present {
     fn filter(&self, _key: NodeKey) -> Option<exact_motion::FilterValue> {
         None
     }
+    /// The presented 2D `transform` matrix of `key` while a transition or
+    /// `@keyframes` move it (LLP 1055.000 D5); `[0.0; 6]` when singular.
+    fn transform(&self, _key: NodeKey) -> Option<[f32; 6]> {
+        None
+    }
 }
 
 impl<F: Fn(NodeKey, Property) -> Option<Value>> Present for F {
@@ -125,6 +130,10 @@ pub struct Item {
     pub isolate: bool,
     /// A `use`: what it draws is an instance, and hits it as the `use`.
     pub instance: bool,
+    /// Computed `cursor` when this container or `text` element hits on its
+    /// own bounding box (`pointer-events: bounding-box`, SVG 2 §15.5): for a
+    /// `text`, the union of its character cells, gaps between runs included.
+    pub bounding_box_cursor: Option<crate::generated::Cursor>,
     /// What it draws.
     pub kind: Kind,
 }
@@ -248,6 +257,8 @@ pub struct Shape {
     /// `pointer-events`, with what it reads: whether the shape is visible
     /// and which of its paints are set (LLP 1055.000 D17).
     pub pointer_events: crate::generated::PointerEvents,
+    /// Computed `cursor` in this instance (LLP 1055.000 D17).
+    pub cursor: crate::generated::Cursor,
     /// `visibility: visible`.
     pub visible: bool,
     /// Whether `fill` and `stroke` are other than `none`.
@@ -306,6 +317,11 @@ pub fn resolve(
         node.style.overflow_x != Overflow::Visible || node.style.overflow_y != Overflow::Visible;
     // As CSS computes it: Bold Text steps each text run, after its cascade.
     let mut inherited = node.arena.computed_rows(node.slot, StyleMask::INHERITED);
+    inherited.visibility = kernel.effective_visibility(node.id, |key| {
+        presented
+            .value(key, Property::Visibility)
+            .map(crate::motion::visibility_from_value)
+    });
     let mut r = Resolver {
         kernel,
         presented,
@@ -475,6 +491,9 @@ impl<'k> Resolver<'k, '_> {
         if let Some(f) = self.presented.filter(key) {
             style.filter = crate::motion::filter_list(&f, style.text_color);
         }
+        if let Some(v) = self.value(key, Property::Visibility) {
+            style.visibility = crate::motion::visibility_from_value(v);
+        }
     }
 
     fn children(
@@ -598,6 +617,10 @@ impl<'k> Resolver<'k, '_> {
                 return None;
             }
         }
+        let bounding_box_cursor =
+            (matches!(kind, Kind::Group(_) | Kind::Viewport { .. } | Kind::Text(_))
+                && style.pointer_events == crate::generated::PointerEvents::BoundingBox)
+                .then_some(style.cursor);
         Some(Item {
             id: node.id,
             uid: self.uid(node.id),
@@ -607,6 +630,7 @@ impl<'k> Resolver<'k, '_> {
             blend: style.mix_blend_mode as u8,
             isolate: style.isolation == crate::generated::Isolation::Isolate,
             instance: node.node_type == NodeType::SvgUse,
+            bounding_box_cursor,
             key,
             opacity,
             transform,
@@ -645,7 +669,10 @@ impl<'k> Resolver<'k, '_> {
         let scale = self
             .value(key, Property::Scale)
             .map_or((style.scale.x, style.scale.y), |v| (v.x as f32, v.y as f32));
-        let matrix = style.transform.matrix();
+        let matrix = self
+            .presented
+            .transform(key)
+            .unwrap_or_else(|| style.transform.matrix());
         // An animated element keeps its transform (its origin) even at the
         // identity: a host that plays the animation itself needs somewhere
         // to play it (Apple's transform pair, LLP 1055.001).
@@ -988,6 +1015,7 @@ impl<'k> Resolver<'k, '_> {
             non_scaling: style.vector_effect == VectorEffect::NonScalingStroke,
             order: style.paint_order.0,
             pointer_events: style.pointer_events,
+            cursor: style.cursor,
             visible: !hidden,
             painted: (
                 !matches!(style.fill, Paint::None),

@@ -1,8 +1,10 @@
 //! Compilation and advice share a loaded program while retaining separate diagnostics.
 
 use crate::{
-    app_root, compile_loaded, read_source, sources, surface, CompileError, SurfaceFindings, Warned,
+    app_root, compile_loaded, compile_path_warned, read_source, snapshot, sources, surface,
+    CompileCapture, CompileError, SourceGraph, SurfaceFindings, Warned, WebJsCapture,
 };
+use contract_lower::Profile;
 use contract_syntax::File;
 use std::path::Path;
 
@@ -46,6 +48,146 @@ pub fn web_only_line(first: &str, count: usize) -> String {
     )
 }
 
+/// Result of [`compile_web_js_details`]: the compiled plan and any graph or
+/// snapshot entries collected from the same source load.
+pub struct WebJsDetails {
+    /// Compiled plan (with source map when requested) and sorted warnings.
+    pub compiled: Warned,
+    /// Source graph collected from the already-loaded sources when loading succeeded.
+    pub graph: Option<SourceGraph>,
+    /// Pre-compiled widget, live activity, and watch entries when `entry_app` matches `path`.
+    pub entries: Option<Result<std::collections::BTreeMap<String, snapshot::Entry>, String>>,
+}
+
+/// Compile a web JS entry, capturing its source graph and snapshot entries from
+/// the same source load so `exact-web-js` avoids re-loading the source graph.
+pub fn compile_web_js_details(
+    path: &Path,
+    app: Option<&Path>,
+    frame: Option<&Path>,
+    mapped: bool,
+    want_graph: bool,
+    entry_app: Option<&Path>,
+) -> WebJsDetails {
+    let app = app.filter(|_| frame.is_none());
+    let mut capture = WebJsCapture {
+        want_graph,
+        entry_app: entry_app.map(Path::to_path_buf),
+        graph: None,
+        entries: None,
+    };
+    let compiled = compile_path_all_warned_with(
+        path,
+        app,
+        mapped,
+        true,
+        frame,
+        Profile::Web,
+        Some("web"),
+        Some(CompileCapture::WebJs(&mut capture)),
+    );
+    WebJsDetails {
+        compiled,
+        graph: capture.graph,
+        entries: capture.entries,
+    }
+}
+
+/// Compile a web JS entry with warnings, using its frame or owning app when supplied.
+pub fn compile_web_js(
+    path: &Path,
+    app: Option<&Path>,
+    frame: Option<&Path>,
+    mapped: bool,
+) -> Warned {
+    let app = app.filter(|_| frame.is_none());
+    compile_path_all_warned_with(
+        path,
+        app,
+        mapped,
+        true,
+        frame,
+        Profile::Web,
+        Some("web"),
+        None,
+    )
+}
+
+/// [`crate::compile_path_all_with_warnings`] for a bake targeting `target` (such as `"tvos"` or
+/// `"ios"`), adding `target` to the manifest's warning target mask.
+pub fn compile_path_for_target_with_warnings(path: &Path, target: &str, mapped: bool) -> Warned {
+    compile_path_all_warned_with(
+        path,
+        None,
+        mapped,
+        true,
+        None,
+        Profile::Web,
+        Some(target),
+        None,
+    )
+}
+
+/// [`crate::compile_path_all_with_warnings`] for an entry belonging to `app` (such as
+/// a nested `--contract views/detail.contract`): the manifest is read from
+/// `app`, never from an `app.json` beside the entry file.
+pub fn compile_path_in_app_with_warnings(path: &Path, app: &Path, mapped: bool) -> Warned {
+    compile_path_all_warned_with(
+        path,
+        Some(app),
+        mapped,
+        true,
+        None,
+        Profile::Web,
+        None,
+        None,
+    )
+}
+
+/// Compile the frame's component tree with the declarations and data of the app at `path`.
+pub fn compile_frame_with_warnings(path: &Path, frame: &Path, mapped: bool) -> Warned {
+    compile_path_all_warned_with(
+        path,
+        None,
+        mapped,
+        true,
+        Some(frame),
+        Profile::Web,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compile_path_all_warned_with(
+    path: &Path,
+    app: Option<&Path>,
+    mapped: bool,
+    surfaces: bool,
+    frame: Option<&Path>,
+    profile: Profile,
+    target: Option<&str>,
+    capture: Option<CompileCapture<'_>>,
+) -> Warned {
+    let mut warned = Vec::new();
+    let result = read_source(path).map_err(|e| vec![e]).and_then(|src| {
+        compile_path_warned(
+            path,
+            &src,
+            mapped,
+            surfaces,
+            profile,
+            target,
+            Some(&mut warned),
+            frame,
+            capture,
+            app,
+        )
+    });
+    warned.sort_by_key(warning_rank);
+    (result, warned)
+}
+
 type Found<T> = Result<T, Vec<CompileError>>;
 
 /// A compilation and the CLI's independent surface and clock advice.
@@ -72,7 +214,7 @@ pub struct Advised {
 pub fn compile_path_advised(
     path: &Path,
     mapped: bool,
-    profile: contract_lower::Profile,
+    profile: Profile,
     warning_limit: usize,
 ) -> Advised {
     let mut refused = sources::Refused::default();
@@ -102,25 +244,24 @@ pub fn compile_path_advised(
         (Err(refused.errors.clone()), Vec::new())
     };
     let mut warnings = Vec::new();
-    match profile {
-        contract_lower::Profile::Terminal => {
-            let unadmitted = crate::terminal::check(&file).err().unwrap_or_default();
-            warnings.extend(unadmitted.into_iter().map(|e| CompileError {
-                pass: "warning",
-                ..sources.resolve(e)
-            }));
-        }
-        // What the watch does not admit is a refusal, in `crate::compile_watch`.
-        contract_lower::Profile::Web | contract_lower::Profile::Watch => {}
+    if profile == Profile::Terminal {
+        let unadmitted = crate::terminal::check(&file).err().unwrap_or_default();
+        warnings.extend(unadmitted.into_iter().map(|e| CompileError {
+            pass: "warning",
+            ..sources.resolve(e)
+        }));
     }
-    let selection = contract_lower::WarningSelection::new(
+    let manifest = crate::reach::ManifestScope::main(&root);
+    let selection = manifest.warning_selection(
         warning_limit,
         sources.texts.iter().map(AsRef::as_ref),
+        profile,
+        None,
     );
     let compiled = compile_loaded(
         path,
         &root,
-        &crate::reach::ManifestScope::main(&root),
+        &manifest,
         file,
         sources,
         mapped,
@@ -211,12 +352,8 @@ mod tests {
         )
         .unwrap();
 
-        let advised = compile_path_advised(
-            &path,
-            false,
-            contract_lower::Profile::Web,
-            contract_lower::MAX_WARNINGS,
-        );
+        let advised =
+            compile_path_advised(&path, false, Profile::Web, contract_lower::MAX_WARNINGS);
         assert!(advised.compiled.0.is_ok());
         let surfaces = advised.surfaces.unwrap();
         assert_eq!(surfaces.newer, None);
@@ -239,7 +376,7 @@ mod tests {
         ] {
             std::fs::write(&path, source).unwrap();
             sources::LOADS.with(|loads| loads.set(0));
-            let advised = compile_path_advised(&path, true, contract_lower::Profile::Web, contract_lower::MAX_WARNINGS);
+            let advised = compile_path_advised(&path, true, Profile::Web, contract_lower::MAX_WARNINGS);
             assert_eq!(sources::LOADS.with(|loads| loads.get()), 1);
             let (compiled, warnings) = crate::compile_path_all_warned(&path, true);
             assert_eq!(diagnostics(&warnings), diagnostics(&advised.compiled.1));
@@ -262,5 +399,39 @@ mod tests {
             }
             assert_eq!(diagnostics(&resource_clock_warnings(&path).unwrap_or_default()), diagnostics(&advised.clocks));
         }
+    }
+
+    #[test]
+    fn compile_web_js_details_loads_source_graph_once_with_exact_parity() {
+        let dir =
+            super::scratch::Scratch::new(format!("contract-webjs-details-{}", std::process::id()));
+        std::fs::write(
+            dir.join("app.json"),
+            r#"{"name":"details","app":{"id":"dev.exact.details","name":"Details"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("leaf.contract"),
+            "component Leaf\n  view\n    text \"hi\"\n",
+        )
+        .unwrap();
+        let path = dir.join("app.contract");
+        std::fs::write(
+            &path,
+            "use Leaf from \"./leaf.contract\"\ncomponent App\n  view\n    Leaf()\n",
+        )
+        .unwrap();
+
+        sources::LOADS.with(|loads| loads.set(0));
+        let details = compile_web_js_details(&path, Some(&*dir), None, true, true, Some(&*dir));
+        assert_eq!(sources::LOADS.with(|loads| loads.get()), 1);
+        assert!(details.compiled.0.is_ok());
+        let captured = details.graph.expect("source graph captured");
+        let standalone = crate::source_graph(&path);
+        assert_eq!(captured.sources, standalone.sources);
+        assert_eq!(captured.packages, standalone.packages);
+        assert_eq!(captured.consulted, standalone.consulted);
+        assert_eq!(captured.looked_for, standalone.looked_for);
+        assert_eq!(captured.listed, standalone.listed);
     }
 }

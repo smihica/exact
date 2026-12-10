@@ -24,10 +24,14 @@ mod bounds;
 mod calls;
 mod checks;
 mod component;
+mod declared;
 mod decorations;
 mod each;
 mod enums;
 pub use enums::EnumTy;
+mod error;
+pub(crate) use error::{err, err_if_unknown, Sink};
+pub use error::{TypeError, MAX_REFUSALS};
 mod failure;
 mod frame;
 mod frame_commands;
@@ -38,8 +42,9 @@ mod held;
 mod injects;
 mod lists;
 mod literals;
+pub use literals::is_literal as is_literal_argument;
 mod media;
-mod mutations;
+pub mod mutations;
 mod payload;
 mod persist;
 /// Router declaration checking and compile-time path expansion (LLP 1038 D2/D3).
@@ -51,8 +56,9 @@ mod selection;
 mod shadows;
 mod tasks;
 pub use bounds::MAX_TYPE_DEPTH;
+pub use checks::{can_unify, KEY_HANDLER, LIST_KEY};
 pub use payload::{handler_arity_message, handler_parameters, handler_signature};
-pub use selection::event_record;
+pub use selection::{event_record, EventRecordFields};
 /// The strings call and the tables it is checked against (LLP 1060).
 pub mod strings;
 mod uses;
@@ -63,10 +69,8 @@ use contract_syntax::{BinOp, Component, Expr, File, Span, TemplatePart, TypeExpr
 use exact_plan::Stdlib;
 use frame::Frame;
 use injects::check_injects;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// A closed type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,85 +196,6 @@ impl Ty {
     }
 }
 
-/// A typed rejection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypeError {
-    /// Stable id.
-    pub id: &'static str,
-    /// What went wrong.
-    pub message: String,
-    /// Where.
-    pub span: Span,
-}
-
-impl std::fmt::Display for TypeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} [{}] {}", self.span, self.id, self.message)
-    }
-}
-
-/// At most this many refusals from one check: enough to repair a file in
-/// one pass, few enough to read.
-pub const MAX_REFUSALS: usize = 20;
-
-/// Independent refusals from one check, in the order they were found.
-#[derive(Debug, Default)]
-pub(crate) struct Sink {
-    pub(crate) errors: Vec<TypeError>,
-}
-
-impl Sink {
-    pub(crate) fn is_provisional(error: &TypeError) -> bool {
-        // Initializer compatibility already treats unknown types as wildcards.
-        error.id != "type-state-initializer"
-            && !literals::is_refusal(error.id)
-            && error.message.contains("`?`")
-    }
-    pub(crate) fn push(&mut self, e: TypeError) {
-        // The use checks' refusal of a missing prop or an unknown component
-        // repeats expansion's at the same use.
-        fn same(id: &'static str) -> &'static str {
-            match id {
-                "type-missing-prop" => "syntax-missing-prop",
-                "type-unknown-component" => "syntax-unknown-component",
-                id => id,
-            }
-        }
-        if self.errors.len() >= MAX_REFUSALS
-            || (!self.errors.is_empty() && Self::is_provisional(&e))
-            || self
-                .errors
-                .iter()
-                .any(|x| same(x.id) == same(e.id) && x.span == e.span)
-        {
-            return;
-        }
-        self.errors.push(e);
-    }
-
-    /// The type, or `?` once the refusal is recorded.
-    pub(crate) fn keep(&mut self, result: Result<Ty, TypeError>) -> Ty {
-        result.unwrap_or_else(|e| {
-            self.push(e);
-            Ty::Unknown
-        })
-    }
-
-    pub(crate) fn keep_unit(&mut self, result: Result<(), TypeError>) {
-        if let Err(e) = result {
-            self.push(e);
-        }
-    }
-}
-
-fn err<T>(id: &'static str, message: impl Into<String>, span: Span) -> Result<T, TypeError> {
-    Err(TypeError {
-        id,
-        message: message.into(),
-        span,
-    })
-}
-
 /// The shapes a file declares.
 #[derive(Debug, Clone, Default)]
 pub struct Shapes {
@@ -285,6 +210,8 @@ pub struct Shapes {
     pub declared: std::collections::BTreeSet<String>,
     /// `fn` name → (parameter types, result type) (LLP 1017 P5).
     pub fns: BTreeMap<String, (Vec<Ty>, Ty)>,
+    /// A declared `source` name → its parameters' types (`declared.rs`).
+    pub(crate) declared_sources: BTreeMap<String, Vec<Option<Ty>>>,
     /// `fn` name → its parameters' names and its body, which a drag's
     /// `html=` reads for markup (LLP 1094.000 D19).
     pub(crate) fn_bodies: BTreeMap<String, (Vec<String>, contract_syntax::Expr)>,
@@ -311,6 +238,9 @@ pub struct Shapes {
     /// The calls a child writes of a name it holds no action of
     /// (`contract_syntax::inline::free_calls`): never the root's action.
     pub free_calls: std::collections::BTreeSet<Span>,
+    /// Formatter calls in child components whose value argument was written as
+    /// a non-literal expression before component substitution.
+    pub(crate) computed_format_calls: BTreeSet<Span>,
     /// The sounds the app declares, by path (LLP 1096 D1): a literal
     /// `playSound` source names one.
     pub sounds: std::collections::BTreeSet<String>,
@@ -333,16 +263,6 @@ impl Shapes {
         let ty = self.resolve_unbounded(t)?;
         self.bounded(&ty, t.span())?;
         Ok(ty)
-    }
-
-    /// A field's position and borrowed type in a shape.
-    pub fn field(&self, shape: &str, name: &str) -> Option<(usize, &Ty)> {
-        self.map
-            .get(shape)?
-            .iter()
-            .enumerate()
-            .find(|(_, (n, _))| n == name)
-            .map(|(i, (_, ty))| (i, ty))
     }
 }
 
@@ -514,10 +434,10 @@ pub(crate) fn record_source(
     span: Span,
     shapes: &Shapes,
 ) -> Result<(), TypeError> {
-    // The runner fills each reader's own shape for the sources it answers, so
-    // their uses are not one signature; the plan's source table still names
-    // them (LLP 1030 D7), with the first reader's row.
-    if exact_plan::runner_owned_source(source) {
+    // The runner fills each reader's own shape for the sources it answers, geometry facts
+    // and their optional arguments among them (LLP 1123 D6), so their uses are not one
+    // signature; the plan's source table names them with the first reader's row (LLP 1030 D7).
+    if !exact_plan::data_module_source(source) {
         ct.sources
             .entry(source.to_string())
             .or_insert((params, result));
@@ -644,12 +564,16 @@ impl Types {
 
 /// A source's argument. The seam's signature (LLP 1027 D2) is built from
 /// the call sites, so a literal `[]` or `none` (or `some(…)` of one) passed
-/// to a source has nothing to complete its `?` and is refused here, at the
-/// argument. Any other argument is inferred as it stands: a state a later
-/// action writes is `?` now and complete once every body has been checked,
-/// which the seam's final pass confirms.
+/// to a source with no declared parameter typing it has nothing to complete
+/// its `?` and is refused here, at the argument. Any other argument is
+/// inferred as it stands: a state a later action writes is `?` now and
+/// complete once every body has been checked, which the seam's final pass
+/// confirms.
+///
+/// A declared parameter types the argument at `index` it accepts (`declared.rs`).
 pub(crate) fn source_argument(
     arg: &Expr,
+    index: usize,
     source: &str,
     scope: &Scope,
     shapes: &Shapes,
@@ -663,6 +587,9 @@ pub(crate) fn source_argument(
         }
     }
     let t = infer(arg, scope, shapes)?;
+    if let Some(declared) = declared::argument(arg, index, source, &t, scope, shapes) {
+        return Ok(declared);
+    }
     if t.is_complete() || !untyped_literal(arg) {
         return Ok(t);
     }
@@ -737,7 +664,8 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 if let TemplatePart::Expr(x) = p {
                     let t = infer(x, scope, shapes)?;
                     if !matches!(t, Ty::Number | Ty::String | Ty::Enum(_) | Ty::Bool) {
-                        return err(
+                        return err_if_unknown(
+                            &t,
                             "type-template-part",
                             format!("a template part must be a number, string, or bool, not `{t}`"),
                             x.span(),
@@ -778,11 +706,12 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                         .map(|guess| format!("; did you mean `{guess}`?"))
                         .unwrap_or_default()
                 };
-                return err(
+                return Err(TypeError::rejected(
                     "type-unknown-name",
                     format!("unknown name `{name}`{hint}"),
                     *span,
-                );
+                )
+                .provisional_if_absent(name));
             }
         },
         Expr::Member(obj, field, span) => {
@@ -805,7 +734,8 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                         }
                         _ => String::new(),
                     };
-                    return err(
+                    return err_if_unknown(
+                        other,
                         "type-not-a-record",
                         format!("`{other}` has no fields{fix}"),
                         *span,
@@ -886,10 +816,11 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 }
                 let mut given = Vec::with_capacity(args.len());
                 for (i, (arg, spec)) in args.iter().zip(f.params()).enumerate() {
-                    if let Some(ty) = literals::check_argument(f, i, spec, args, arg)? {
-                        given.push(ty);
+                    let Some(spec) =
+                        literals::check_argument(f, i, spec, args, *span, shapes, &mut given)?
+                    else {
                         continue;
-                    }
+                    };
                     let t = infer(arg, scope, shapes)?;
                     given.push(t.clone());
                     if !checks::roster_accepts(f, spec, &t) {
@@ -899,7 +830,8 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                         } else {
                             ""
                         };
-                        return err(
+                        return err_if_unknown(
+                            &t,
                             "type-argument",
                             format!(
                                 "{} expects `{}`, given `{t}`{text}",
@@ -949,6 +881,9 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
             } else {
                 (infer(a, scope, shapes)?, infer(b, scope, shapes)?)
             };
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                held::compared(&ta, &tb, *span)?;
+            }
             // An operand still `?` (a derive not yet settled in the fixpoint)
             // defers the whole expression; the fixpoint retries it.
             if ta == Ty::Unknown || tb == Ty::Unknown {
@@ -1007,7 +942,6 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                     Ty::Bool
                 }
                 BinOp::Eq | BinOp::Ne => {
-                    held::compared(&ta, &tb, *span)?;
                     if ta.unify(&tb).is_none() {
                         let note = records::nominal_note(&ta, &tb, shapes);
                         return err(
@@ -1070,12 +1004,13 @@ pub(crate) fn arms(
 ) -> Result<(Ty, Ty), TypeError> {
     match e {
         Expr::Ternary(c, a, b, _) => {
-            // Naming the type defers a condition still `?` (a derive the fixpoint has
-            // not settled) the way `Binary` does: the message carries `?`, the
-            // round skips it, and the strict pass reports what never types.
+            // A condition still `?` (a derive the fixpoint has not settled)
+            // returns a provisional refusal so the round skips it and the
+            // strict pass reports what never types.
             let tc = infer(c, scope, shapes)?;
             if tc != Ty::Bool {
-                return err(
+                return err_if_unknown(
+                    &tc,
                     "type-condition",
                     format!("a condition must be a bool, given `{tc}`"),
                     c.span(),
@@ -1092,7 +1027,8 @@ pub(crate) fn arms(
         } => {
             let ts = infer(subject, scope, shapes)?;
             let Ty::Option(inner) = ts else {
-                return err(
+                return err_if_unknown(
+                    &ts,
                     "type-match-subject",
                     format!("`match` needs an option, given `{ts}`"),
                     subject.span(),
@@ -1116,11 +1052,11 @@ pub(crate) fn disagree(e: &Expr, ta: &Ty, tb: &Ty, shapes: &Shapes) -> TypeError
         _ => "branches disagree",
     };
     let note = records::nominal_note(ta, tb, shapes);
-    TypeError {
-        id: "type-branches",
-        message: format!("{what}: `{ta}` and `{tb}`{note}"),
-        span: e.span(),
-    }
+    TypeError::rejected(
+        "type-branches",
+        format!("{what}: `{ta}` and `{tb}`{note}"),
+        e.span(),
+    )
 }
 
 /// Check shared shapes and functions, including a module without a root component.
@@ -1190,6 +1126,7 @@ pub fn check_declarations(
     for s in &file.shapes {
         shapes.bounded(&Ty::Record(s.name.clone()), s.span)?;
     }
+    declared::record(file, &mut shapes);
     // Check `fn` signatures before bodies, which see only their parameters (LLP 1017 P5).
     // Calls expand bodies in place, so cycles are refused.
     // A `fn` shadows its roster namesake so adding a roster entry preserves existing calls.
@@ -1288,11 +1225,11 @@ fn check_with_sites(
     strings: Option<Arc<strings::Strings>>,
 ) -> Result<Checked<'_>, Vec<TypeError>> {
     if file.components.is_empty() {
-        return Err(vec![TypeError {
-            id: "analyze-no-component",
-            message: "a file needs a component".into(),
-            span: Span::point(1, 1),
-        }]);
+        return Err(vec![TypeError::rejected(
+            "analyze-no-component",
+            "a file needs a component",
+            Span::point(1, 1),
+        )]);
     }
     let mut shapes = check_declarations(file, strings).map_err(|e| vec![e])?;
     shapes.style_attr = Some(style_attr);
@@ -1300,7 +1237,11 @@ fn check_with_sites(
     // scope, refused before anything expands (LLP 1089 D1).
     let ambiguous = contract_syntax::inline::calls::ambiguous(file);
     shapes.ambiguous = ambiguous.iter().map(|a| a.span).collect();
-    shapes.free_calls = contract_syntax::inline::free_calls(file);
+    shapes.free_calls = contract_syntax::inline::free_calls(file, |name, args, span| {
+        if literals::has_computed_format_value(name, args) {
+            shapes.computed_format_calls.insert(span);
+        }
+    });
     let mut types = Types {
         shapes,
         components: Vec::new(),
@@ -1323,22 +1264,18 @@ fn check_with_sites(
     });
     let mut sink = Sink::default();
     for a in &ambiguous {
-        sink.push(TypeError {
-            id: contract_syntax::inline::calls::Ambiguous::ID,
-            message: a.message(),
-            span: a.span,
-        });
+        sink.push(TypeError::rejected(
+            contract_syntax::inline::calls::Ambiguous::ID,
+            a.message(),
+            a.span,
+        ));
     }
     posts::check_targets(file, &types.shapes.ambiguous, &mut sink);
     // Each component's calls of its own actions, expanded in its own scope
     // before any body is checked (LLP 1089 D7): a child's body holds them.
     let (called, refused) = contract_syntax::inline::calls::expand_file(file);
     for e in refused {
-        sink.push(TypeError {
-            id: e.id,
-            message: e.message,
-            span: e.span,
-        });
+        sink.push(TypeError::rejected(e.id, e.message, e.span));
     }
     check_children(&called, &mut types, &mut sink);
     let mut child_uses = Sink::default();
@@ -1357,11 +1294,7 @@ fn check_with_sites(
         let (expanded, refused) =
             contract_syntax::expand_checked(&called, capture_sites, &refused_bindings);
         for e in refused {
-            sink.push(TypeError {
-                id: e.id,
-                message: e.message,
-                span: e.span,
-            });
+            sink.push(TypeError::rejected(e.id, e.message, e.span));
         }
         for error in &child_uses.errors {
             sink.push(error.clone());
@@ -1399,6 +1332,7 @@ fn check_with_sites(
         let mut errors = uses::prefer_call_sites(sink.errors, independent, file, &types, &expanded);
         for e in &mut errors {
             uses::routes_owner(e, file);
+            uses::slot_exposure_hint(e, file);
         }
         Err(errors)
     }
@@ -1411,14 +1345,13 @@ fn check_children(file: &File, types: &mut Types, sink: &mut Sink) {
     for c in file.components.iter().skip(1) {
         let listed = c.resources.iter().find(|r| r.each.is_some());
         if let Some(listed) = listed {
-            let span = listed.span;
-            sink.push(TypeError {
-                id: "type-child-resource",
+            sink.push(TypeError::rejected(
+                "type-child-resource",
                 // The rule and the root lead (chess #3): a root written
                 // below its helpers reads as the child.
-                message: tasks::child_owns(&file.components[0].name, c),
-                span,
-            });
+                tasks::child_owns(&file.components[0].name, c),
+                listed.span,
+            ));
         }
         if let Some(e) = tasks::reads_own_request(c) {
             sink.push(e);
@@ -1473,27 +1406,6 @@ fn check_root(
     held::root_derives(&expanded.root, &types.components[0], sink);
     let invalid = check_injects(root, &scope, types, file, sink, refused_bindings);
     (independent, invalid)
-}
-
-#[cfg(test)]
-mod d11_diagnostic_tests {
-    #[test]
-    fn option_error_and_data_fields_name_failure_and_match() {
-        for field in ["error", "data"] {
-            let src = format!(
-                "component App\n  state m: option<string> = none\n  view\n    text m.{field}\n"
-            );
-            let file = contract_syntax::parse(&src).unwrap();
-            let err = crate::check(&file, |_| false)
-                .err()
-                .expect("expected type error");
-            assert_eq!(err.id, "type-not-a-record", "{err:?}");
-            assert!(
-                err.message.contains("failure(m)") && err.message.contains("case some(v)"),
-                "{err:?}"
-            );
-        }
-    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Draw a large solid interior without running its edge coverage shader, and
 //! exclude a large outer shadow's saturated border-box interior so the fragment
-//! shader only runs around its perimeter.
+//! shader only runs over its four outer strips.
 use crate::instance::{flags, Instance, Scissor};
 
 /// Minimal pass hooks shared by wgpu and direct Metal for solid/shadow splitting.
@@ -19,7 +19,7 @@ fn clip1_radii(i: &Instance) -> [f32; 4] {
     ]
 }
 
-fn shadow_interior(i: &Instance, scissor: Scissor) -> Option<(Scissor, f32)> {
+fn shadow_interior(i: &Instance, scissor: Scissor) -> Option<Scissor> {
     if i.flags & flags::CLIP1 == 0
         || !i.param[0].is_finite()
         || (i.param[0] > 0. && i.param[0] < 1.0e-30)
@@ -36,36 +36,36 @@ fn shadow_interior(i: &Instance, scissor: Scissor) -> Option<(Scissor, f32)> {
     // `clip1` is in device pixels; inside its saturated region `1 - clip1` is 0,
     // so SrcOver shading produces transparent zero and can be skipped entirely.
     let radius = clip1_radii(i).into_iter().fold(0f32, f32::max);
-    let margin = (radius + 1.).max(9.);
-    let inner = inset_scissor(i.clip1, margin, scissor);
-    (inner.width >= 32 && inner.height >= 32).then_some((inner, radius))
-}
-
-fn inset_scissor([x, y, w, h]: [f32; 4], margin: f32, scissor: Scissor) -> Scissor {
-    let right = x + w;
-    let bottom = y + h;
-    let left = (x + margin).ceil().max(0.) as u32;
-    let top = (y + margin).ceil().max(0.) as u32;
-    let right = (right - margin).floor().max(0.) as u32;
-    let bottom = (bottom - margin).floor().max(0.) as u32;
-    scissor.intersect(Scissor {
-        x: left,
-        y: top,
-        width: right.saturating_sub(left),
-        height: bottom.saturating_sub(top),
-    })
-}
-
-fn draw_scissored<P: SolidPass>(pass: &mut P, [l, t, r, b]: [u32; 4], index: u32) {
-    if l < r && t < b {
-        pass.set_scissor(Scissor {
-            x: l,
-            y: t,
-            width: r - l,
-            height: b - t,
+    let cutout = |margin_x: f32, margin_y: f32| {
+        let left = (x + margin_x).ceil().max(0.) as u32;
+        let top = (y + margin_y).ceil().max(0.) as u32;
+        let right = (right - margin_x).floor().max(0.) as u32;
+        let bottom = (bottom - margin_y).floor().max(0.) as u32;
+        let inner = scissor.intersect(Scissor {
+            x: left,
+            y: top,
+            width: right.saturating_sub(left),
+            height: bottom.saturating_sub(top),
         });
-        pass.draw(index, index + 1);
+        (inner.width >= 32 && inner.height >= 32).then_some(inner)
+    };
+    // Past every corner arc on one axis, only the straight edges on the other can contribute.
+    if i.flags == flags::CLIP1 && w > 0. && h > 0. && 2. * radius <= w.min(h) {
+        let arc_margin = (radius + 1.).max(2.);
+        let area = |s: Scissor| u64::from(s.width) * u64::from(s.height);
+        return match (cutout(arc_margin, 2.), cutout(2., arc_margin)) {
+            (Some(a), Some(b)) => Some(if area(a) > area(b) || (area(a) == area(b) && w >= h) {
+                a
+            } else {
+                b
+            }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
     }
+    let margin = (radius + 1.).max(9.);
+    cutout(margin, margin)
 }
 
 fn draw_rim<P: SolidPass>(pass: &mut P, s: Scissor, center: Scissor, index: u32) {
@@ -77,7 +77,15 @@ fn draw_rim<P: SolidPass>(pass: &mut P, s: Scissor, center: Scissor, index: u32)
         (s.x, center.y, center.x, inner_bottom),
         (inner_right, center.y, right, inner_bottom),
     ] {
-        draw_scissored(pass, [l, t, r, b], index);
+        if l < r && t < b {
+            pass.set_scissor(Scissor {
+                x: l,
+                y: t,
+                width: r - l,
+                height: b - t,
+            });
+            pass.draw(index, index + 1);
+        }
     }
     pass.set_scissor(s);
 }
@@ -273,31 +281,13 @@ pub(super) fn draw<P: SolidPass>(
 pub(super) fn draw_shadow<P: SolidPass>(pass: &mut P, s: Scissor, start: u32, run: &[Instance]) {
     let mut pending = start;
     for (index, instance) in (start..).zip(run) {
-        let Some((center, radius)) = shadow_interior(instance, s) else {
+        let Some(center) = shadow_interior(instance, s) else {
             continue;
         };
         if pending < index {
             pass.draw(pending, index);
         }
-        if instance.flags == flags::CLIP1 {
-            // Both straight bands miss every corner: their clip coverage is saturated.
-            let outer = inset_scissor(instance.clip1, 2., s);
-            let corner = inset_scissor(instance.clip1, (radius + 1.).max(2.), s);
-            draw_rim(pass, s, outer, index);
-            let (right, bottom) = (outer.x + outer.width, outer.y + outer.height);
-            let (inner_right, inner_bottom) = (corner.x + corner.width, corner.y + corner.height);
-            for (l, t, r, b) in [
-                (outer.x, outer.y, corner.x, corner.y),
-                (inner_right, outer.y, right, corner.y),
-                (outer.x, inner_bottom, corner.x, bottom),
-                (inner_right, inner_bottom, right, bottom),
-            ] {
-                draw_scissored(pass, [l, t, r, b], index);
-            }
-            pass.set_scissor(s);
-        } else {
-            draw_rim(pass, s, center, index);
-        }
+        draw_rim(pass, s, center, index);
         pending = index + 1;
     }
     let end = start + run.len() as u32;
@@ -412,6 +402,49 @@ mod tests {
         encoder.finish()
     }
 
+    fn outer_shadow(
+        box_rect: [f32; 4],
+        radii: [f32; 4],
+        offset: [f32; 2],
+        spread: f32,
+        sigma: f32,
+        scale: f32,
+    ) -> Instance {
+        let [x, y, w, h] = box_rect;
+        let shape = [
+            x - spread + offset[0],
+            y - spread + offset[1],
+            (w + 2. * spread).max(1.),
+            (h + 2. * spread).max(1.),
+        ];
+        let pad = (3. * sigma + 4.).ceil();
+        let mut s = Instance::new(
+            Kind::Shadow,
+            Brush::Solid,
+            [
+                shape[0] - pad,
+                shape[1] - pad,
+                shape[2] + 2. * pad,
+                shape[3] + 2. * pad,
+            ],
+        );
+        s.xform = [scale, 0., 0., scale, 0., 0.];
+        s.uv = shape;
+        let max_r = shape[2].min(shape[3]) / 2.;
+        s.radii = radii.map(|r| (r + spread).clamp(0., max_r));
+        s.param = [sigma, 0., 0., 0.];
+        s.color = [0., 0., 0., 0.35];
+        s.set_clip(
+            1,
+            RoundedClip {
+                rect: box_rect.map(|v| v * scale),
+                radii: radii.map(|r| r * scale),
+            },
+        )
+        .unwrap();
+        s
+    }
+
     fn shadow_interiors_frame() -> crate::Frame {
         let mut encoder = crate::Encoder::new(180, 140);
         encoder
@@ -422,37 +455,162 @@ mod tests {
                 height: 132,
             }))
             .unwrap();
-        for (box_rect, radii, sigma, divided) in [
-            ([24.25, 20.5, 118., 86.], [12., 4., 10., 8.], 6.0f32, true),
-            ([16., 18., 130., 94.], [0.; 4], 4.0f32, true),
-            ([20., 22., 30., 30.], [6.; 4], 5.0f32, false),
+        for (box_rect, radii, offset, spread, sigma, scale, center) in [
+            // Wide card with asymmetric radii.
+            (
+                [24.25, 20.5, 118., 86.],
+                [12., 4., 10., 8.],
+                [0., 0.],
+                0.,
+                6.0f32,
+                1.,
+                Some([38., 23., 91., 81.]),
+            ),
+            // Tall card partly off-screen with fractional coordinates and asymmetric radii.
+            (
+                [134.25, -12.75, 100., 160.],
+                [16., 4., 11., 2.],
+                [-6., 8.],
+                2.,
+                6.,
+                1.,
+                Some([137., 5., 37., 125.]),
+            ),
+            // Sharp card uses the 2 px straight-edge margin on both axes.
+            (
+                [16., 18., 130., 94.],
+                [0.; 4],
+                [5., -7.],
+                -4.,
+                4.,
+                1.,
+                Some([18., 20., 126., 90.]),
+            ),
+            // Pill card (2 * radius == min(w, h)) splits along the long axis.
+            (
+                [12., 20., 150., 40.],
+                [20.; 4],
+                [0., 4.],
+                0.,
+                9.,
+                1.,
+                Some([33., 22., 108., 36.]),
+            ),
+            // Small-radius card uses radius + 1 instead of 9 px.
+            (
+                [18., 72., 100., 50.],
+                [4.; 4],
+                [0., 0.],
+                0.,
+                0.,
+                1.,
+                Some([23., 74., 90., 46.]),
+            ),
+            // Clipped wide card where only the vertical cutout reaches >= 32 px.
+            (
+                [-120., 15., 160., 100.],
+                [16.; 4],
+                [10., 4.],
+                0.,
+                14.,
+                1.,
+                Some([4., 32., 34., 66.]),
+            ),
+            // Clipped tall card where only the horizontal cutout reaches >= 32 px.
+            (
+                [15., -120., 100., 160.],
+                [16.; 4],
+                [-4., 10.],
+                4.,
+                14.,
+                1.,
+                Some([32., 3., 66., 35.]),
+            ),
+            // 2x DPI scaled wide card with large blur and negative spread.
+            (
+                [10., 12., 70., 45.],
+                [8., 2., 6., 4.],
+                [2., 3.],
+                -3.,
+                12.,
+                2.,
+                Some([37., 26., 106., 86.]),
+            ),
+            // 3x DPI scaled tall card.
+            (
+                [10., 4., 30., 42.],
+                [4., 0., 5., 2.],
+                [-1., 2.],
+                1.,
+                0.25,
+                3.,
+                Some([32., 28., 86., 94.]),
+            ),
+            // Small card stays unsplit.
+            ([20., 22., 30., 30.], [6.; 4], [0., 0.], 0., 5., 1., None),
+            // Overlapping radii (2 * radius > min(w, h)) fall back to the conservative margin.
+            ([10., 10., 120., 40.], [25.; 4], [0., 0.], 0., 5., 1., None),
         ] {
-            let pad = (3. * sigma + 4.).ceil();
-            let mut s = Instance::new(
-                Kind::Shadow,
-                Brush::Solid,
-                [
-                    box_rect[0] - pad,
-                    box_rect[1] - pad,
-                    box_rect[2] + 2. * pad,
-                    box_rect[3] + 2. * pad,
-                ],
+            let s = outer_shadow(box_rect, radii, offset, spread, sigma, scale);
+            assert_eq!(
+                shadow_interior(&s, encoder.scissor()).map(Scissor::rect),
+                center
             );
-            s.uv = box_rect;
-            s.radii = radii;
-            s.param = [sigma, 0., 0., 0.];
-            s.color = [0., 0., 0., 0.35];
-            s.set_clip(
+            encoder.push(s, Bindings::default()).unwrap();
+        }
+        // 90-degree rotated card (eight-tap shadow fallback) with device-space clip1.
+        let mut rotated = outer_shadow([0., 0., 120., 64.], [10.; 4], [2., 4.], 0., 8., 1.);
+        rotated.xform = [0., 1., -1., 0., 120., 10.];
+        rotated
+            .set_clip(
                 1,
                 RoundedClip {
-                    rect: box_rect,
-                    radii,
+                    rect: [56., 10., 64., 120.],
+                    radii: [10.; 4],
                 },
             )
             .unwrap();
-            assert_eq!(shadow_interior(&s, encoder.scissor()).is_some(), divided);
+        assert_eq!(
+            shadow_interior(&rotated, encoder.scissor()).map(Scissor::rect),
+            Some([58., 21., 60., 98.])
+        );
+        encoder.push(rotated, Bindings::default()).unwrap();
+
+        // Card with an ancestor rounded clip (`CLIP0 | CLIP1`) uses the conservative cutout.
+        let mut clipped = outer_shadow([16., 14., 130., 100.], [12.; 4], [0., 6.], 0., 6., 1.);
+        clipped
+            .set_clip(
+                0,
+                RoundedClip {
+                    rect: [10., 8., 150., 116.],
+                    radii: [16.; 4],
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            shadow_interior(&clipped, encoder.scissor()).map(Scissor::rect),
+            Some([29., 27., 104., 74.])
+        );
+        encoder.push(clipped, Bindings::default()).unwrap();
+
+        // Exact 1 px boundary probes around outer_shadow_clip's early-return threshold.
+        for frac in [0.0f32, 0.01, 0.49, 0.5, 0.51, 0.99] {
+            let s = outer_shadow(
+                [40. + frac, 30. + frac, 60., 50.],
+                [0., 8., 4., 12.],
+                [0., 0.],
+                8.,
+                0.,
+                1.,
+            );
             encoder.push(s, Bindings::default()).unwrap();
         }
+
+        // Unclipped (no CLIP1) instance must not split.
+        let mut no_clip = Instance::new(Kind::Shadow, Brush::Solid, [0., 0., 100., 100.]);
+        no_clip.param[0] = 4.;
+        assert_eq!(shadow_interior(&no_clip, encoder.scissor()), None);
+
         encoder.finish()
     }
 
@@ -596,6 +754,3 @@ mod tests {
         assert_eq!(device.readback(target).unwrap(), expected_mixed);
     }
 }
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod shadow_rim_tests;

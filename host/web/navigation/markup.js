@@ -1,4 +1,4 @@
-import { leavesApp, linkHref, navigableURL } from "./urls.js";
+import { authoredHref, leavesApp, linkHref, navigableURL, writeLinkHref } from "./urls.js";
 
 function linkTarget(link, href) {
   const external = leavesApp(href);
@@ -23,7 +23,11 @@ export function renderMarkup(el, json, adopting = false) {
   // Atom pills need activation even when an empty label left no server placeholder.
   if (adopting && !pieces.some(piece => piece[6])) {
     // A built page can be served under a different scheme from the one it was rendered for.
-    for (const link of el.querySelectorAll("a[href]")) linkTarget(link, link.getAttribute("href"));
+    for (const link of el.querySelectorAll("a[href]")) {
+      const href = authoredHref(link);
+      writeLinkHref(link, href);
+      linkTarget(link, link.hasAttribute("href") ? authoredHref(link) : null);
+    }
     return false;
   }
   // Build the pieces off the page and insert them once: WebKit checks the look's `:has()` rules again on each
@@ -44,6 +48,10 @@ export function renderMarkup(el, json, adopting = false) {
     return box;
   };
   for (const [text, scale, weight, flags, href, indent = 0, atom] of pieces) {
+    if (flags & 128) {
+      content.appendChild(document.createTextNode(text));
+      continue;
+    }
     if (atom && globalThis.exact?.atoms?.readerAtom) {
       paragraph(indent).appendChild(globalThis.exact.atoms.readerAtom(el, text, atom, scale, weight, flags));
       continue;
@@ -72,7 +80,7 @@ export function renderMarkup(el, json, adopting = false) {
       }
       if (destination) {
         const written = linkHref(href);
-        span.href = written;
+        writeLinkHref(span, href, written);
         linkTarget(span, written);
       }
       return paragraph(indent).appendChild(span);

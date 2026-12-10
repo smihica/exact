@@ -12,7 +12,6 @@ extension Presenter {
                 v.authoredBars = [:]
                 v.edgeBars.values.forEach { $0.value.map(ControlBars.detach) }
                 v.edgeBars = [:]
-                v.controlBars = [:]
                 v.edgesOwed = false
                 v.documentNode = nil
                 v.scrollportBars = []
@@ -25,6 +24,7 @@ extension Presenter {
             WakeLockLink.hold?(self, false) // the new host's first batch says it again
             rootTabs = [:] // the new host's first batch says them again
             releaseOrientationLock()
+            focusByKeyboard = false
             focusEvents.reset(); TipLink.installed?.withdraw(owner: self)
             // Every hatched node ends first, its view and platform object there.
             elements.reset(); deferredPresses.reset()
@@ -53,6 +53,7 @@ extension Presenter {
             #endif
             swipeActions.reset(); rowCells.reset()
             pool.reset()
+            SymbolRasterCache.shared.clear()
             leaves?.reset()
             flats.reset()
             keyboardToolbars.reset()
@@ -72,22 +73,28 @@ extension Presenter {
             chrome = ChromeIndex(); documentRoot = nil; revealOwed = false
             AriaCarriers.forget(presenter: self)
             views.removeAll(); inlineOwners.removeAll(); listViews.removeAll()
-            stickies.reset(); fixedOverlay.reset(); tableGrid.reset(); svg?.reset(); boxAnimations.reset(); boxFilters?.reset(); canvas2d.reset(); glassGroups.reset()
+            stickies.reset(); fixedOverlay.reset(); tableGrid.reset(); svgFocus.reset(); svg?.reset(); boxAnimations.reset(); boxFilters?.reset(); canvas2d.reset(); glassGroups.reset()
             popoverEvents.reset(); anchorChanges.reset()
 
-            scrollers.removeAll(); pendingScrolls.removeAll(); snapOwed.removeAll(); materialNodes.removeAll(); contextNodes.removeAll(); contextAnchors.removeAll()
-            routeBandsRead.removeAll(); sidesHeld = false
+            scrollers.removeAll(); pendingScrolls.removeAll(); scrollFitOwed.removeAll(); leftBeforeFrame.removeAll(); snapOwed.removeAll(); materialNodes.removeAll(); oneAxisClips.removeAll(); contextNodes.removeAll(); contextAnchors.removeAll()
+            for entry in awaitingFrame { entry.view?.awaitingShown = false }
             geometryApplied.removeAll(); placedAnew.removeAll(); gridMoved.removeAll(); awaitingFrame.removeAll()
+            offWindowTextRasters.removeAll(); windowMoveNoted = 0; hasHeldElementScrolls = false
+            decoratedNodeCount = 0; extensionsRefreshPending = false; pendingFlowDecorationRoots.removeAll()
             announcedModal = nil; modalViews.removeAllObjects()
             fieldsWaiting.removeAll(); regionsUntold.removeAll(); regionMeasures = PositionArea.MeasureCache()
-            hoveredInline = nil; hovered = nil; editing = nil; inputStarted = nil
-            cancelPendingFocus(); focusAsked = nil; autofocusedThisTurn = nil; pressHandoff = nil
-            defaultPrevented = false; propagationStopped = false; pressHeld = ""; pressPoint = nil
-            scrollPump.reset(); textIndex.reset(); textClips = nil
-            textViews.removeAll(); owedText.removeAll(); movingText.removeAll(); presentedText.removeAll(); changedText.removeAll()
+            hoverTransition &+= 1; inlineHoverTransition &+= 1
+            clearHoverTracking()
+            hoveredInline = nil; hovered = nil; hoveredNodes = []; hoveredSvg = []; hoveredSvgOwner = nil; hoverTrack = HoverTrack(); editing = nil; inputStarted = nil
+            cancelPendingFocus(); focusAsked = nil; autofocusedThisTurn = nil; pressHandoff = nil; svgFontsText = nil
+            defaultPrevented = false; propagationStopped = false; pressHeld = ""; pressPoint = nil; pressInput = nil
+            scrollPump.reset(); textIndex.reset(); textClips = nil; textRasters.dropKept()
+            textViews.removeAll(); owedText.removeAll(); textNamespace = nil; movingText.removeAll(); inlineMenuTexts.removeAll(); presentedText.removeAll(); changedText.removeAll()
             drags.reset(); nativeGeometry.reset()
             videoVisibility?.reset()
             fixedGradients.removeAllObjects()
+            intersectNodes.removeAllObjects()
+            ScrollMembership.epoch &+= 1
             pageGeometryOwed = false; projectionSyncOwed = false
             for (_, _, dropped) in waiting { dropped() }
             waiting.removeAll()
@@ -106,12 +113,13 @@ extension Presenter {
               !batch.replacesTree, batch.rides.isEmpty,
               !batch.splitChanged, batch.routeInspectors == nil,
               batch.rootTabs == nil, batch.segmentGroups == nil,
-              batch.controlReads == nil, !batch.controls,
+              batch.controlReads?.isEmpty != false, !batch.controls,
               batch.error == nil, batch.wakelock == nil, batch.orientation == nil,
               !batch.layoutProvisional, batch.input == nil,
+              // Test the batch's own terms first: `syncOwed` asks UIKit for transition coordinators
+              batch.ops.allSatisfy({ $0.op == .present }),
               !pageGeometryOwed, !navigation.syncOwed,
-              !Presenter.animationMayBeOpen,
-              batch.ops.allSatisfy({ $0.op == .present }) else { return false }
+              !Presenter.animationMayBeOpen else { return false }
         for op in batch.ops where flats.isFlat(op.id) && op.property != "opacity" { return false }
         let post = Self.signpostLog.signpostsEnabled ? Self.signposts.beginInterval("apply") : nil
         let phase = HostPhases.shared.begin(.apply)
@@ -142,7 +150,7 @@ extension Presenter {
             case "layout": v.layoutOffset = CGPoint(x: x, y: CGFloat(op.y)); v.layoutResize = CGSize(width: CGFloat(op.w), height: CGFloat(op.h)); v.applyTransform(); v.applySurface(); spatial = true
             case "scale": v.scale = CGPoint(x: x, y: CGFloat(op.y)); v.applyTransform(); spatial = true
             case "rotate": v.rotate = x; v.rotationAxis = [op.y, op.w, op.h]; v.applyTransform(); spatial = true
-            case "opacity": v.presentOpacity(x); navigation.presentOpacity(id, x)
+            case "opacity": let alpha = v.alpha; v.presentOpacity(x); navigation.presentOpacity(v, alphaBefore: alpha)
             case "flight": flightHost.present(id, x); spatial = true
             default: break
             }
@@ -152,6 +160,7 @@ extension Presenter {
         if !flightHost.isEmpty { flightHost.batchApplied() }
         glassGroups.reconcile()
         if !contextNodes.isEmpty { positionContexts() }
+        if owners.needsScrollerWrite { owners.writeScrollers() }
         applying = false
         if spatial, !fixedGradients.allObjects.isEmpty { reaimFixedGradients() }
         if let boxFilters, !boxFilters.isEmpty { boxFilters.render() }
@@ -162,11 +171,26 @@ extension Presenter {
             waiting = []
             for (id, f, dropped) in q { if id.map({ textHost($0) != nil }) ?? true { f() } else { dropped() } }
         }
+        reconcileTextNamespace()
         if spatial || !owedText.isEmpty { scrollPump.batchApplied(moved: spatial) }
         #if os(iOS)
         if spatial { textSelection.batchEnded() }
         #endif
+        if spatial { scheduleHoverReconcile() }
         return true
+    }
+
+    /// Fits each plain scroll view whose frame or content changed in the batch once all frames,
+    /// content extents, and reaches stand, so `fitScroll` never sees torn geometry mid-batch.
+    func flushScrollFits() {
+        // Drops the places still kept, so each lasts until its scroller's next fit or the end of the next pass. One
+        // whose fit has not come, as where a staged preparation places a frame in one slice and its content in a later
+        // one, leaves UIKit's clamp
+        defer { leftBeforeFrame.removeAll(keepingCapacity: true) }
+        guard !scrollFitOwed.isEmpty else { return }
+        let ids = scrollFitOwed
+        scrollFitOwed.removeAll(keepingCapacity: true)
+        for id in ids { views[id]?.fitScroll() }
     }
 }
 #endif

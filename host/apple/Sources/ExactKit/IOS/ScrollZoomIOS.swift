@@ -48,21 +48,25 @@ extension NodeView {
         return zoomPlace(sv.zoomScale, child: child, in: sv).used
     }
 
-    /// The scroller's one element child, or nil.
+    /// The scroller's one element child, or nil (including a child lifted into a flight whose slot stays here).
     private var zoomChild: NodeView? {
-        guard let sv = scroll else { return nil }
+        guard let sv = scroll, let content = sv.content else { return nil }
         var found: NodeView?
-        for case let node as NodeView in sv.content?.subviews ?? [] {
+        for case let node as NodeView in content.subviews {
             if found != nil { return nil }
             found = node
+        }
+        if let flying = presenter?.flightHost.flyingChildren(in: content) {
+            for node in flying {
+                if found != nil { return nil }
+                found = node
+            }
         }
         return found
     }
 
     /// Whether a gesture or its motion holds the zoom: a write waits for rest (D2).
-    func zoomHeld(_ sv: UIScrollView) -> Bool {
-        sv.isZooming || sv.isZoomBouncing || sv.isTracking || sv.isDragging || sv.isDecelerating
-    }
+    func zoomHeld(_ sv: UIScrollView) -> Bool { sv.scrollsItself }
 
     /// After a batch (`restoreScrollPositions`), before its offsets: the
     /// range, the child, and a `scrollZoom` written, about the port's centre.
@@ -83,15 +87,17 @@ extension NodeView {
         }
         // A replaced child keeps the zoom.
         if zoom.child !== child {
-            if let old = zoom.child { old.zoomFactor = 1; old.zoomShift = .zero; old.applyTransform() }
+            if let old = zoom.child { old.zoomFactor = 1; old.zoomShift = .zero; if old.flightLook == nil { old.applyTransform() } }
             zoom.child = child
         }
         let before = (z: sv.zoomScale, offset: sv.contentOffset)
+        let held = zoomHeld(sv)
+        guard !held else { return placeZoom() }
+        // Update zoom bounds only at rest so an active pinch or zoom bounce is never clamped mid-gesture
         if sv.minimumZoomScale != range.lowerBound { sv.minimumZoomScale = range.lowerBound }
         if sv.maximumZoomScale != range.upperBound { sv.maximumZoomScale = range.upperBound }
         var target = min(max(before.z, range.lowerBound), range.upperBound), animated = false
-        let held = zoomHeld(sv)
-        if !held, let asked = extras?.pendingZoom {
+        if let asked = extras?.pendingZoom {
             extras?.pendingZoom = nil
             if !zoom.reported.contains(asked) {
                 zoom.reported.removeAll()
@@ -99,7 +105,7 @@ extension NodeView {
                 animated = style["scroll_behavior"]?.string == "smooth" && !ExactEnv.agentFreezes && window != nil
             }
         }
-        guard !held, target != before.z || target != sv.zoomScale else { return placeZoom() }
+        guard target != before.z || target != sv.zoomScale else { return placeZoom() }
         let port = scrollPort(sv)
         moveZoom(sv, child: child, from: before, to: target, focal: CGPoint(x: port.midX - sv.bounds.minX, y: port.midY - sv.bounds.minY), animated: animated)
     }
@@ -118,9 +124,10 @@ extension NodeView {
             sv.contentOffset = CGPoint(x: PixelGrid.clamp(x, -i.left, max(-i.left, sv.contentSize.width + i.right - sv.bounds.width), scale: s),
                                        y: PixelGrid.clamp(y, -i.top, max(-i.top, sv.contentSize.height + i.bottom - sv.bounds.height), scale: s))
         }
+        afterScrollAnimation = nil
         guard animated else { return apply() }
         authoredScrollAnimating = true
-        UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState], animations: apply) { [weak self, token = incarnation] _ in
+        UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState, .allowUserInteraction], animations: apply) { [weak self, token = incarnation] _ in
             guard let self, self.incarnation == token else { return }
             self.authoredScrollAnimating = false
             self.scrollMayHaveEnded(sv)
@@ -134,7 +141,7 @@ extension NodeView {
         let z = sv.zoomScale, shift = zoomPlace(z, child: child, in: sv).shift
         if child.zoomFactor != z || child.zoomShift != shift {
             child.zoomFactor = z; child.zoomShift = shift
-            child.applyTransform()
+            if child.flightLook == nil { child.applyTransform() }
         }
         fitScroll()
         let f = child.laidOutFrame
@@ -158,7 +165,7 @@ extension NodeView {
         zoom.proxy.removeFromSuperview()
         if let child = zoom.child, child.zoomFactor != 1 || child.zoomShift != .zero {
             child.zoomFactor = 1; child.zoomShift = .zero
-            child.applyTransform()
+            if child.flightLook == nil { child.applyTransform() }
         }
         fitScroll()
     }
@@ -181,6 +188,9 @@ extension NodeView {
     }
     package func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
         extras?.zoom?.reported.removeAll()
+        authoredScrollAnimating = false
+        followingEndAnimated = false
+        afterScrollAnimation = nil
     }
     package func scrollViewDidZoom(_ scrollView: UIScrollView) {
         guard scrollView === scroll, extras?.zoom != nil else { return }

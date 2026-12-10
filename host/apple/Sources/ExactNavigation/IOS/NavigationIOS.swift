@@ -35,6 +35,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     var split: SplitIOS?
     weak var focusAcrossColumns: NodeView?
     var tabSplits: [UInt32: SplitIOS] = [:]
+    var hiddenDisclosures: Set<UInt32> = []
     /// The runner could not say whether the stack splits (`reshape`), and
     /// asks again on the main queue's next turn.
     var splitAskOwed = false
@@ -64,10 +65,16 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     var backActionPending = false
     private var mounting = false
     private(set) weak var container: NodeView?
-    private(set) var routeIDs: [UInt32] = []
+    private(set) var routeIDs: [UInt32] = [] {
+        didSet { routeIDSet = Set(routeIDs) }
+    }
+    private(set) var routeIDSet = Set<UInt32>()
     private(set) var controllers: [UInt32: RouteController] = [:]
     /// The removed routes UIKit still shows, whose views stay until it takes them away (`prepare`).
     let retiringRoutes = NSHashTable<RouteController>.weakObjects()
+    /// Each stack Exact wrote whose animated transition has not ended, by its navigation controller (`writeStack`).
+    var stackWrites: [ObjectIdentifier: (routes: [UIViewController], token: UInt64)] = [:]
+    var nextStackWriteToken: UInt64 = 0
     /// Each route owner's logical children (the root's, each tabpanel's),
     /// while UIKit containment holds the route views (LLP 1075.003 §3.7).
     var logicalChildren: [UInt32: [UInt32]] = [:]
@@ -97,6 +104,8 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     /// it leaves the tabs, even if the same container takes them again.
     private(set) var tabOwnerTerm = 0
     var tabsHatched = false, tabContainerAsked = false, routerTab = -1
+    /// Transient cold-launch `tabContainer` handoff, re-entrancy, and retirement state (`TabsIOS.swift`).
+    var tabHandoff = TabHandoffState()
     /// The router's tab's root route when a tap reselects it at that root,
     /// kept from `shouldSelect` to `didSelect` to scroll it to its top.
     weak var reselected: RouteController?
@@ -121,6 +130,8 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     var adoptedTablist: UInt32?
     weak var hiddenSidebarFooter: NodeView?
     #if os(iOS)
+    /// D15 sidebar properties Exact currently owns on `tabController?.sidebar` (`SplitControlsIOS.swift`).
+    var sidebarControls = SidebarControlsState()
     var sidebarFooterPane: MeasuredPaneView?
     weak var sidebarFooterHome: NodeView?
     /// The tab bar's accessory content while it holds the element the root
@@ -196,14 +207,15 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     /// whether the hatches are being replayed for a cold launch's objects.
     var stacks: [ObjectIdentifier: NavigationStack] = [:]
     var stackCount = 0
+    var preparePasses: [ObjectIdentifier: PreparePass] = [:]
+    var prepareSweeps: [ObjectIdentifier: PrepareSweepState] = [:]
     var covers: [UInt32: HostCover] = [:]
     #if os(iOS)
     /// The bars of the dialogs' sheets, by dialog (DialogBarIOS.swift).
     var dialogBars: [UInt32: DialogBar] = [:]
     #endif
-    /// The covers the kernel was last told (`deliverCovers`), each route's local insets (LLP 1123 D9), and
-    /// the clearance its scrollers' insets hold (D3, ClearanceIOS.swift).
-    var delivered: [UInt32: HostCover] = [:], localInsets = LocalInsetsReport(), clearance: [ObjectIdentifier: ClearanceInset] = [:]
+    /// The covers the kernel was last told (`deliverCovers`).
+    var delivered: [UInt32: HostCover] = [:]
     var deliveringCovers = false, deliverAgain = false
     /// The chain of corrections the reports not yet told are told in, nil with none (`countReport`)
     var untoldChain: CoversChain?
@@ -262,21 +274,22 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     var syncScheduled: Bool { resyncOwed || syncContinuation != nil || stackWriteRetry }
     /// The press whose commit a deferred sync still owes (PressHandoffIOS).
     private weak var pendingPress: PressHandoff?
-    /// A deferred projection, a removed owner or UIKit's disagreement with
-    /// the router still owes a sync, even for a batch that only fills list rows.
+    private var transitionUnsettled: Bool {
+        syncing || resyncOwed || tapping != nil || presenter.modalHost.inTransition
+            || routerStacks.contains(where: routesInFlight) || restDifference != nil
+    }
+    /// A deferred projection, removed owner, active transition, or post-transition stack mismatch still owes a sync.
     var syncOwed: Bool {
-        if heldSync != nil || pendingSync || modalWaiting || tabsHeld || stackWritesOwed || changing || holdsAgentTargets || windowless
-            || nativeMove == .ownerRemoved || !settled || splitAskOwed
+        heldSync != nil || pendingSync || modalWaiting || tabsHeld || stackWritesOwed || hasSelectedRouteInFlight
+            || holdsAgentTargets || windowless || nativeMove == .ownerRemoved || !settled || splitAskOwed
             || primaryNavigation?.transitionCoordinator != nil || split?.inTransition == true
-            || presentedNavigations.contains(where: { $0.transitionCoordinator != nil }) { return true }
-        if nativeMove == .transition {
-            guard !syncing, !resyncOwed, tapping == nil, !presenter.modalHost.inTransition,
-                  !routerStacks.contains(where: routesInFlight), restDifference == nil else { return true }
-            // UIKit finished the projected push or restored a cancelled pop.
-            // Check once per transition, not once per row fill.
-            nativeMove = .none
-        }
-        return false
+            || presentedNavigations.contains(where: { $0.transitionCoordinator != nil })
+            || (nativeMove == .transition && transitionUnsettled)
+    }
+    /// Clears `.transition` once UIKit rests with the stacks matching the projection, so later row fills skip `restDifference`.
+    func settleNativeMove() {
+        guard nativeMove == .transition, !syncOwed else { return }
+        nativeMove = .none
     }
     /// A removed owner needs restoration even when the remaining stacks
     /// agree. A transition can finish exactly what was already projected.
@@ -315,6 +328,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         #if os(iOS)
         if searchOwns(node, under: parent) { return true }
         #endif
+        if placeholderOwns(node, under: parent) { return true }
         return (parent === container || (parent !== container && logicalChildren[parent.id] != nil)) &&
             container?.props["navigationBack"] != nil &&
             node.props["navigationKey"] != nil && controllers[node.id]?.node === node
@@ -484,13 +498,14 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         }
         let nav = makeNavigation(first: first.first?.node)
         primaryNavigation = nav
-        prepareRoutes(first, in: nav)
-        nav.setViewControllers(first, animated: false)
+        let finalFirst = prepareRoutes(first, in: nav, replacesRoutes: true)
+        guard stacks[ObjectIdentifier(nav)] != nil else { return }
+        if !nav.stackRoutes.elementsEqual(finalFirst, by: ===) { nav.setViewControllers(finalFirst, animated: false) }
         watchPops(nav)
         parent.addChild(nav)
         let mount = ownerMount(p.root)
         nav.view.frame = ownerFrame(nav, in: mount)
-        nav.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        nav.view.autoresizingMask = []
         mount.addSubview(nav.view)
         nav.view.setPaintForeground(aboveAuthored: false)
         fitOwner()
@@ -655,7 +670,26 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         if let tabs = p.tabs {
             for (index, panel) in tabs.panels.enumerated() {
                 if let tab = tabStacks[panel.id] as? PendingTab, tab.children.isEmpty, !p.wanted[index].isEmpty {
-                    tab.install(makeTabStack(panel.id, base(p.wanted[index]), navigation: tab.navigation))
+                    let gen = tabHandoff.generation
+                    let made = makeTabStack(panel.id, base(p.wanted[index]), navigation: tab.navigation)
+                    guard tabHandoff.generation == gen, tabStacks[panel.id] === tab else {
+                        if let nav = made as? UINavigationController {
+                            release(nav)
+                        } else if let columns = tabSplits[panel.id], columns.controller === made {
+                            tabSplits.removeValue(forKey: panel.id)
+                            if split === columns { split = nil }
+                            if primaryNavigation === columns.list || primaryNavigation === columns.detail
+                                || (columns.inspector != nil && primaryNavigation === columns.inspector) {
+                                primaryNavigation = nil
+                            }
+                            releaseSplitColumns(columns)
+                        } else {
+                            (made as? PlainTab)?.show(nil)
+                        }
+                        syncNextTurn()
+                        return
+                    }
+                    tab.install(made)
                 }
             }
             let nextSplit = tabSplits[tabs.panels[p.at].id]
@@ -681,7 +715,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
                 return
             }
             split.setSearchOwner(first, children: searchChildIDs(of: first.node))
-            prepareRoutes([first], in: split.list)
+            prepareRoutes([first], in: split.list, replacesRoutes: true)
         }
         #endif
         let inspecting = inspectorRoute(parts, wanted)
@@ -787,16 +821,16 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
                 owners[index].view.layoutIfNeeded()
                 continue
             }
-            let stack = wantedStack
             // Write a stack with a transition UIKit runs there (or left there, off screen) once it is over; one that
             // holds the routes already is projected now
-            if let transition = nav.transitionCoordinator, !nav.stackRoutes.elementsEqual(stack, by: ===) {
+            if let transition = nav.transitionCoordinator, !nav.stackRoutes.elementsEqual(wantedStack, by: ===) {
                 held = true
                 runHeld(after: transition)
                 refreshScrollEdgesInTransition(in: nav.stackRoutes.compactMap { $0 as? RouteController })
                 continue
             }
-            prepareRoutes(stack, in: nav)
+            let stack = prepareRoutes(wantedStack, in: nav, replacesRoutes: true)
+            guard stacks[ObjectIdentifier(nav)] != nil else { continue }
             // Compare and write only the routes: under More, UIKit's list stays before them (`stackFront`)
             let routes = nav.stackRoutes
             if !routes.elementsEqual(stack, by: ===) {
@@ -854,9 +888,10 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
             let nav = makeNavigation(first: route)
             nav.view.frame = root.bounds
             presentedNavigations.append(nav)
-            prepareRoutes(Array(wanted[part]), in: nav)
-            nav.setViewControllers(Array(wanted[part]), animated: false)
-            presenter.pressShows(wanted[part].last?.node) // a route pushed in the sheet as it opens
+            let partRoutes = prepareRoutes(Array(wanted[part]), in: nav, replacesRoutes: true)
+            guard stacks[ObjectIdentifier(nav)] != nil else { presentedNavigations.removeAll { $0 === nav }; return }
+            if !nav.stackRoutes.elementsEqual(partRoutes, by: ===) { nav.setViewControllers(partRoutes, animated: false) }
+            presenter.pressShows(partRoutes.last?.node) // a route pushed in the sheet as it opens
             watchPops(nav)
             layoutNavigation(nav)
             let preceding = part.lowerBound > 0 ? wanted[part.lowerBound - 1].node : nil
@@ -864,7 +899,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
                                               preceding: preceding, owner: owner) else {
                 retireNavigation(nav, preserving: false)
                 nav.setViewControllers([], animated: false)
-                for controller in wanted[part] { controller.held = false }
+                for controller in partRoutes { controller.held = false }
                 waitForOwner()
                 return
             }
@@ -874,8 +909,8 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         // which no presentation resizes (LLP 1123 D1)
         let left = leaveToTabsChange { $0.layout = true }
         if !left { layOutOwner() }
-        for (id, c) in controllers where !routeIDs.contains(id) { end(c) }
-        controllers = controllers.filter { routeIDs.contains($0.key) }
+        for (id, c) in controllers where !routeIDSet.contains(id) { end(c) }
+        controllers = controllers.filter { routeIDSet.contains($0.key) }
         presenter.modalHost.updatePermissions()
         if p.tabs != nil { replayTabs() }
         // Before the covers, run the edge passes owed (a route hatch's selection may owe some), unless a transition holds them
@@ -900,8 +935,11 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     /// A route's controller leaves for good: its header paints again and the
     /// route hatch hears `routeEnded` (LLP 1075.003 §3.2).
     private func end(_ c: RouteController) {
+        c.ended = true
+        c.inFlightProject = nil
         c.releasePage()
         #if os(iOS)
+        c.clearTrackedHostedBarEdges()
         projectBottomToolbar(c, in: nil)
         barHosted.show([], in: c)
         barHosted.ended(c)
@@ -1081,9 +1119,10 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     /// More's pop to its list. A transition on a stack off screen does not
     /// count: a tab tapped in the turn of its pop leaves the coordinator
     /// there until the tab shows again (LLP 1075.003 §9.16), and a write to
-    /// that stack waits for it (`writable`).
+    /// that stack waits for it (`writable`). Each read asks UIKit for transition coordinators, which it finds by
+    /// searching a controller's ancestors: test `changing` after cheaper terms.
     var changing: Bool {
-        navigation.map { $0.viewIfLoaded?.window != nil && pushOrPop(on: $0) != nil } ?? false || routesInFlight(selectedStack)
+        navigation.map { $0.viewIfLoaded?.window != nil && pushOrPop(on: $0) != nil } ?? false || hasSelectedRouteInFlight
             || split.map { $0.inTransition && $0.controller.viewIfLoaded?.window != nil } ?? false
     }
     /// More's own push or pop on screen, of a plain tab it shows (`PlainTab`), which `changing` does not read: More's
@@ -1101,7 +1140,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     /// A push or pop, or any stack's controller transition, including a sheet presentation.
     var transitioning: Bool {
         // A rotation's or resize's coordinator moves no controller: not one.
-        changing || ([primaryNavigation, split?.detail].compactMap { $0 } + presentedNavigations).contains { $0.transitionCoordinator?.viewController(forKey: .from) != nil }
+        changing || ((split?.columnNavigations ?? [primaryNavigation].compactMap { $0 }) + presentedNavigations).contains { $0.transitionCoordinator?.viewController(forKey: .from) != nil }
     }
     /// For `state.navigation` (LLP 1035.002 D2): the route the root names,
     /// UIKit's stack by key, and the transition's phase — observations.
@@ -1128,8 +1167,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         return ["route": root?.props["navigationKey"] ?? NSNull(), "stack": stack, "transition": transition,
                 "nativeBack": nativeBack ?? NSNull(), "barHeight": InspectionValue.r2((bar?.nav ?? navigation)?.navigationBar.bounds.height ?? 0),
                 "contentScroller": top.flatMap { contentScroller(of: $0).map { Int($0.id) } } ?? NSNull(),
-                "collapseScroller": top?.collapseScroll.map { Int($0.id) } ?? NSNull(),
-                "arrangedScrollers": top.map { arrangementScrollers(in: $0, top: true).map { Int($0.id) } } ?? []]
+                "collapseScroller": top?.collapseScroll.map { Int($0.id) } ?? NSNull()]
     }
 
     /// Whether a route or a logical ancestor of it (`eventParent`) is
@@ -1137,34 +1175,6 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     func logicallyHidden(_ route: NodeView) -> Bool {
         presenter.logicalAncestry(of: route).prefix { $0 !== presenter.root }
             .contains { ($0 as? NodeView)?.style["display"]?.string == "none" }
-    }
-
-    /// The key of the route a view is mounted under, for `layout <node>`
-    /// (LLP 1035.002 D1) — an observation of UIKit's containment.
-    func routeKey(containing view: UIView, layout: Bool = false) -> String? {
-        #if os(iOS)
-        if let results = pairedSearch?.results, let root = results.root, view.isDescendant(of: root) || view === root {
-            return results.owner?.key
-        }
-        #endif
-        return ViewPresentation.controllers(for: view, layout: layout).compactMap { ($0 as? RouteController)?.key }.first
-    }
-
-    func isInactiveRoute(containing view: UIView, layout: Bool = false) -> Bool {
-        if searchCovers(view) { return true }
-        guard let selected = selectedKey,
-              let key = routeKey(containing: view, layout: layout) else { return false }
-        // A split's list beside its detail is live; the detail under the list
-        // over it, and the columns under a sheet, show and are not (LLP 1127 D5)
-        #if os(iOS)
-        if let split, split.paired, key == split.searchOwner?.key { return !split.searchState.primaryExposed }
-        #endif
-        // The detail UIKit keeps behind the folded list is out of sight (LLP 1127 D12)
-        if self.split?.kept.contains(where: { $0.key == key }) == true { return true }
-        let split = splitShown
-        if split.beside.contains(where: { $0.key == key }) { return false }
-        if split.under.contains(where: { $0.key == key }) { return true }
-        return key != selected
     }
 
     /// Where each pop recognizer's first touch went down, in its view. A
@@ -1412,25 +1422,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         }
         for route in poppedByUIKit() where pops(route, on: navigationController) { route.held = false }
         lastTransition = "completed"
-        if let to = NavigationRules.beneathPoppedTop(selected: selected, inspecting: poppingInspectorKey, shownKeys: shownKeys) {
-            goBack(from: selected, to: to)
-        } else {
-            goBack()
-        }
-    }
-
-    /// A stack Exact retired: its delegate slot leaves Exact, and its handle
-    /// goes.
-    func retireStack(_ nav: UINavigationController) {
-        let id = ObjectIdentifier(nav)
-        stackWriteRefusals.removeValue(forKey: id)
-        exhaustedStackWrites.removeValue(forKey: id)
-        unwatchPops(nav)
-        guard let stack = stacks.removeValue(forKey: id) else { return }
-        stack.proxy.host = nil
-        stack.proxy.retire()
-        guard stack.hatched else { return }
-        _ = presenter.session?.natives.navigationHatch(nav, built: false, showsBar: stack.showsBar, label: stack.label)
+        goBackFromTop(inspecting: poppingInspectorKey, holdOnRefusal: true)
     }
 
     func reset(clearFocus: Bool = true) {
@@ -1451,6 +1443,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         tabAccessoryNoted = []
         #endif
         retireSplit()
+        releaseHiddenDisclosures()
         heardSplit = nil
         if let primaryNavigation { retireStack(primaryNavigation) }
         // An open dialog's header its sheet's bar stands for stays covered (DialogBarIOS.swift), and a pane a native
@@ -1460,10 +1453,10 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         #else
         let kept: [UInt32: HostCover] = [:]
         #endif
-        if covers != kept || delivered != kept || !localInsets.wanted.isEmpty {
-            // Clearing the covers or local insets changes them as a report does, and is answered as one
-            if covers != kept || !localInsets.wanted.isEmpty { countReport() }
-            covers = kept; localInsets.wanted = [:]
+        if covers != kept || delivered != kept {
+            // Clearing the covers changes them as a report does, and is answered as one
+            if covers != kept { countReport() }
+            covers = kept
             presenter.afterBatch { [weak self, weak presenter = presenterRef] in
                 guard let self, presenter != nil else { return }
                 deliverCovers()
@@ -1485,8 +1478,11 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         modalWaiting = false
         pendingPress?.pending = false; pendingPress?.settle(); pendingPress = nil
         lastTransition = "idle"; reselected = nil; tabsHeld = false
+        stackWrites.removeAll()
         stackWriteRefusals.removeAll()
         exhaustedStackWrites.removeAll()
+        prepareSweeps.removeAll()
+        preparePasses.removeAll()
         if clearFocus { presenter.cancelPendingFocus() }
         #if os(iOS)
         scrollsToTopSelection?.scrollsToTop = false

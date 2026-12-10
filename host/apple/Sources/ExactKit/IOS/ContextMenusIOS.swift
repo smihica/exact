@@ -29,14 +29,14 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
     private var recognizers: [ObjectIdentifier: Set<ObjectIdentifier>] = [:]
     /// Views parked with an interaction kept on them (`parked`).
     private var parkedViews = NSHashTable<UIView>.weakObjects()
-    /// The preview's controller: its view holds the lifted row.
-    final class PreviewController: UIViewController {
-        override func loadView() { view = UIView() }
-    }
+    /// Parked views lent to a node since the last sync (`taken`), which keeps or removes their interaction.
+    private var takenParked: [NodeView] = []
+    /// Live views handed to UIKit in a targeted preview or its target container.
+    var previewedViews = NSHashTable<UIView>.weakObjects()
     /// One presentation, from its configuration to the end of its dismissal.
     final class Open {
-        weak var source: NodeView?
-        weak var popover: NodeView?
+        @NodeRef var source: NodeView? = nil
+        @NodeRef var popover: NodeView? = nil
         /// A title's avatar as its highlight lifted it, which its dismissal returns to, decided at the first ask: none
         /// there then lifts the whole title throughout
         var titleLift: (view: UIView, outline: UIBezierPath)??
@@ -70,13 +70,13 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         /// belongs in (its popover's, or another's a children op moved it
         /// to), its index there and its frame there (`home`, the last frame
         /// op's); whether a children op has dropped it.
-        weak var preview: NodeView?
+        @NodeRef var preview: NodeView? = nil
         /// The view a long press in a sheet fell on, when the menu is a
         /// logical ancestor's behind the sheet: its preview lifts that.
         weak var touched: UIView?
         /// The node `touched` lay in as the press found it
         var touchedNode: PressedNode?
-        weak var homePopover: NodeView?
+        @NodeRef var homePopover: NodeView? = nil
         weak var container: UIView?
         var inPopover = true
         var index = 0
@@ -93,15 +93,12 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         var committed = false, navigated = false
         /// Whether UIKit shows the menu: from its display until it starts to close.
         var shown = false
-        /// The source's incarnation when pressed: the node pool lends its view on.
-        let incarnation: UInt64
         init(source: NodeView, popover: NodeView?, name: String, point: CGPoint, inlineID: UInt32? = nil, linkURL: URL? = nil) {
             self.source = source; self.popover = popover; self.name = name; self.point = point; self.inlineID = inlineID; self.linkURL = linkURL
-            incarnation = source.incarnation
         }
     }
     private(set) var open: Open?
-    var needsBatchSync: Bool { open != nil || parkedViews.anyObject != nil || projected.values.contains { $0.view == nil } }
+    var needsBatchSync: Bool { open != nil || !takenParked.isEmpty || projected.values.contains { $0.view == nil } }
     /// The menu that set focus aside, until dismissal finishes or its interaction comes off
     private var focusOwner: (configuration: NSObject, interaction: UIInteraction)?
     /// Each presentation's lift, by its configuration, until the presentation ends (`willEndFor`): an authored close
@@ -155,7 +152,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
 
     private func live(_ node: NodeView) -> Bool { presenter?.views[node.id] === node }
     private func popover(named name: String) -> NodeView? {
-        presenter?.carrying("popover").first { $0.props["id"] == name }
+        presenter?.element(named: name).flatMap { $0.props["popover"] != nil ? $0 : nil }
     }
     private func ours(_ view: UIView) -> [UIContextMenuInteraction] {
         view.interactions.compactMap { $0 as? UIContextMenuInteraction }.filter { $0.delegate === self }
@@ -211,7 +208,10 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
                 authored[ObjectIdentifier(view)] = answer
                 return answer
             }
-            for v in presenter.textViews.values where v.hasInlineContextPopover || (v.hasInlineLink && !authoredMenu(at: v)) { wanted[v.id] = v }
+            for id in presenter.inlineMenuTexts {
+                guard let v = presenter.textViews[id] else { continue }
+                if v.hasInlineContextPopover || (v.hasInlineLink && !authoredMenu(at: v)) { wanted[id] = v }
+            }
             for v in presenter.carrying("contextPopover") where v.props["contextPopover"]?.isEmpty == false { wanted[v.id] = v }
             for id in presenter.chrome.ids("href") where wanted[id] == nil {
                 if let v = presenter.views[id], v.props["href"].map(NodeView.hasLinkMenu) == true, !authoredMenu(at: v) { wanted[id] = v }
@@ -221,7 +221,9 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
             if let view = interaction.view as? (UIView & GroupedMenuSurface) { syncProjected(view) }
             else { projected[key] = nil; detach(interaction) }
         }
-        syncMounts(presenter, sources: Array(wanted.values))
+        if !presenter.modals.mounted.isEmpty || !presenter.navigation.relayMounts.isEmpty || !mountInteractions.isEmpty {
+            syncMounts(presenter, sources: Array(wanted.values))
+        }
         for (id, interaction) in interactions where wanted[id] == nil || interaction.view !== wanted[id] {
             // A commit in flight keeps its interaction until it completes.
             if let owner = open, owner.committed, owner.interaction === interaction { continue }
@@ -236,15 +238,9 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
             view?.contextRecognizer?.isEnabled = true
             interactions[id] = nil
         }
-        // A parked view lent to a new node keeps its interaction if the node
-        // names a popover too, else it comes off.
-        for case let v as NodeView in parkedViews.allObjects where presenter.views[v.id] === v {
-            // Taken (live again under its new node's id), or never parked.
-            parkedViews.remove(v)
-            guard !wanted.values.contains(where: { $0 === v }) else { continue }
-            ours(v).forEach(detach)
-            v.contextRecognizer?.isEnabled = true
-        }
+        // A parked view lent to a new node keeps its interaction if the node names a popover too, else it comes off.
+        for v in takenParked where presenter.views[v.id] === v && wanted[v.id] !== v { ours(v).forEach(detach); v.contextRecognizer?.isEnabled = true }
+        takenParked.removeAll(keepingCapacity: true)
         for (id, v) in wanted {
             if interactions[id] == nil, let kept = ours(v).first, recognizers[ObjectIdentifier(kept)] != nil {
                 // Lent from a parked row: the same interaction, now the new node's.
@@ -253,7 +249,8 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
             if interactions[id] == nil {
                 // Anything else of ours on the view goes first.
                 ours(v).forEach(detach)
-                let interaction = UIContextMenuInteraction(delegate: self)
+                let interaction = NodeMenuInteraction(delegate: self)
+                interaction.kept = menus?.kept
                 let before = companions(of: v)
                 v.addInteraction(interaction)
                 interactions[id] = interaction
@@ -293,6 +290,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
     /// the view out of the node pool for good.
     private func detach(_ interaction: UIContextMenuInteraction) {
         let added = recognizers.removeValue(forKey: ObjectIdentifier(interaction)) ?? []
+        (interaction as? NodeMenuInteraction)?.kept = nil // The host already accounts for this removal.
         if let view = interaction.view {
             view.removeInteraction(interaction)
             for other in view.interactions where added.contains(ObjectIdentifier(other)) { view.removeInteraction(other) }
@@ -303,23 +301,19 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
     private func companions(of view: UIView) -> Set<ObjectIdentifier> {
         Set((view.gestureRecognizers ?? []).map(ObjectIdentifier.init) + view.interactions.map(ObjectIdentifier.init))
     }
-    /// `view` parks in the node pool (NodePoolIOS): its interaction stays on
-    /// it, no longer any node's (the delegate reads the node from the view,
-    /// and a parked view is hidden, so no menu opens from it). The next sync
-    /// gives it to the node the view is lent to if that one names a popover,
-    /// else takes it off and turns the long press back on. Removing and
-    /// adding it would cost what pooling saves: UIKit adds eight recognizers
-    /// and two interactions with it.
+    /// `view` parks in the node pool (NodePoolIOS) with its interaction, no node's: the delegate reads the node from the
+    /// view, and a parked view is hidden, so no menu opens from it. The sync after it is lent (`taken`) keeps it for a
+    /// node naming a popover, else takes it off. Removing and adding it would cost what pooling saves: UIKit adds eight
+    /// recognizers and two interactions with it.
     func parked(_ view: NodeView) {
-        interactions = interactions.filter { $0.value.view !== view }
+        if interactions[view.id]?.view === view { interactions.removeValue(forKey: view.id) }
+        else if !ours(view).isEmpty { interactions = interactions.filter { $0.value.view !== view } }
         if !ours(view).isEmpty { parkedViews.add(view) }
     }
-    /// A parked view leaves the pool for good (evicted, its list gone, memory
-    /// pressure): its interaction and what UIKit added with it go too.
-    func dropped(_ view: NodeView) {
-        parkedViews.remove(view)
-        ours(view).forEach(detach)
-    }
+    /// A parked view lent to a node (`NodePool.rebound`)
+    func taken(_ view: NodeView) { if parkedViews.contains(view) { parkedViews.remove(view); takenParked.append(view) } }
+    /// A parked view leaves the pool for good (evicted, its list gone, memory pressure): its interaction goes too.
+    func dropped(_ view: NodeView) { parkedViews.remove(view); ours(view).forEach(detach) }
     /// The lifted row at the controller's origin.
     private func place(_ owner: Open) {
         guard let preview = owner.preview, let controller = owner.controller, preview.superview === controller.view else { return }
@@ -478,7 +472,6 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         return configuration
     }
 
-
     /// UIKit's public programmatic menu API. It presents the same authored
     /// actions as a long press, without lifting a preview for keyboard input.
     func showKeyboard(_ source: NodeView, at point: CGPoint) -> Bool {
@@ -537,7 +530,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         guard open === owner, let menus, let pop = current(owner) else { return nil }
         // A row's popover opens from the pressed node (LLP 1021); the keyboard's edit menu, with no interaction, keeps no row open.
         let items = menus.items(of: pop, opener: owner.source, keeping: owner.interaction != nil)
-        return items.isEmpty ? nil : UIMenu(title: pop.props["accessibilityLabel"] ?? "", identifier: MenuHost.menuIdentifier, children: items)
+        return items.isEmpty ? nil : UIMenu(title: pop.menuTitle ?? "", identifier: MenuHost.menuIdentifier, children: items)
     }
     /// The interaction showing the long-press menu of `pop` from `source`, while its source still names it (`current`).
     func keptInteraction(showing pop: NodeView, from source: NodeView) -> UIContextMenuInteraction? {
@@ -555,13 +548,15 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         if owner.preview != nil, let controller = owner.controller { return controller }
         // A title that lifts its avatar has no preview row (`liftsAvatar`)
         guard let pop = current(owner), !(owner.fromTitle && liftsAvatar(owner)) else { return nil }
+        let popRef = NodeRef(wrappedValue: pop)
         // Laid out first: a closed popover has no box (`MenuHost.layOut`).
         menus?.layOut(pop)
+        guard open === owner, owner.preview == nil, popRef.wrappedValue === pop, current(owner) === pop else { return nil }
         let rows = pop.container.subviews.compactMap { $0 as? NodeView }.filter { $0.props["contextPreview"] == "true" }
         guard rows.count <= 1 else { log("context menu \(owner.name) refused a preview: \(rows.count) contextPreview rows; at most one"); return nil }
         guard let row = rows.first, !row.isHidden, !row.cssVisibilityHidden, row.bounds.width > 0, row.bounds.height > 0
         else { return owner.rowPicture.map(Self.preview(showing:)) }
-        let controller = PreviewController()
+        let controller = PreviewController(presenter: presenter)
         owner.homePopover = pop
         owner.container = pop.container; owner.inPopover = true
         owner.index = pop.container.subviews.firstIndex(of: row) ?? 0
@@ -574,16 +569,24 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         return controller
     }
 
+    private func endToggle(_ owner: Open) {
+        guard owner.toggled else { return }
+        owner.toggled = false
+        if let pop = owner.popover { presenter?.popoverEvents.changed(pop, open: false) }
+    }
+
     /// The lifted row back in its popover, hidden with it, and a run's picture
     /// off the screen: UIKit leaves it in the window once it has returned it
     /// (filmed and logged, iOS 27.1).
-    private func restore(_ owner: Open) {
+    private func restore(_ owner: Open, ended: Bool = false) {
+        if !ended { protectAbandoned(owner) }
+        menus?.kept.syncOwed = true
         menus?.coverClosed()
-        owner.hiddenInk?.mask = nil
+        if let coverage = owner.hiddenInk as? CoverageLayer { coverage.clearExternalMask() } else { owner.hiddenInk?.mask = nil }
         owner.hiddenInk = nil
         owner.runPreview?.view.removeFromSuperview()
         owner.runPreview = nil
-        if let pop = owner.popover, owner.toggled { owner.toggled = false; presenter?.popoverEvents.changed(pop, open: false) }
+        endToggle(owner)
         if let configuration = owner.keyboardConfiguration {
             keyboardInteraction.view?.removeInteraction(keyboardInteraction)
             restoreFocus(for: configuration)
@@ -732,12 +735,14 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
     /// showed beside their picture as the picture grew (filmed, iOS 27.1).
     private func hideRun(_ owner: Open, _ lines: RunLines) {
         // A placed canvas child's ink is not what the screen shows: its surface's copy is.
-        guard owner.hiddenInk == nil, owner.source?.placedAncestor == nil, let ink = owner.source?.textRasterLayer, ink.mask == nil else { return }
+        guard owner.hiddenInk == nil, owner.source?.placedAncestor == nil, let ink = owner.source?.textRasterLayer,
+              (ink as? CoverageLayer).map({ !$0.hasExternalMask }) ?? (ink.mask == nil) else { return }
         let path = UIBezierPath(rect: ink.bounds)
         for box in lines.boxes { path.append(UIBezierPath(rect: lines.container.layer.convert(box, to: ink))) }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        ink.mask = ClipPath.mask(path.cgPath, .evenOdd)
+        let cut = ClipPath.mask(path.cgPath, .evenOdd)
+        if let coverage = ink as? CoverageLayer { if let cut { coverage.installExternalMask(cut) } } else { ink.mask = cut }
         CATransaction.commit()
         owner.hiddenInk = ink
     }
@@ -957,7 +962,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
               let ink = source.textRasterLayer, ink.superlayer != nil, ink.textCast == nil,
               ink.shadowOpacity == 0, ink.sublayers?.isEmpty ?? true,
               ink.filters == nil, ink.compositingFilter == nil, ink.contentsRect == CGRect(x: 0, y: 0, width: 1, height: 1), !ink.bounds.isEmpty else { return nil }
-        guard (ink.delegate as? CoverageImageView)?.coverage != nil || ink.contents != nil,
+        guard (ink as? CoverageLayer)?.coverage != nil || ink.contents != nil,
               !transitioning(ink) else { return nil }
         // Upright: the ink's axes land on the container's
         let o = ink.convert(CGPoint.zero, to: space), x = ink.convert(CGPoint(x: 1, y: 0), to: space), y = ink.convert(CGPoint(x: 0, y: 1), to: space)
@@ -969,7 +974,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         words.frame = runArea.offsetBy(dx: -area.minX, dy: -area.minY)
         words.opacity = Self.shownOpacity(of: ink, in: space)
         let pixels: Any?
-        if let coverage = (ink.delegate as? CoverageImageView)?.coverage { pixels = coverage.painted() }
+        if let coverage = (ink as? CoverageLayer)?.coverage { pixels = coverage.painted() }
         else { pixels = ink.contents }
         guard let pixels else { return nil }
         let face = CALayer()
@@ -1251,7 +1256,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
     /// one: on macOS, a committed copy sharing one left the view blank
     /// (`PaintCapture.swift`, `PressLookMac.swift`).
     private static func shareable(_ layer: CALayer) -> Bool {
-        (layer.delegate is CoverageImageView || isBitmap(layer.contents)) && (layer.mask.map(bitmapsOnly) ?? true)
+        (layer is CoverageLayer || isBitmap(layer.contents)) && (layer.mask.map(bitmapsOnly) ?? true)
     }
 
     /// Whether `layer`, its mask and all they hold have no contents but bitmaps
@@ -1262,7 +1267,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
     /// A numeral roll shows two sets of digits. A layer copy holds only the
     /// current ink or cast.
     private static func transitioning(_ layer: CALayer) -> Bool {
-        (layer is InkLayer || layer is TextCastLayer || layer.delegate is CoverageImageView) &&
+        (layer is InkLayer || layer is TextCastLayer) &&
             (layer.animationKeys() ?? []).contains { layer.animation(forKey: $0) is CATransition }
     }
 
@@ -1311,31 +1316,31 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
     private static func paintsBeyondItsFill(_ layer: CALayer) -> Bool {
         if layer.borderWidth > 0 || layer.shadowOpacity > 0 || layer.mask != nil { return true }
         if let node = layer.delegate as? NodeView {
-            return node.isParagraph || node.boxDrawn || node.kind == "image" || node.kind == "canvas" || node.symbolView != nil || node.style["background_image"] != nil
+            return node.isParagraph || node.boxDrawn || node.kind == "image" || node.kind == "canvas" || node.hasSymbol || node.style["background_image"] != nil
         }
-        return layer.contents != nil || layer.delegate is CoverageImageView || layer is CAShapeLayer || layer is CATextLayer || layer is CAGradientLayer || layer is CAReplicatorLayer || layer is CAEmitterLayer
+        return layer.contents != nil || layer is CoverageLayer || layer is CAShapeLayer || layer is CATextLayer || layer is CAGradientLayer || layer is CAReplicatorLayer || layer is CAEmitterLayer
     }
 
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configuration: UIContextMenuConfiguration, highlightPreviewForItemWithIdentifier identifier: NSCopying) -> UITargetedPreview? {
-        targeted(configuration)
+        notePreview(targeted(configuration), interaction: interaction)
     }
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configuration: UIContextMenuConfiguration, dismissalPreviewForItemWithIdentifier identifier: NSCopying) -> UITargetedPreview? {
         // After a commit that navigated, the source is under the new screen.
-        if let owner = open, owner.configuration === configuration, owner.navigated { return nil }
-        return targeted(configuration) ?? returning(configuration)
+        if let owner = open, owner.configuration === configuration, owner.navigated { return notePreview(nil, interaction: interaction) }
+        return notePreview(targeted(configuration) ?? returning(configuration), interaction: interaction)
     }
 
     /// The preview tapped: its row's press, as a tap on it would be.
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willPerformPreviewActionForMenuWith configuration: UIContextMenuConfiguration, animator: UIContextMenuInteractionCommitAnimating) {
         animator.preferredCommitStyle = .dismiss
         // A link's preview is the link: tapping it opens the link, once it is back in place.
-        if let owner = open, owner.isLink {
+        if let owner = open, owner.configuration === configuration, owner.isLink {
             animator.addCompletion { [weak self, owner] in self?.follow(owner) }
             return
         }
         // The row still a row of the popover its source names, pressable and
         // enabled where it is authored (it is not in that tree while lifted).
-        guard let owner = open, let presenter, let row = owner.preview, live(row), row.handlers.contains("press"),
+        guard let owner = open, owner.configuration === configuration, let presenter, let row = owner.preview, live(row), row.handlers.contains("press"),
               let pop = owner.homePopover, live(pop), current(owner) === pop, !owner.dropped,
               owner.inPopover,
               let source = owner.source, committable(row, in: pop, from: source, inBar: owner.fromTitle) else { return }
@@ -1399,8 +1404,9 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         if let lift = lift(for: configuration) { lift.displayed = true; lift.stage.held = true }
         focusOwner = (configuration, interaction)
         menus?.focus.setAside()
-        if let owner = open, owner.configuration === configuration { owner.shown = true }
-        if let owner = open, let pop = owner.popover { owner.toggled = true; presenter?.popoverEvents.changed(pop, open: true) }
+        if let owner = open, owner.configuration === configuration {
+            owner.shown = true; if let pop = owner.popover { owner.toggled = true; presenter?.popoverEvents.changed(pop, open: true) }
+        }
     }
 
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration, animator: UIContextMenuInteractionAnimating?) {
@@ -1419,7 +1425,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         if let animator { animator.addCompletion(focus) } else { focus() }
         guard let owner = open, owner.configuration === configuration else { return }
         owner.shown = false
-        if let pop = owner.popover, owner.toggled { owner.toggled = false; presenter?.popoverEvents.changed(pop, open: false) }
+        endToggle(owner)
         // A run's picture lands without its padding, which would otherwise show
         // until the completion, about a second after the menu starts closing
         // (filmed and logged), covering the text beside the run or what has
@@ -1427,7 +1433,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         if let picture = owner.runPreview?.view as? RunPicture { animator?.addAnimations { picture.fadePadding() } }
         let finish = { [weak self, weak owner] in
             guard let self, let owner, self.open === owner else { return }
-            self.restore(owner)
+            self.restore(owner, ended: true)
             self.open = nil
             self.sync()
         }
@@ -1466,9 +1472,10 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
         // Parked views are no node's and out of the map: theirs come off too,
         // with what UIKit added beside them, before the records go.
         for case let view as NodeView in parkedViews.allObjects { ours(view).forEach(detach) }
-        parkedViews.removeAllObjects()
+        parkedViews.removeAllObjects(); takenParked.removeAll()
+        previewedViews.removeAllObjects()
         recognizers.removeAll()
-        if let owner = open { restore(owner); open = nil }
+        if let owner = open { restore(owner, ended: true); open = nil }
     }
 
     /// `state.navigation.popover` while the menu is up.
@@ -1485,13 +1492,8 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
     /// Whether UIKit shows a menu from `node`'s view (its own, or an inline
     /// run's or a link's inside it), opened for this incarnation of it.
     func shows(_ node: NodeView) -> Bool {
-        guard let owner = open, owner.shown, owner.source === node, owner.incarnation == node.incarnation else { return false }
+        guard let owner = open, owner.shown, owner.source === node else { return false }
         return owner.interaction?.view === node
     }
-}
-
-extension MenuHost {
-    /// Whether UIKit shows a context menu from `node`'s view now (LLP 1094.000 D4).
-    package func showsContextMenu(of node: NodeView) -> Bool { context.shows(node) }
 }
 #endif

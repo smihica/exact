@@ -16,6 +16,7 @@ import { webCompiler } from './module.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { drivable } from '../../scripts/coverage.mjs';
 import { warmRustRenderer } from './rendered-pages.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../..');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.ttf': 'font/ttf', '.wasm': 'application/wasm' };
@@ -171,14 +172,16 @@ test('a page with no declared fonts loads none', async () => {
 // after the page has loaded (`activate=idle`). The faces are in neither sheet (build.mjs `faces`): a face the plan's
 // sheet declared would be a new one at the swap, and Chromium would ask for its file again. Text painted in the font
 // would then fall back where a host revalidates the file or sends it uncached, and text painted in the fallback, its
-// file late, would turn to the font where the file is cached.
+// file late, would turn to the font where the file is cached. Two of the column's paddings keep comments whose
+// braces open and close no rule, one of which reads as a face's rule: the build takes only the sheet's `@font-face`
+// rules for faces, and the plan's sheet holds the column's rule, the third padding with it.
 const SWAPPED = [
   'font "Inter" = "assets/InterVariable.ttf"',
   'routes nav',
   '  home "/" render=build activate=idle',
   'component App',
   '  view',
-  '    column font-family="Inter"',
+  '    column font-family="Inter" padding-top="8px" padding-left="env(safe-area-inset-left, 8px /* @font-face{ */)" padding-right="env(safe-area-inset-right, 8px /* }}@font-face{} */)"',
   '      text "Find a name" role="heading" aria-level=1',
   '      text "below" testId="below"',
   '',
@@ -205,10 +208,10 @@ for (const how of ['js', 'rust']) test(`the sheet swap of a page ${how === 'js' 
       const browser = await suiteBrowser(engine);
       try {
         // `late`: the font's file comes only once the page has painted, so its text is the fallback's for this view.
-        // Chromium alone: WebKit paints no frame while the file is on its way, and uses a late face once any sheet
-        // is linked or removed, whichever sheet declares it.
+        // In WebKit, holding the file past the optional block period sets the plan face's status to `error` (rAF waits
+        // on the held load there, so poll on a timer); boot deletes errored face rules and holds their slots with
+        // failed buffer-backed `FontFace` stubs before swapping sheets (#3657).
         for (const [policy, late] of [['public, max-age=0, must-revalidate', false], ['no-store', false], ['public, max-age=31536000, immutable', true]]) {
-          if (late && engine !== 'chromium') continue;
           let release;
           cache = policy; asked = []; held = late ? new Promise(r => { release = r; }) : null;
           const page = await browser.newPage();
@@ -221,25 +224,41 @@ for (const how of ['js', 'rust']) test(`the sheet swap of a page ${how === 'js' 
               return { width, left, top, below: document.querySelector('[data-testid="below"]').getBoundingClientRect().top };
             };
             addEventListener('load', () => { globalThis.__loaded = { ...__laid(), sheet: !!document.querySelector('style[data-exact-page]') }; });
+            // Whether every face the page declares had loaded by the first frame that holds the heading.
+            requestAnimationFrame(function first() {
+              if (document.querySelector('h1')) globalThis.__faced = [...document.fonts].every(face => face.status === 'loaded');
+              else requestAnimationFrame(first);
+            });
           });
           const frames = () => page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
           const loading = page.goto(server.url.href);
-          if (late) { await page.waitForSelector('h1'); await frames(); release(); }
+          if (late) {
+            await page.waitForSelector('h1');
+            if (engine === 'webkit') await page.waitForFunction(() => [...document.fonts].some(f => /^"?ExactPlanStack\d+"?$/.test(f.family) && f.status === 'error'), null, { polling: 50 });
+            else await frames();
+            release();
+          }
           await loading;
           await page.waitForFunction(() => globalThis.exact?.views); // the first render stands, after the swap
           await frames();
-          const { loaded, after, sheet } = await page.evaluate(() => ({ loaded: __loaded, after: __laid(), sheet: !!document.querySelector('style[data-exact-page]') }));
+          const { loaded, after, sheet, faced, padding } = await page.evaluate(() => ({ loaded: __loaded, after: __laid(), sheet: !!document.querySelector('style[data-exact-page]'), faced: __faced,
+            padding: getComputedStyle(document.querySelector('h1').parentElement).paddingTop }));
           // The page's sheet stood at the load and is gone: the swap fell between the two readings.
-          expect({ engine, policy, loaded: loaded.sheet, after: sheet, asked }).toEqual({ engine, policy, loaded: true, after: false, asked: [200] });
+          expect({ engine, policy, loaded: loaded.sheet, after: sheet, asked, padding }).toEqual({ engine, policy, loaded: true, after: false, asked: [200], padding: '8px' });
           delete loaded.sheet;
           expect({ engine, policy, ...after }).toEqual({ engine, policy, ...loaded });
-          // A late file left the fallback painted: the heading is not as wide as in a face the test loads itself.
-          if (late) expect(Math.abs(loaded.width - await page.evaluate(async () => {
+          // The heading is as wide as in a face the test loads itself where the file came at once, and not where a
+          // late file left the fallback painted: a page that kept the preload and lost its faces would paint the
+          // fallback in every case. A file that came at once and still after the heading's first frame, as on a busy
+          // machine, may leave the fallback too (`font-display: optional`), so that page view says nothing.
+          if (!late && !faced) { await page.close(); continue; }
+          const inFont = Math.abs(loaded.width - await page.evaluate(async () => {
             const heading = document.querySelector('h1'), style = getComputedStyle(heading), ctx = document.createElement('canvas').getContext('2d');
             document.fonts.add(await new FontFace('probe', `url(${document.querySelector('link[as="font"]').href})`, { weight: '100 900' }).load());
             ctx.font = `${style.fontWeight} ${style.fontSize} probe`;
             return ctx.measureText(heading.textContent).width;
-          }))).toBeGreaterThan(2);
+          })) <= 2;
+          expect({ engine, policy, inFont }).toEqual({ engine, policy, inFont: !late });
           await page.close();
         }
       } finally { await browser.close(); }
@@ -317,6 +336,36 @@ test("a page's one-time work runs in a task before the first render's, and in th
     const agent = await steps(browser, server.url.href + '?agent');
     expect(agent.before).toEqual(['probe']);
     expect(agent.after).not.toContain('scan');
+  } finally { await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 120000);
+
+// GitHub #2652. A plan that reads the viewport reads the keyboard's height as it starts (facts.js `layoutFacts`), which
+// brings layout up to date: after a served page's sheet is swapped for the plan's, that is the whole page's restyle.
+// The read is made once ahead, so the restyle is that task's and the first render's own read finds it done.
+const KEYS = [
+  'routes nav',
+  '  home "/" render=build activate=idle',
+  'shape Viewport',
+  '  width: number',
+  'component App',
+  '  resource viewport = exactViewport() as shape Viewport',
+  '  view',
+  '    text `${viewport.width}` testId="width"',
+  '',
+].join('\n');
+
+test("a page that reads the viewport reads the keyboard's height in a task before the first render's", async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const dir = await built(KEYS, false, null);
+  let browser, server;
+  try {
+    browser = await suiteBrowser();
+    server = serve(dir, null);
+    const reader = await steps(browser, server.url.href, () => {
+      const height = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height');
+      Object.defineProperty(VisualViewport.prototype, 'height', { ...height, get() { __order.push('keys'); return height.get.call(this); } });
+    });
+    expect(reader.before).toEqual(['keys', 'post', 'task', 'keys']);
   } finally { await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
 }, 120000);
 

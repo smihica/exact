@@ -22,6 +22,23 @@ pub fn button_size_words(written: exact_kernel::StyleMask) -> impl Iterator<Item
     .filter_map(move |(word, ids)| ids.iter().any(|id| written.has(*id)).then_some(word))
 }
 
+/// A bare button's inline padding that `css` declares, copied to the custom properties a checked
+/// menu's mark column adds to (neutral.css): the sheet cannot read the author's padding itself.
+pub fn mark_padding(css: &str) -> String {
+    let mut copies = String::new();
+    for row in css.split(';') {
+        for side in ["padding-left:", "padding-right:", "padding-inline-start:"] {
+            if let Some(value) = row.strip_prefix(side) {
+                copies.push_str("--exact-");
+                copies.push_str(side);
+                copies.push_str(value);
+                copies.push(';');
+            }
+        }
+    }
+    copies
+}
+
 /// Face layout metadata beside the authored CSS; reset on each native button so
 /// a parent's gap/direction/alignment never configures its semantic children.
 pub(super) fn rows(
@@ -93,6 +110,83 @@ pub(super) fn rows(
     }
 }
 
+/// Face layout metadata for a native button's `@media` rule (`host/web-js/src/media.rs`),
+/// mirroring [`face`] and resetting base overrides when the rule switches direction, wrap,
+/// line clamp, display or clears a face row.
+pub fn media_face_rows(
+    style: &exact_kernel::StyleProps,
+    clears: &[exact_kernel::StyleId],
+    css: &mut String,
+) {
+    use exact_kernel::{Display, FlexDirection, StyleId, WhiteSpace};
+    let authored_css = css.clone();
+    rows(style, css, &|out, id| {
+        let property = match id {
+            StyleId::RowGap => "row-gap:",
+            StyleId::ColumnGap => "column-gap:",
+            _ => return false,
+        };
+        if let Some(value) = authored_css
+            .split(';')
+            .find_map(|row| row.strip_prefix(property))
+        {
+            out.push_str(value);
+            true
+        } else {
+            false
+        }
+    });
+    if style.mask.has(StyleId::FlexDirection)
+        && !matches!(
+            style.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        )
+    {
+        css.push_str("--exact-button-stacked:initial;");
+    }
+    if style.mask.has(StyleId::WhiteSpace)
+        && !matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
+    {
+        css.push_str("--exact-button-title-min:initial;");
+    }
+    if style.mask.has(StyleId::LineClamp) {
+        *css = css.replace("display:-webkit-box;", "");
+        if style.line_clamp > 0 {
+            css.push_str(&format!(
+                "--exact-button-clamp:{};--exact-button-title-display:-webkit-box;--exact-button-title-overflow:hidden;",
+                style.line_clamp
+            ));
+        } else {
+            css.push_str(
+                "--exact-button-clamp:initial;--exact-button-title-display:initial;--exact-button-title-overflow:initial;",
+            );
+        }
+    }
+    if style.mask.has(StyleId::Display) && style.display != Display::None {
+        css.push_str("display:grid;");
+    }
+    for &id in clears {
+        match id {
+            StyleId::ColumnGap => {
+                css.push_str("--exact-button-column-gap:initial;--exact-button-column-space:\" \";");
+            }
+            StyleId::RowGap => {
+                css.push_str("--exact-button-row-gap:initial;--exact-button-row-space:\" \";");
+            }
+            StyleId::FlexDirection => css.push_str(
+                "--exact-button-leading-areas:initial;--exact-button-trailing-areas:initial;--exact-button-leading-subtitle-areas:initial;--exact-button-trailing-subtitle-areas:initial;--exact-button-space-width:initial;--exact-button-space-height:initial;--exact-button-columns:initial;--exact-button-space:var(--exact-button-column-space);--exact-button-stacked:initial;",
+            ),
+            StyleId::WhiteSpace => css.push_str("--exact-button-title-min:initial;"),
+            StyleId::TextAlign => css.push_str("--exact-button-align:initial;"),
+            StyleId::LineClamp => css.push_str(
+                "--exact-button-clamp:initial;--exact-button-title-display:initial;--exact-button-title-overflow:initial;",
+            ),
+            StyleId::Display => css.push_str("display:grid;"),
+            _ => {}
+        }
+    }
+}
+
 /// Project a native button and its semantic face rows before browser layout.
 pub(super) fn face(node: &exact_kernel::NodeFacts<'_>, mut css: String) -> String {
     use exact_kernel::{NodeType, StyleId};
@@ -128,21 +222,8 @@ pub(super) fn face(node: &exact_kernel::NodeFacts<'_>, mut css: String) -> Strin
             }
         }
     }
-    // A bare button's inline padding, which the neutral sheet adds a checked menu's mark column to
-    // (neutral.css): the inline style outranks the sheet, which cannot read it.
     if node.node_type == NodeType::Pressable {
-        let mut mirrors = String::new();
-        for row in css.split(';') {
-            for side in ["padding-left:", "padding-right:", "padding-inline-start:"] {
-                if let Some(value) = row.strip_prefix(side) {
-                    mirrors.push_str("--exact-");
-                    mirrors.push_str(side);
-                    mirrors.push_str(value);
-                    mirrors.push(';');
-                }
-            }
-        }
-        css.push_str(&mirrors);
+        css.push_str(&mark_padding(&css));
     }
     // A face text's own clamp overrides the button's inherited clamp.
     if node.node_type == NodeType::Text && node.style.mask.has(StyleId::LineClamp) {

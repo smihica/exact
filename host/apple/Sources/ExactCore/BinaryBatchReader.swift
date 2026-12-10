@@ -34,10 +34,13 @@ package struct BinaryBatchReader {
     }
 
     @inline(__always)
+    var currentOffset: Int { offset }
+
+    @inline(__always)
     private var remaining: Int { count &- offset }
 
     @inline(__always)
-    private mutating func u8() throws -> UInt8 {
+    mutating func u8() throws -> UInt8 {
         guard remaining >= 1, let base else { throw BatchReader.Invalid.wire }
         let v = base[offset]
         offset &+= 1
@@ -45,7 +48,7 @@ package struct BinaryBatchReader {
     }
 
     @inline(__always)
-    private mutating func u32() throws -> UInt32 {
+    mutating func u32() throws -> UInt32 {
         guard remaining >= 4, let base else { throw BatchReader.Invalid.wire }
         let v = UInt32(littleEndian: UnsafeRawPointer(base.advanced(by: offset)).loadUnaligned(as: UInt32.self))
         offset &+= 4
@@ -53,7 +56,7 @@ package struct BinaryBatchReader {
     }
 
     @inline(__always)
-    private mutating func u64() throws -> UInt64 {
+    mutating func u64() throws -> UInt64 {
         guard remaining >= 8, let base else { throw BatchReader.Invalid.wire }
         let v = UInt64(littleEndian: UnsafeRawPointer(base.advanced(by: offset)).loadUnaligned(as: UInt64.self))
         offset &+= 8
@@ -66,7 +69,7 @@ package struct BinaryBatchReader {
     }
 
     @inline(__always)
-    private mutating func f32() throws -> Double {
+    mutating func f32() throws -> Double {
         let bits = try u32()
         let v = Double(Float(bitPattern: bits))
         guard v.isFinite else { throw BatchReader.Invalid.wire }
@@ -108,7 +111,7 @@ package struct BinaryBatchReader {
     }
 
     @inline(__always)
-    private mutating func varU64() throws -> UInt64 {
+    mutating func varU64() throws -> UInt64 {
         guard remaining >= 1, let base else { throw BatchReader.Invalid.wire }
         let b0 = base[offset]
         offset &+= 1
@@ -141,7 +144,7 @@ package struct BinaryBatchReader {
     }
 
     @inline(__always)
-    private mutating func varLen(minElemBytes: Int = 1) throws -> Int {
+    mutating func varLen(minElemBytes: Int = 1) throws -> Int {
         guard let n = Int(exactly: try varU32()), n <= remaining / minElemBytes else {
             throw BatchReader.Invalid.wire
         }
@@ -224,7 +227,7 @@ package struct BinaryBatchReader {
         return BatchReader(bytes: span, colorChannels: colorChannels, profileResolver: profileResolver)
     }
 
-    private mutating func rect4() throws -> CGRect {
+    mutating func rect4() throws -> CGRect {
         let x = try f32(), y = try f32(), w = try f32(), h = try f32()
         return CGRect(x: x, y: y, width: w, height: h)
     }
@@ -375,6 +378,7 @@ package struct BinaryBatchReader {
         result.requests = flags & (1 << 18) != 0
         result.unsupported = flags & (1 << 20) != 0
         result.waitContinue = flags & (1 << 21) != 0
+        result.needsApply = flags & (1 << 22) != 0
 
         result.rides = rides
         result.timerWaits = timerWaits
@@ -632,6 +636,18 @@ package struct BinaryBatchReader {
             }
             return op
 
+        case 0x16: // binary simple static SVG scene
+            let id = try u32()
+            let payloadLen = try u32Len(minElemBytes: 1)
+            let payload = try slice(payloadLen)
+            var sub = BinaryBatchReader(bytes: payload, colorChannels: colorChannels, profileResolver: profileResolver)
+            let data = Data(payload)
+            let scene = try sub.readSimpleSvgScene(payload: data)
+            guard sub.offset == sub.count else { throw BatchReader.Invalid.wire }
+            var op = BatchOp(op: .svg, nodeID: id)
+            op.payload["simple"] = scene
+            return op
+
         case 0xFE: // raw JSON op (rare / adapter ops)
             var r = try jsonReader(try u32Len())
             let op = try r.batchOp()
@@ -665,6 +681,7 @@ package struct BinaryBatchReader {
             let hasRequest = f2 & (1 << 1) != 0
             let hasLastRequest = f2 & (1 << 2) != 0
             let hasFixed = f2 & (1 << 3) != 0
+            let hasVisibleRange = f2 & (1 << 4) != 0
 
             let revision = try varU64()
             let sequence = try varU64()
@@ -683,11 +700,25 @@ package struct BinaryBatchReader {
                 let mask = Int(try u8())
                 let leadSeconds = try f64()
                 let maxLead = try f64()
-                if mask <= 15 && b0 <= b1 && leadSeconds >= 0 && maxLead >= 0 {
+                var visibleRange: [Double]? = nil
+                var visibleRangeMask = 0
+                var visibleRangeValid = true
+                if hasVisibleRange {
+                    let vr0 = try f64(), vr1 = try f64()
+                    let vMask = Int(try u8())
+                    if vr0 <= vr1 && vMask <= 3 {
+                        visibleRange = [vr0, vr1]
+                        visibleRangeMask = vMask
+                    } else {
+                        visibleRangeValid = false
+                    }
+                }
+                if mask <= 15 && b0 <= b1 && leadSeconds >= 0 && maxLead >= 0 && visibleRangeValid {
                     window = CollectionSnapshot.Window(
                         built: [b0, b1], retire: [r0, r1], reveal: [v0, v1],
                         edges: [e0, e1], margin: [m0, m1], mask: mask,
-                        leadSeconds: leadSeconds, maxLead: maxLead
+                        leadSeconds: leadSeconds, maxLead: maxLead,
+                        visibleRange: visibleRange, visibleRangeMask: visibleRangeMask
                     )
                 }
             }

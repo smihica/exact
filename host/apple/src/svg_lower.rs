@@ -533,8 +533,12 @@ pub(crate) fn eligibility(
                 _ => false,
             };
         let sampled = if paired
+            || props.contains(&Property::Transform)
             || (props.contains(&Property::Rotate) && exact_kernel::motion::rotation_needs_sampling(n.style))
             || instant
+            // Core Animation plays each animation over the model value: an
+            // undeclared end reads it, never the animation below.
+            || animations.stacks()
             || empty_circle
             // An inline run has no layer to play a spec on: its paragraph
             // paints the engine's sample.
@@ -543,11 +547,14 @@ pub(crate) fn eligibility(
             || engine.timeline_bound(*node)
             || under_box_filter(kernel, engine, &n)
             // A glass group ignores the opacity Core Animation plays between
-            // it and its glass, and a lifted header's title mirrors opacity
-            // onto the native title view (LLP 1075.003 §9.10); both need the
-            // engine's sample.
+            // it and its glass, a lifted header's title mirrors opacity onto
+            // the native title view (LLP 1075.003 §9.10), and UIKit drops
+            // Liquid Glass whenever model alpha is at or below 0.01; all need
+            // the engine's sample.
             || (props.contains(&Property::Opacity)
-                && (in_glass_group(kernel, &n) || in_header(kernel, &n)))
+                && (in_glass_group(kernel, &n)
+                    || in_header(kernel, &n)
+                    || (n.style.opacity <= GLASS_MODEL_ALPHA_FLOOR && has_glass(kernel, &n))))
             // What the host paints over the node's own (a press, a look: LLP
             // 1061 D7, LLP 1121 D8) composes on the engine's sample.
             || props.iter().any(|p| crate::looks::paints_over(&n, *p))
@@ -559,7 +566,7 @@ pub(crate) fn eligibility(
         {
             true
         } else if boxed && !svg {
-            !box_eligible(kernel, &n, &props, interactive)
+            !box_eligible(kernel, engine, &n, &props, interactive)
         } else if n.node_type.is_svg_shape()
             && (served(exact_kernel::StyleId::Fill) || served(exact_kernel::StyleId::Stroke))
         {
@@ -738,10 +745,11 @@ pub(crate) fn hand_over_transitions(
 /// CSS does: not what a press or a look paints over, not a property an
 /// animation also plays (it composes over the transition), no box under a
 /// CSS filter (its picture is drawn from the model) or inside a canvas
-/// (which may draw it into its own picture), no opacity in a glass
-/// group, a background colour only where the layer paints it with one alpha
-/// at both ends (Core Animation interpolates unpremultiplied), and no view
-/// `skip` names.
+/// (which may draw it into its own picture), no opacity in a glass group,
+/// header, or glass subtree (committing model `alpha = 0` drops Liquid
+/// Glass immediately while sublayers fade), a background colour only where
+/// the layer paints it with one alpha at both ends (Core Animation
+/// interpolates unpremultiplied), and no view `skip` names.
 fn playable(
     kernel: &Kernel,
     engine: &Engine,
@@ -767,9 +775,11 @@ fn playable(
         return false;
     }
     match p {
-        Property::Opacity => !in_glass_group(kernel, &n) && !in_header(kernel, &n),
+        Property::Opacity => {
+            !in_glass_group(kernel, &n) && !in_header(kernel, &n) && !has_glass(kernel, &n)
+        }
         Property::Translate | Property::Scale | Property::Rotate => {
-            box_eligible(kernel, &n, &[p], interactive)
+            box_eligible(kernel, engine, &n, &[p], interactive)
                 && (p != Property::Rotate
                     || engine
                         .transition_ends(key, p)
@@ -919,6 +929,7 @@ pub(crate) fn transition_specs(
                     easing: None,
                     values: vec![(p, v)],
                     dark: Vec::new(),
+                    lists: Vec::new(),
                 };
                 let ends = [end(0.0, t.from), end(1.0, t.to)];
                 (*duration, forward(&ends, easing, p, t.from))
@@ -1078,12 +1089,55 @@ fn in_glass_group(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
     false
 }
 
+/// Model alpha at or below which UIKit treats a view as invisible and drops
+/// Liquid Glass (`UIGlassEffect`, `UIButton.Configuration.glass()`) even when
+/// a Core Animation presentation layer is still animating opacity above zero.
+const GLASS_MODEL_ALPHA_FLOOR: f32 = 0.015;
+
+/// Whether `n` itself draws Liquid Glass on Apple: a `glassGroup` container,
+/// a glass `backgroundMaterial` (`glass` or `glass-clear`), a native button
+/// with a glass `buttonStyle`, or a popover's default glass surface.
+fn is_glass(n: &exact_kernel::NodeRef<'_>) -> bool {
+    use exact_kernel::PropId;
+    if n.props.get(PropId::GlassGroup).is_some() {
+        return true;
+    }
+    if let Some(material) = n.props.str(PropId::BackgroundMaterial) {
+        return exact_kernel::generated::material(material)
+            .is_some_and(|m| matches!(m.ios, "glass" | "glassClear"));
+    }
+    if n.node_type == NodeType::Control
+        && n.props.str(PropId::Type) == Some("button")
+        && n.props
+            .str(PropId::ButtonStyle)
+            .and_then(exact_kernel::generated::button_style)
+            .is_some_and(|s| {
+                matches!(
+                    s.ios,
+                    "glass" | "prominentGlass" | "clearGlass" | "prominentClearGlass"
+                )
+            })
+    {
+        return true;
+    }
+    n.props.bool(PropId::DefaultSurface) == Some(true)
+        && n.props.str(PropId::Popover).is_some()
+        && n.style.backdrop_filter.is_none()
+}
+
+/// Whether `n` or any descendant draws Liquid Glass.
+fn has_glass(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
+    subtree_any(kernel, n.id, &|id| {
+        kernel.node(id).is_some_and(|node| is_glass(&node))
+    })
+}
+
 /// Whether an element is inside a `<header>` (LLP 1075.003 §9.10): a
 /// projected bar title mirrors its heading/wrapper/avatar opacity onto the
 /// native title view, so opacity transitions and keyframes inside `<header>`
 /// stay engine-sampled instead of lowering to Core Animation on the hidden
 /// node view.
-fn in_header(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
+pub(crate) fn in_header(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
     let mut up = n.parent;
     while let Some(a) = up.and_then(|id| kernel.node(id)) {
         if a.props.str(exact_kernel::PropId::SemanticTag) == Some("header") {
@@ -1123,8 +1177,10 @@ pub(crate) fn resample(
         if under_box_filter(kernel, engine, &n)
             || (svg && in_picture(kernel, engine, &n, live))
             || (props.contains(&Property::Opacity)
-                && (in_glass_group(kernel, &n) || in_header(kernel, &n)))
-            || (!svg && !box_eligible(kernel, &n, &props, interactive))
+                && (in_glass_group(kernel, &n)
+                    || in_header(kernel, &n)
+                    || (n.style.opacity <= GLASS_MODEL_ALPHA_FLOOR && has_glass(kernel, &n))))
+            || (!svg && !box_eligible(kernel, engine, &n, &props, interactive))
         {
             engine.set_node_sampled(node, true);
             switched.push(n.id);
@@ -1220,6 +1276,7 @@ fn in_picture(kernel: &Kernel, engine: &Engine, n: &exact_kernel::NodeRef<'_>, l
 /// colour as CSS does (see [`eligibility`]).
 fn box_eligible(
     kernel: &Kernel,
+    engine: &Engine,
     n: &exact_kernel::NodeRef<'_>,
     props: &[Property],
     interactive: &dyn Fn(exact_kernel::ViewId) -> bool,
@@ -1232,8 +1289,15 @@ fn box_eligible(
     if turns && cfg!(target_os = "macos") && !s.backdrop_filter.is_none() {
         return false;
     }
+    let key = exact_kernel::motion::motion_node(n.key);
+    // Core Animation's key paths compose translate, rotate and scale and
+    // nothing after: a `transform` list's matrix (LLP 1055.000 D5) and the
+    // content-box anchor its `transform-box` can give are lost.
     if turns
         && (exact_kernel::motion::rotation_needs_sampling(s)
+            || !s.transform.0.is_empty()
+            || engine.is_active(key, Property::Transform)
+            || engine.presented_transform(key).is_some()
             || n.layout_position() == exact_kernel::PositionType::Sticky
             || !s.transform_origin.centred()
             || !s.rare.layout_transition.0.is_empty()
@@ -1323,163 +1387,5 @@ fn subtree_any(
 }
 
 #[cfg(test)]
-mod stepped_cost_tests {
-    use super::*;
-
-    #[test]
-    fn the_largest_steps_curve_keeps_every_jump() {
-        let easing = Easing::Steps {
-            count: 65535,
-            position: exact_motion::StepPosition::JumpEnd,
-        };
-        let mut track = Track {
-            times: vec![0.0],
-            values: vec![Value::ZERO],
-            curves: Vec::new(),
-        };
-        let started = std::time::Instant::now();
-        stepped_keys(&mut track, 0.0, 1.0, &easing, false, Value::scalar);
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_secs(3),
-            "the largest steps curve exceeded its 3 s construction budget: {elapsed:?}"
-        );
-        assert_eq!(track.times.len(), 131071);
-        assert_eq!(track.values.last(), Some(&Value::scalar(1.0)));
-        assert!(track.times.windows(2).all(|w| w[0] < w[1]));
-    }
-
-    #[test]
-    fn detached_paused_play_reattached_to_auto_never_serializes_nan() {
-        exact_motion::link_animations();
-        let mut engine = Engine::new();
-        let kf = exact_motion::Keyframes::parse("from{opacity:0}to{opacity:1}").unwrap();
-        let row = |text: &str| {
-            let mut a = exact_motion::Animations::parse(text).unwrap();
-            a.resolve(|_| Some(&kf));
-            a
-        };
-        engine
-            .set_animations(1, &row("fade 1s linear both"))
-            .unwrap();
-        engine.frame();
-        engine.advance(0.4).unwrap();
-        engine.set_animation_timeline(
-            1,
-            Some((exact_motion::NamedTimeline::Missing, [0.0, 100.0])),
-        );
-        engine
-            .set_animations(1, &row("fade 1s linear both paused"))
-            .unwrap();
-        engine.set_animation_timeline(1, None);
-        let json = specs(&engine, 1, &[Property::Opacity], &|_| {
-            (Value::scalar(1.0), 1.0)
-        });
-        assert!(!json.contains("NaN"), "invalid JSON: {json}");
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.as_array().unwrap().len(), 1);
-        assert_eq!(parsed[0]["h"].as_f64(), Some(0.0));
-
-        // An inactive timeline paused and reattached still holds NaN and must
-        // skip emitting a spec rather than serializing `"h":NaN`.
-        let mut inactive = Engine::new();
-        inactive
-            .set_animations(1, &row("fade 1s linear both"))
-            .unwrap();
-        inactive.set_animation_timeline(
-            1,
-            Some((exact_motion::NamedTimeline::Inactive, [0.0, 100.0])),
-        );
-        inactive
-            .set_animations(1, &row("fade 1s linear both paused"))
-            .unwrap();
-        inactive.set_animation_timeline(1, None);
-        let inactive_json = specs(&inactive, 1, &[Property::Opacity], &|_| {
-            (Value::scalar(1.0), 1.0)
-        });
-        assert!(
-            !inactive_json.contains("NaN"),
-            "invalid JSON: {inactive_json}"
-        );
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&inactive_json).unwrap(),
-            serde_json::json!([])
-        );
-
-        // End-to-end Apple host handoff: `animation-timeline: none` stays sampled
-        // via `eligibility` (no Core Animation spec while bound), then hands off to
-        // Core Animation with a finite hold when paused and reattached to `auto`.
-        let app = r#"keyframes fade
-  from opacity=0
-  to opacity=1
-component App
-  state mode = 0
-  action step
-    mode = mode + 1
-  view
-    column
-      button "Step" press=step testId="step"
-      box testId="box" width=40 height=40 opacity=0.9 animation=(mode >= 2 ? "fade 1s linear both paused" : "fade 1s linear both") animation-timeline=(mode == 1 || mode == 2 ? "none" : "auto")
-"#;
-        struct NoData;
-        impl exact_runner::DataSource for NoData {
-            fn query(
-                &mut self,
-                source: &str,
-                _: &[exact_plan::Value],
-            ) -> Result<exact_plan::Value, exact_runner::DataError> {
-                Err(exact_runner::DataError::UnknownSource(source.into()))
-            }
-        }
-        let plan = contract::compile(app).unwrap().encode();
-        let (mut host, _) = crate::Host::boot(
-            &plan,
-            NoData,
-            Box::new(exact_kernel::MonospaceMeasurer::default()),
-            390.0,
-            844.0,
-        )
-        .unwrap();
-        let step = (1..=host.runner.kernel().live_count() as u32)
-            .find(|&id| {
-                host.runner
-                    .kernel()
-                    .node(id)
-                    .and_then(|n| n.props.str(exact_kernel::PropId::TestId))
-                    == Some("step")
-            })
-            .unwrap();
-        let view = (1..=host.runner.kernel().live_count() as u32)
-            .find(|&id| {
-                host.runner
-                    .kernel()
-                    .node(id)
-                    .and_then(|n| n.props.str(exact_kernel::PropId::TestId))
-                    == Some("box")
-            })
-            .unwrap();
-        let node = exact_kernel::motion::motion_node(host.runner.kernel().node(view).unwrap().key);
-        // Mode 0 (`auto`, running): lowered to Core Animation (not sampled).
-        assert!(!host.engine.timeline_bound(node));
-        assert!(!host.engine.node_sampled(node));
-        // Mode 1 (`none`, detached from clock): bound & sampled by Rust engine.
-        host.dispatch_at(step, exact_runner::Event::Press, 400.0);
-        assert!(host.engine.timeline_bound(node));
-        assert!(host.engine.node_sampled(node));
-        // Mode 2 (`none`, paused): hold resolves to 0.0, still sampled.
-        host.dispatch_at(step, exact_runner::Event::Press, 500.0);
-        assert!(host.engine.timeline_bound(node));
-        assert!(host.engine.node_sampled(node));
-        // Mode 3 (`auto`, paused): unbound & handed back to Core Animation with finite hold 0.0.
-        host.dispatch_at(step, exact_runner::Event::Press, 600.0);
-        assert!(!host.engine.timeline_bound(node));
-        assert!(!host.engine.node_sampled(node));
-        let handoff = specs(&host.engine, node, &[Property::Opacity], &|_| {
-            (Value::scalar(0.9), 1.0)
-        });
-        assert!(!handoff.contains("NaN"), "invalid JSON: {handoff}");
-        let handoff_parsed: serde_json::Value = serde_json::from_str(&handoff).unwrap();
-        assert_eq!(handoff_parsed.as_array().unwrap().len(), 1);
-        assert_eq!(handoff_parsed[0]["h"].as_f64(), Some(0.0));
-    }
-}
+#[path = "svg_lower_tests.rs"]
+mod stepped_cost_tests;

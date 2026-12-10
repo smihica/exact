@@ -18,6 +18,7 @@ export const image = e => {
       Dirty.delete(e);
       PendingConnect.delete(e);
       ScaleDown.delete(e);
+      Late?.delete(e);
       e.$app = null;
       e.$appPending = 0;
       e.$appSeq = (e.$appSeq ?? 0) + 1;
@@ -26,18 +27,14 @@ export const image = e => {
 };
 
 let Pending = false, RefreshAll = true, Observer = null, Root = null;
-const OBSERVED_ATTRS = [
-  "class", "style", "dir", "role", "disabled", "popover", "navigationkey",
-  "aria-selected", "aria-checked", "aria-controls", "navigationpresentation",
-  "data-symbol-path", "data-symbol-fill", "data-symbol-mirror",
-  "data-symbol-viewbox", "data-symbol-nonzero", "data-symbol-evenodd",
-  "data-symbol-source", "data-symbol-sized", "data-button-style", "data-exact-text",
-  "data-exact-bar", "data-exact-sidebar", "data-exact-sidebar-tabs",
-  "data-exact-said", "data-exact-open", "data-exact-chooser", "data-exact-held",
-  "data-exact-site", "data-exact-in-sheet", "data-exact-on",
-  "data-exact-width", "data-exact-height", "data-x-modes", "data-x-accent",
-  "data-x-lc", "data-x-pin", "data-x-b", "data-x-scrub", "data-destructive",
-];
+const OBSERVED_ATTRS = (
+  "class style dir role disabled popover navigationkey aria-selected aria-checked aria-controls navigationpresentation " +
+  "data-symbol-path data-symbol-fill data-symbol-mirror data-symbol-viewbox data-symbol-nonzero data-symbol-evenodd " +
+  "data-symbol-source data-symbol-sized data-button-style data-exact-text data-exact-bar data-exact-sidebar " +
+  "data-exact-sidebar-tabs data-exact-said data-exact-open data-exact-chooser data-exact-held data-exact-site " +
+  "data-exact-in-sheet data-exact-on data-exact-width data-exact-height data-x-modes data-x-accent data-x-lc " +
+  "data-x-pin data-x-b data-x-scrub data-destructive"
+).split(" ");
 function markSubtree(node) {
   if (RefreshAll || !Images.size) return false;
   if (node === Root) { RefreshAll = true; return true; }
@@ -53,13 +50,14 @@ function markSubtree(node) {
 function absorb(records) {
   let hit = false;
   const seen = new Set();
+  const isSheet = n => n.localName === "style" || n.localName === "link";
+  const pressLabel = n => n?.hasAttribute?.("data-exact-text") && n.parentElement?.matches?.("button, [data-exact-on~='press']");
   for (const m of records) {
     if (RefreshAll) return true;
     const t = m.target;
     if (m.type === "attributes") {
       if (t === document.documentElement || m.attributeName === "data-exact-sidebar" || m.attributeName === "data-exact-sidebar-tabs" || m.attributeName === "data-x-scrub") {
-        RefreshAll = true;
-        return true;
+        return (RefreshAll = true);
       }
       if (seen.has(t)) continue;
       seen.add(t);
@@ -72,16 +70,10 @@ function absorb(records) {
       }
     } else if (m.type === "childList") {
       if (t === document.head) {
-        if ([...m.addedNodes, ...m.removedNodes].some(n => n.localName === "style" || n.localName === "link")) {
-          RefreshAll = true;
-          return true;
-        }
+        if ([...m.addedNodes, ...m.removedNodes].some(isSheet)) return (RefreshAll = true);
         continue;
       }
-      if (t.parentNode === document.head && (t.localName === "style" || t.localName === "link")) {
-        RefreshAll = true;
-        return true;
-      }
+      if (t.parentNode === document.head && isSheet(t)) return (RefreshAll = true);
       if (m.addedNodes.length) {
         if (PendingConnect.size) hit = true;
         // Connected subtrees moved into a new context (e.g., portals) may inherit new font/scale/direction.
@@ -89,18 +81,13 @@ function absorb(records) {
       }
       if (t.localName === "button" || t.localName === "header" || t.hasAttribute?.("data-exact-on")) {
         if (markSubtree(t)) hit = true;
-      } else if (t.hasAttribute?.("data-exact-text") && t.parentElement?.matches?.("button, [data-exact-on~='press']")) {
+      } else if (pressLabel(t)) {
         if (markSubtree(t.parentElement)) hit = true;
       }
     } else if (m.type === "characterData") {
       const p = t.parentElement;
-      if (p?.parentNode === document.head && p.localName === "style") {
-        RefreshAll = true;
-        return true;
-      }
-      if (p?.hasAttribute?.("data-exact-text") && p.parentElement?.matches?.("button, [data-exact-on~='press']")) {
-        if (markSubtree(p.parentElement)) hit = true;
-      }
+      if (p?.parentNode === document.head && p.localName === "style") return (RefreshAll = true);
+      if (pressLabel(p) && markSubtree(p.parentElement)) hit = true;
     }
   }
   return hit;
@@ -113,24 +100,25 @@ export function runFullRefresh() {
   const liveObserver = !!Root && typeof Observer?.takeRecords === "function";
   RefreshAll = false; Dirty.clear(); PendingConnect.clear();
   if (liveObserver) for (const el of Images) if (!el.isConnected) PendingConnect.add(el);
-  Refresh();
+  Refresh(undefined, later);
 }
 function flush() {
   Pending = false;
   const liveObserver = !!Root && typeof Observer?.takeRecords === "function";
   if (liveObserver) absorb(Observer.takeRecords());
   if (!Images.size) { RefreshAll = false; Dirty.clear(); PendingConnect.clear(); return; }
+  if (Late && document.visibilityState !== "visible") { for (const el of Late) Dirty.add(el); Late.clear(); }
   if (RefreshAll || !liveObserver) {
     runFullRefresh();
   } else {
-    if (PendingConnect.size) for (const el of PendingConnect) if (el.isConnected) { PendingConnect.delete(el); Dirty.add(el); }
-    if (ScaleDown.size) for (const el of ScaleDown) Dirty.add(el);
+    for (const el of PendingConnect) if (el.isConnected) { PendingConnect.delete(el); Dirty.add(el); }
+    for (const el of ScaleDown) Dirty.add(el);
     if (!Dirty.size) return;
     const targets = [];
     for (const el of Dirty) if (el.isConnected) targets.push(el); else PendingConnect.add(el);
     Dirty.clear();
     if (!targets.length) return;
-    Refresh(targets);
+    Refresh(targets, later);
   }
 }
 // Whether the pass waits for the next frame's callbacks, where its read of computed style is the frame's own style
@@ -144,14 +132,22 @@ function flush() {
 // agent's clock, whose jump expects the pass within it, and one in a hidden document, which gets no frame. A pass
 // that draws symbols writes a symbol's placeholder, which sizes the symbol in that frame only where an image has a
 // `data:` source's size by the next microtask checkpoint, as Chromium's has; WebKit loads it in a later task, so
-// there no such pass waits. The rasters' pass (`plain`) writes none, and waits in every engine. It also waits after
-// the commit that adopts a served page, whatever task that is: the reader has seen those pictures as the document
-// fits them since it was painted, so a paint before the pass shows nothing new, and the start's task reads no style
-// for them (GitHub #2652).
-let Framed = 0, Sized;
+// there no such pass waits. The rasters' pass (`plain`) writes none, and waits in every engine.
+// A tinted raster's fit also waits after the commit that adopts a served page, whatever task that is: the reader has
+// seen those pictures as the document fits them since it was painted, so a paint before they are read shows nothing
+// new, and the start's task reads no style for them (GitHub #2652). Until the frame after that commit a pass reads
+// none: it hands them to that frame (`later`), which is not the pass's own (`Framed`), so a symbol drawn meanwhile
+// does not wait with them. A hidden document gets no frame, and there a pass reads them itself.
+let Framed = 0, Sized, Late = null;
 function framed() {
   if (!Images.size || rt.clock.agent || document.visibilityState !== "visible") return false;
-  if (Framed || Refresh.plain && rt.adopting()) return true;
+  if (rt.adopting()) Late ??= (requestAnimationFrame(() => {
+    const rasters = [...Late].filter(el => el.isConnected && el.$template);
+    Late = null;
+    tintPass(rasters, ScaleDown);
+    taken();
+  }), new Set());
+  if (Framed) return true;
   const e = globalThis.event;
   if (!(e instanceof UIEvent) || e instanceof FocusEvent || !e.isTrusted && !rt.isInputClick(e)) return false;
   if (Refresh.plain) return true;
@@ -161,6 +157,13 @@ function framed() {
     queueMicrotask(() => { Sized = probe.naturalWidth > 0; });
   }
   return Sized;
+}
+/** Given to the pass with its targets, which asks it before it reads its tinted `rasters`: true where they wait for
+ * the frame after the page's adoption instead (`Late`). */
+function later(rasters) {
+  if (!Late || document.visibilityState !== "visible") return false;
+  for (const el of rasters) Late.add(el);
+  return true;
 }
 function schedule() {
   if (typeof window === "undefined" || globalThis.__exactRender) return Refresh?.();
@@ -178,7 +181,7 @@ function scheduleAll() {
 // A raster with a `-exact-tint-color` is a template (element_symbol.rs `tinted_raster`, LLP 1011 §3): its alpha masks
 // the tint, by the page's rule for `data-exact-tinted` (index.html). A source that becomes a raster takes the mark and
 // its file as the mask; one that becomes a symbol (or no tint) drops them, and what `tintFit` wrote.
-const TEMPLATE = ["mask-image", "mask-size", "mask-position", "--exact-tint-fit"];
+const TEMPLATE = "mask-image mask-size mask-position --exact-tint-fit".split(" ");
 // What the build says of its sheet (symbols.rs `Sheet`), so that no pass reads a rule: the classes whose rule declares
 // `--exact-tint`, and a selector for every picture a rule can fit by its box, which is a rule whose `--exact-tint-size`
 // is a `var()` (css.rs writes it for `scale-down`), by its class or, for a breakpoint's rule, its `data-exact-media`
@@ -256,7 +259,7 @@ export function watch(refresh) {
       attributes: true, subtree: true, childList: true, characterData: true, attributeFilter: OBSERVED_ATTRS,
     });
     if (document.documentElement) Observer.observe(document.documentElement, {
-      attributes: true, attributeFilter: ["dir", "style", "class", "data-x-scrub", "data-x-modes"],
+      attributes: true, attributeFilter: "dir style class data-x-scrub data-x-modes".split(" "),
     });
     if (document.head) Observer.observe(document.head, {
       childList: true, subtree: true, characterData: true,
@@ -268,14 +271,15 @@ export function watch(refresh) {
  * Answers `template`, which a bound source that is a file goes through (image-source.js). */
 export function rasters(tints, boxed) {
   sheet(tints, boxed);
-  // A literal raster as it is built or adopted; symbols.js takes a symbol and an `app:/` file too.
-  rt.Hooks.image = e => template(e, e.getAttribute("src"), true);
+  // A literal raster as it is built or adopted. A served symbol keeps its marks for symbols.js, which takes it and
+  // an `app:/` file too.
+  rt.Hooks.image = e => e.hasAttribute("data-symbol-source") || template(e, e.getAttribute("src"), true);
   if (typeof document === "undefined") return template;
-  watch(targets => {
+  watch((targets, later) => {
     if (typeof window === "undefined" || globalThis.__exactRender) return; // the render host's document computes no style
     const rasters = [];
     for (const el of targets ?? Images) if (el.isConnected && el.$template && unfit(el)) rasters.push(el);
-    tintPass(rasters, ScaleDown);
+    if (!later(rasters)) tintPass(rasters, ScaleDown);
     taken();
   });
   Refresh.plain = true;

@@ -74,6 +74,7 @@ pub(super) fn inline_use(
     };
     let outer_fill = std::mem::replace(&mut ctx.fill, prepared.fill);
     let outer_instance = std::mem::replace(&mut ctx.instance, prepared.instance);
+    let outer_group = ctx.group.take();
     // The child's `provide` section covers its whole view, after
     // the fill took the use site's (LLP 1035.005.000 D9).
     let outer_provides = ctx.provides.len();
@@ -88,6 +89,7 @@ pub(super) fn inline_use(
     ctx.provides.truncate(outer_provides);
     ctx.fill = outer_fill;
     ctx.instance = outer_instance;
+    ctx.group = outer_group;
     body
 }
 
@@ -168,28 +170,31 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
     }
     for p in &c.injects {
         let Some(binding) = ctx.provides.iter().rev().find(|b| b.name == p.name) else {
-            let missing: Vec<_> = c
+            let order: Vec<&str> = c.injects.iter().map(|i| i.name.as_str()).collect();
+            let missing: Vec<&str> = c
                 .injects
                 .iter()
                 .filter(|inject| !ctx.provides.iter().any(|b| b.name == inject.name))
+                .map(|i| i.name.as_str())
                 .collect();
-            let names = missing
-                .iter()
-                .map(|p| format!("`{}`", p.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let bindings = missing
-                .iter()
-                .map(|p| format!("`{} = …`", p.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let them = if missing.len() == 1 { "it" } else { "them" };
-            let message = format!(
-                "`{name}` injects {names}, and no component above this use provides {them}: \
-                             in this component or one that uses it, write a `provide` section with \
-                             {bindings} indented under it"
-            );
-            ctx.refuse("syntax-missing-provide", message, *span);
+            ctx.refuse_names("syntax-missing-provide", *span, &order, &missing, |all| {
+                let names = all
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let bindings = all
+                    .iter()
+                    .map(|n| format!("`{n} = …`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let them = if all.len() == 1 { "it" } else { "them" };
+                format!(
+                    "`{name}` injects {names}, and no component above this use provides {them}: \
+                     in this component or one that uses it, write a `provide` section with \
+                     {bindings} indented under it"
+                )
+            });
             child_subst.insert(p.name.clone(), absent(*span));
             continue;
         };
@@ -212,11 +217,17 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
     let n = *ctx.counter;
     let owner = ctx.arms.last().copied().unwrap_or(Owner::Instance);
     let instance = if ctx.capture_sites {
+        // A group is a sibling of the uses in its fill, so sharing through it
+        // reaches the same ancestors and the group besides.
+        debug_assert!(ctx
+            .group
+            .is_none_or(|g| ctx.instances[g as usize].parent == Some(ctx.instance)));
         let instance = ctx.instances.len() as u32;
         ctx.instances.push(Instance {
             component: name.clone(),
             parent: Some(ctx.instance),
             span: *span,
+            group: ctx.group,
         });
         instance
     } else {
@@ -233,9 +244,11 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
             ctx.thunks.push(Thunk {
                 name: format!("@argument:{}#{n}", prop.name),
                 expr: expr.clone(),
+                action_expr: None,
                 owner,
                 instance,
                 span: prop.span,
+                cached: false,
             });
         }
     }
@@ -372,16 +385,6 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
             (target, held, binding.map_or(value.span(), |a| a.span)),
         );
     }
-    for action in &c.actions {
-        child_subst.insert(
-            action.name.clone(),
-            Expr::Call(
-                names[&action.name].clone(),
-                captures.iter().map(|(_, value, _)| value.clone()).collect(),
-                *span,
-            ),
-        );
-    }
     // Resolve derives in the child's own scope before substituting
     // parent expressions for props. That distinction is what
     // keeps a parent `a` passed through a prop from being mistaken
@@ -393,90 +396,9 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
         ctx.errors.push(e);
         c.derives.iter().map(|d| (d, absent(d.span))).collect()
     });
-    let resolved: Vec<Expr> = {
-        let mut base = Subst::new(&child_subst, records).with_value_only(&value_names);
-        derives
-            .iter()
-            .map(|(_, expr)| subst_expr(expr, &mut base))
-            .collect()
-    };
-    for ((derive, _), expr) in derives.iter().zip(resolved) {
-        ctx.thunks.push(Thunk {
-            name: lifted(&derive.name),
-            expr: expr.clone(),
-            owner,
-            instance,
-            span: derive.span,
-        });
-        child_subst.insert(derive.name.clone(), expr);
-    }
-    let mut child = Subst::new(&child_subst, records).with_value_only(&value_names);
-    for r in &owned {
-        ctx.extra_resources.push((
-            ResourceDecl {
-                name: names[&r.name].clone(),
-                args: r.args.iter().map(|a| subst_expr(a, &mut child)).collect(),
-                gate: r.gate.as_ref().map(|g| subst_expr(g, &mut child)),
-                ..(*r).clone()
-            },
-            owner,
-            instance,
-        ));
-    }
-    // A `then` runs its lifted action with the captured props a handler
-    // would pass, read where the instance was made.
-    let then_args: Vec<Expr> = captures.iter().map(|(_, value, _)| value.clone()).collect();
-    for m in &c.mutations {
-        let lift = |name: &String| names.get(name).cloned().unwrap_or_else(|| name.clone());
-        ctx.extra_mutations.push((
-            MutationDecl {
-                name: names[&m.name].clone(),
-                refreshes: m.refreshes.iter().map(|(r, s)| (lift(r), *s)).collect(),
-                then: m.then.as_ref().map(|(a, s)| (lift(a), *s)),
-                ..m.clone()
-            },
-            owner,
-            instance,
-            if m.then.is_some() {
-                then_args.clone()
-            } else {
-                Vec::new()
-            },
-        ));
-    }
-    for t in &c.tasks {
-        ctx.extra_tasks.push((
-            crate::Task {
-                name: lifted(&t.name),
-                gate: t.gate.as_ref().map(|e| subst_expr(e, &mut child)),
-                key: t.key.as_ref().map(|e| subst_expr(e, &mut child)),
-                timer: (
-                    t.timer.0.clone(),
-                    names
-                        .get(&t.timer.1)
-                        .cloned()
-                        .unwrap_or_else(|| t.timer.1.clone()),
-                    t.timer.2,
-                ),
-                ..t.clone()
-            },
-            owner,
-            instance,
-            then_args.clone(),
-        ));
-    }
-    for st in &c.states {
-        ctx.extra_states.push((
-            Binding {
-                name: names[&st.name].clone(),
-                expr: subst_expr(&st.expr, &mut child),
-                span: st.span,
-            },
-            owner,
-            instance,
-        ));
-    }
-    for a in &c.actions {
+    // Lift action bodies first so each action captures only the props and
+    // curried action args it (or a callee) reads.
+    let (component_names, action_resolved) = {
         let mut action_subst = BTreeMap::new();
         for (param, _, source_name) in captures.iter().filter(|(_, _, n)| !n.is_empty()) {
             action_subst.insert(
@@ -509,43 +431,187 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
                 .map(|(_, expr)| subst_expr(expr, &mut base))
                 .collect()
         };
-        for ((derive, _), expr) in derives.iter().zip(resolved) {
-            action_subst.insert(derive.name.clone(), expr);
+        for ((derive, _), expr) in derives.iter().zip(&resolved) {
+            action_subst.insert(derive.name.clone(), expr.clone());
         }
-        // A callee of this component reads these names as its
-        // caller does: its body is substituted with all of them.
-        let component_names = action_subst.clone();
-        // An action's declared parameters are still the
-        // innermost binders and shadow same-named captures.
-        for param in &a.params {
-            action_subst.remove(&param.name);
-        }
-        let body = subst_stmts(
-            &a.body,
-            &mut Subst::new(&action_subst, records)
-                .with_value_only(&value_names)
-                .into_calls(&component_names),
-            &names,
-        );
-        let held: Vec<(String, crate::Span)> = captures
+        (action_subst, resolved)
+    };
+    let raw_bodies: Vec<Vec<Stmt>> = c
+        .actions
+        .iter()
+        .map(|a| {
+            // An action's declared parameters are still the
+            // innermost binders and shadow same-named captures.
+            let mut action_subst = component_names.clone();
+            for param in &a.params {
+                action_subst.remove(&param.name);
+            }
+            let body = subst_stmts(
+                &a.body,
+                &mut Subst::new(&action_subst, records)
+                    .with_value_only(&value_names)
+                    .into_calls(&component_names),
+                &names,
+            );
+            call_marked(body, &called)
+        })
+        .collect();
+    // Each lifted action takes only the captures its body and its expanded
+    // same-component callees read. Taking them all gave every handler of a use
+    // the whole prop list, evaluated at each event (expo/exact#3935).
+    let curried_caps: Vec<(String, Expr, Owner)> = captures
+        .iter()
+        .filter(|(p, _, _)| p.ty.is_none())
+        .map(|(p, arg, _)| (p.name.clone(), arg.clone(), owner))
+        .collect();
+    if !curried_caps.is_empty() {
+        ctx.pruned_captures.insert(instance, curried_caps);
+    }
+    let action_caps: Vec<Vec<usize>> = raw_bodies
+        .iter()
+        .map(|body| used_captures(body, &captures))
+        .collect();
+    let args_for = |target: &str| match c.actions.iter().position(|a| a.name == target) {
+        Some(i) => action_caps[i]
             .iter()
-            .map(|(param, _, _)| (param.name.clone(), param.span))
+            .map(|&k| captures[k].1.clone())
+            .collect(),
+        None => Vec::new(),
+    };
+    for action in &c.actions {
+        child_subst.insert(
+            action.name.clone(),
+            Expr::Call(names[&action.name].clone(), args_for(&action.name), *span),
+        );
+    }
+    let shared_props: BTreeSet<String> = c
+        .props
+        .iter()
+        .chain(&c.injects)
+        .filter(|p| !p.ty.as_ref().is_some_and(is_action))
+        .filter(|p| computed(&child_subst[&p.name]))
+        .filter(|p| !reads_clock(&child_subst[&p.name], ctx.file, &mut BTreeSet::new()))
+        .map(|p| p.name.clone())
+        .collect();
+    let resolved: Vec<Expr> = {
+        let mut base = Subst::new(&child_subst, records).with_value_only(&value_names);
+        derives
+            .iter()
+            .map(|(_, expr)| {
+                let expr = derives::share_props(expr, &shared_props);
+                subst_expr(&expr, &mut base)
+            })
+            .collect()
+    };
+    for (((derive, _), expr), action_expr) in derives.iter().zip(resolved).zip(action_resolved) {
+        ctx.thunks.push(Thunk {
+            name: lifted(&derive.name),
+            expr: expr.clone(),
+            action_expr: Some(action_expr),
+            owner,
+            instance,
+            span: derive.span,
+            cached: true,
+        });
+        child_subst.insert(derive.name.clone(), expr);
+    }
+    let mut child = Subst::new(&child_subst, records).with_value_only(&value_names);
+    for r in &owned {
+        ctx.extra_resources.push((
+            ResourceDecl {
+                name: names[&r.name].clone(),
+                args: r.args.iter().map(|a| subst_expr(a, &mut child)).collect(),
+                gate: r.gate.as_ref().map(|g| subst_expr(g, &mut child)),
+                ..(*r).clone()
+            },
+            owner,
+            instance,
+        ));
+    }
+    // A `then` runs its lifted action with the captured props a handler
+    // would pass, read where the instance was made.
+    for m in &c.mutations {
+        let lift = |name: &String| names.get(name).cloned().unwrap_or_else(|| name.clone());
+        ctx.extra_mutations.push((
+            MutationDecl {
+                name: names[&m.name].clone(),
+                refreshes: m.refreshes.iter().map(|(r, s)| (lift(r), *s)).collect(),
+                then: m.then.as_ref().map(|(a, s)| (lift(a), *s)),
+                ..m.clone()
+            },
+            owner,
+            instance,
+            m.then
+                .as_ref()
+                .map(|(a, _)| args_for(a))
+                .unwrap_or_default(),
+        ));
+    }
+    for t in &c.tasks {
+        ctx.extra_tasks.push((
+            crate::Task {
+                name: lifted(&t.name),
+                gate: t.gate.as_ref().map(|e| subst_expr(e, &mut child)),
+                key: t.key.as_ref().map(|e| subst_expr(e, &mut child)),
+                timer: (
+                    subst_expr(&t.timer.0, &mut child),
+                    names
+                        .get(&t.timer.1)
+                        .cloned()
+                        .unwrap_or_else(|| t.timer.1.clone()),
+                    t.timer.2,
+                ),
+                ..t.clone()
+            },
+            owner,
+            instance,
+            args_for(&t.timer.1),
+        ));
+    }
+    for st in &c.states {
+        ctx.extra_states.push((
+            Binding {
+                name: names[&st.name].clone(),
+                expr: subst_expr(&st.expr, &mut child),
+                span: st.span,
+            },
+            owner,
+            instance,
+        ));
+    }
+    let callee_caps: BTreeMap<&str, Vec<(&str, crate::Span)>> = c
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let held = action_caps[i]
+                .iter()
+                .map(|&k| (captures[k].0.name.as_str(), captures[k].0.span))
+                .collect();
+            (names[&a.name].as_str(), held)
+        })
+        .collect();
+    for (i, (a, body)) in c.actions.iter().zip(raw_bodies).enumerate() {
+        let held: BTreeSet<&str> = action_caps[i]
+            .iter()
+            .map(|&k| captures[k].0.name.as_str())
             .collect();
         ctx.extra_actions.push((
             Action {
                 name: names[&a.name].clone(),
-                params: captures
+                params: action_caps[i]
                     .iter()
-                    .map(|(param, _, _)| param.clone())
+                    .map(|&k| captures[k].0.clone())
                     .chain(a.params.iter().cloned())
                     .collect(),
-                body: call_marked(with_captures(body, &held), &called),
+                body: with_captures(body, &callee_caps, &held),
                 span: a.span,
             },
             owner,
             instance,
         ));
     }
+    debug_assert!(c.slot || c.exposes.is_empty());
     if !children.is_empty() && !c.slot {
         ctx.refuse(
             "syntax-no-slot",
@@ -553,16 +619,61 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
             children[0].span(),
         );
     }
+    // An equal span (file included) is this same line from an enclosing use
+    // of the same component, which the nearer use shadows (LLP 1006 §2).
+    let taken: Vec<&str> = c
+        .exposes
+        .iter()
+        .filter(|b| {
+            let supplier = ctx.provides.iter().rev().find(|p| p.name == b.name);
+            supplier.is_some_and(|p| p.span != b.span)
+        })
+        .map(|b| b.name.as_str())
+        .collect();
+    if !taken.is_empty() {
+        let order: Vec<&str> = c.exposes.iter().map(|b| b.name.as_str()).collect();
+        ctx.refuse_names("syntax-slot-name-taken", *span, &order, &taken, |all| {
+            let names = all
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let them = if all.len() == 1 { "it" } else { "them" };
+            format!(
+                "`{name}`'s `slot` lists {names}, and a `provide` section or another component's \
+                 `slot` already supplies {them} at this use: a slot never overrides a name its \
+                 caller supplies, so rename {them} in one of the two"
+            )
+        });
+    }
     // The fill is the use site's: inlined in this scope, at each
     // `children` node of the child's view that renders it.
     let fill = (c.slot && !ctx.discarded_slots.contains(name)).then(|| {
+        let mut provides = ctx.provides.clone();
+        let nodes = if c.exposes.is_empty() {
+            children.clone()
+        } else {
+            provides.extend(substitute_providers(&c.exposes, &mut child));
+            rename_nodes(
+                children,
+                &BTreeMap::new(),
+                n,
+                ctx.discarded_slots,
+                &mut ctx.source_keys,
+            )
+        };
         Rc::new(Fill {
-            nodes: children.clone(),
+            nodes,
             subst: subst.map().clone(),
             value_only: subst.value_only.clone(),
-            provides: ctx.provides.clone(),
+            provides,
             outer: ctx.fill.clone(),
             instance: ctx.instance,
+            group: if c.exposes.is_empty() {
+                ctx.group
+            } else {
+                Some(instance)
+            },
             path: ctx.path.clone(),
         })
     });
@@ -574,7 +685,7 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
         ctx.discarded_slots,
         &mut ctx.source_keys,
     );
-    share_instance_props(c, &mut renamed, &child_subst, &derives, &value_names, ctx);
+    share_instance_props(c, &mut renamed, &shared_props, ctx);
     let provides = substitute_providers(&c.provides, &mut child);
     Some(Prepared {
         view: renamed,
@@ -587,32 +698,17 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
 }
 
 /// Share the instance's repeated computed prop and inject reads in its
-/// renamed view (`share_view_props`).
+/// renamed view (`share_view_props`), leaving child derive reads intact so
+/// lowering shares and caches their bodies per instance.
 fn share_instance_props(
     c: &Component,
     renamed: &mut [Node],
-    child_subst: &BTreeMap<String, Expr>,
-    derives: &[(&Binding, Expr)],
-    value_names: &BTreeSet<String>,
+    shared: &BTreeSet<String>,
     ctx: &Ctx<'_>,
 ) {
-    let shared: BTreeSet<_> = c
-        .props
-        .iter()
-        .chain(&c.injects)
-        .filter(|p| !p.ty.as_ref().is_some_and(is_action))
-        .filter(|p| computed(&child_subst[&p.name]))
-        .filter(|p| !reads_clock(&child_subst[&p.name], ctx.file, &mut BTreeSet::new()))
-        .map(|p| p.name.clone())
-        .collect();
     if shared.is_empty() {
         return;
     }
-    let derive_map = derives
-        .iter()
-        .map(|(d, e)| (d.name.clone(), e.clone()))
-        .collect();
-    let mut derive_subst = Subst::new(&derive_map, ctx.records).with_value_only(value_names);
     let actions = c
         .actions
         .iter()
@@ -625,7 +721,7 @@ fn share_instance_props(
                 .map(|p| p.name.clone()),
         )
         .collect();
-    share_view_props(renamed, &mut derive_subst, &shared, &actions, ctx.file);
+    share_view_props(renamed, shared, &actions, ctx.file);
 }
 
 fn computed(mut e: &Expr) -> bool {
@@ -670,7 +766,6 @@ fn reads_clock(e: &Expr, file: &File, seen: &mut BTreeSet<String>) -> bool {
 /// action reference keeps the shape its callee calls.
 fn share_view_props(
     nodes: &mut [Node],
-    derives: &mut Subst<'_, Expr>,
     shared: &BTreeSet<String>,
     actions: &BTreeSet<String>,
     file: &File,
@@ -678,7 +773,7 @@ fn share_view_props(
     let names_action =
         |e: &Expr| matches!(e, Expr::Ident(n, _) | Expr::Call(n, _, _) if actions.contains(n));
     for node in nodes {
-        let mut share = |e: &Expr| derives::share_props(&subst_expr(e, derives), shared);
+        let mut share = |e: &Expr| derives::share_props(e, shared);
         match node {
             Node::Element {
                 tag,
@@ -687,7 +782,7 @@ fn share_view_props(
                 ..
             } => {
                 for e in positional {
-                    *e = map_positional(tag, e, &mut share);
+                    *e = map_positional(tag, e, share);
                 }
                 for attr in attrs {
                     if names_action(&attr.value) {
@@ -718,16 +813,18 @@ fn share_view_props(
             Node::Children { .. } => {}
         }
         for children in node.child_lists_mut() {
-            share_view_props(children, derives, shared, actions, file);
+            share_view_props(children, shared, actions, file);
         }
     }
 }
 
+/// `slot` components whose views reach `children` directly or through another
+/// rendered slot.
 // The least fixed point matters for cycles: a slot reached again through a
 // recursive component only renders a fill if another path reaches `children`.
 // Each component is scanned once per newly proven renderer, so empty fills
 // cannot cause an unbounded recursive search during the depth preflight.
-pub(super) fn discarded_slots(file: &crate::File) -> BTreeSet<String> {
+pub(super) fn rendered_slots(file: &crate::File) -> BTreeSet<String> {
     let mut rendered = BTreeSet::new();
     loop {
         let mut changed = false;
@@ -744,6 +841,13 @@ pub(super) fn discarded_slots(file: &crate::File) -> BTreeSet<String> {
             break;
         }
     }
+    rendered
+}
+
+pub(super) fn discarded_slots_from(
+    file: &crate::File,
+    rendered: &BTreeSet<String>,
+) -> BTreeSet<String> {
     file.components
         .iter()
         // A slotless component renders no fill either: its children are an
@@ -753,25 +857,19 @@ pub(super) fn discarded_slots(file: &crate::File) -> BTreeSet<String> {
         .collect()
 }
 
+/// The components whose views never render the fill of a use: one without
+/// `slot`, or one whose every `children` node is in the fill of a use of a
+/// component that discards it.
+pub fn discarded_slots(file: &crate::File) -> BTreeSet<String> {
+    discarded_slots_from(file, &rendered_slots(file))
+}
+
 fn renders_fill(nodes: &[Node], rendered: &BTreeSet<String>) -> bool {
-    let mut pending: Vec<_> = nodes.iter().collect();
-    while let Some(node) = pending.pop() {
-        match node {
-            Node::Children { .. } => return true,
-            Node::Element { children, .. } => pending.extend(children),
-            Node::When {
-                then, otherwise, ..
-            } => pending.extend(then.iter().chain(otherwise)),
-            Node::Each { body, .. } => pending.extend(body),
-            Node::Match { some, none, .. } => pending.extend(some.1.iter().chain(none)),
-            Node::Use { name, children, .. } => {
-                if !children.is_empty() && rendered.contains(name) {
-                    pending.extend(children);
-                }
-            }
-        }
-    }
-    false
+    Node::walk_with(nodes, (), |node, _| match node {
+        Node::Use { name, .. } if !rendered.contains(name) => [None, None],
+        _ => [Some(()), Some(())],
+    })
+    .any(|(node, _)| matches!(node, Node::Children { .. }))
 }
 
 fn exceeds_site_budget(
@@ -815,4 +913,25 @@ fn exceeds_site_budget(
         }
     }
     false
+}
+
+/// Indices of `captures` read anywhere in `stmts` (expanded same-component
+/// `Stmt::Call` bodies and marked `@call:` arguments included).
+fn used_captures(stmts: &[Stmt], captures: &[(Param, Expr, String)]) -> Vec<usize> {
+    let mut exprs = Vec::new();
+    stmt_exprs(stmts, &mut exprs);
+    let read: BTreeSet<&str> = exprs
+        .into_iter()
+        .flat_map(Expr::walk)
+        .filter_map(|n| match n {
+            Expr::Ident(s, _) if s.starts_with("@capture:") => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    captures
+        .iter()
+        .enumerate()
+        .filter(|(_, (p, _, _))| read.contains(p.name.as_str()))
+        .map(|(i, _)| i)
+        .collect()
 }

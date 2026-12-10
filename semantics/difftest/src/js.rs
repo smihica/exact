@@ -152,10 +152,7 @@ fn event(e: &Event) -> String {
 /// events, and what the oracle answered and held when the run ended. The
 /// oracle is one thread's, so a run is recorded on the thread that made it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Recorded {
-    json: String,
-    missing_at_boot: BTreeSet<String>,
-}
+pub struct Recorded(String);
 
 /// A case the runner has run already: its observation and its record.
 pub(crate) type Run<'a> = (&'a [String], &'a Recorded);
@@ -181,7 +178,7 @@ impl Ready {
             .collect();
         let open = self
             .json
-            .json
+            .0
             .strip_suffix('}')
             .expect("the case is an object");
         format!(
@@ -240,8 +237,9 @@ fn prepare(
         Some((rust, recorded)) => (rust.to_vec(), recorded.clone()),
         None => {
             let plan = crate::plan_of(case, plan).map_err(JsVerdict::Refused)?;
-            let (rust, data) =
-                observe::run(plan.clone(), Oracle::for_case(&plan, case), &case.events);
+            let mut oracle = Oracle::for_case(&plan, case);
+            oracle.web_host = true;
+            let (rust, data) = observe::run(plan.clone(), oracle, &case.events);
             let recorded = record(&plan, case, &data.expect("the oracle comes back"), &rust);
             (rust, recorded)
         }
@@ -301,32 +299,22 @@ pub(crate) fn record(
     let events: Vec<String> = events.iter().map(event).collect();
     // The device's store at launch, and the persisted states whose `store`
     // lines follow the slots (LLP 1116 D5).
-    let snapshot = data.snapshot();
-    let stored: Vec<String> = snapshot
+    let stored: Vec<String> = data
+        .snapshot()
         .iter()
         // Persisted states, which are text
         .map(|(k, v)| format!("{}:{}", string(k), string(&String::from_utf8_lossy(v))))
         .collect();
-    let mut missing_at_boot = BTreeSet::new();
     let persisted: Vec<String> = plan
         .slots
         .iter()
         .filter(|s| s.is_persisted())
         .map(|s| {
-            let name = plan.str(s.name);
-            let window = s.persist == exact_plan::PersistScope::Window;
-            let prefix = if window {
-                exact_runner::Store::WINDOW_STATE
-            } else {
-                exact_runner::Store::STATE
-            };
-            if !snapshot
-                .iter()
-                .any(|(key, _)| key.strip_prefix(prefix) == Some(name))
-            {
-                missing_at_boot.insert(name.to_owned());
-            }
-            format!("[{},{window}]", string(name))
+            format!(
+                "[{},{}]",
+                string(plan.str(s.name)),
+                s.persist == exact_plan::PersistScope::Window
+            )
         })
         .collect();
     let launch_answers: Vec<_> = case.answers.iter().map(|(name, _)| name.as_str()).collect();
@@ -361,7 +349,7 @@ pub(crate) fn record(
         .platform
         .map(|p| format!(",\"platform\":{}", string(p.name())))
         .unwrap_or_default();
-    let json = format!(
+    Recorded(format!(
         "{{\"hostSources\":[{}],\"launchAnswers\":[{}],\"events\":[{}],\"answers\":[{}],\"facts\":{{{}}},\"stored\":{{{}}},\"persisted\":[{}],\"commandTypes\":[{}]{}}}",
         hosts.join(","),
         launch_answers.join(","),
@@ -372,11 +360,7 @@ pub(crate) fn record(
         persisted.join(","),
         command_types.join(","),
         platform_field
-    );
-    Recorded {
-        json,
-        missing_at_boot,
-    }
+    ))
 }
 
 /// What a driver process printed, and whether it exited well.
@@ -476,7 +460,7 @@ fn field(line: &serde_json::Value, name: &str) -> Option<Vec<String>> {
     }
 }
 
-fn verdict(rust: &[String], text: &str, missing_at_boot: &BTreeSet<String>) -> JsVerdict {
+fn verdict(rust: &[String], text: &str) -> JsVerdict {
     // The JS module exposes no commit trace. Compare configurations and
     // outcomes, omitting `ran` lines on both sides (LLP 1148 D3), with the
     // runner's `due` steps folded into their inputs', as the JS target
@@ -523,37 +507,10 @@ fn verdict(rust: &[String], text: &str, missing_at_boot: &BTreeSet<String>) -> J
             b.clone_from(a);
         }
     }
-    let j = keep(&js);
-    // The runner saves initial values at boot. JS may leave those keys absent.
-    let initial_store: BTreeMap<_, _> = r
-        .iter()
-        .skip(1)
-        .take_while(|line| !line.starts_with("== "))
-        .filter_map(|line| {
-            let (name, _) = line.strip_prefix("store ")?.split_once(' ')?;
-            missing_at_boot.contains(name).then_some((name, line))
-        })
-        .collect();
     // A question the runner never asked shows as a `#` note; it counts only
     // where the lines differ (inside a commit both refuse, the order of
     // what each evaluates before refusing is not observable).
-    // Once JS stores a key, later steps must keep it present; only `getItem() === null`
-    // emits `store <name> -` (drive.mjs `observeStore`), so corrupt bytes never match.
-    let mut present = BTreeSet::new();
-    let first = r
-        .iter()
-        .zip(&j)
-        .position(|(a, b)| {
-            if let Some((name, val)) = b.strip_prefix("store ").and_then(|s| s.split_once(' ')) {
-                if val != "-" {
-                    present.insert(name);
-                } else if !present.contains(name) && initial_store.get(name) == Some(&a) {
-                    return false;
-                }
-            }
-            a != b
-        })
-        .or_else(|| (r.len() != j.len()).then(|| r.len().min(j.len())));
+    let first = crate::first_difference(&r, &keep(&js));
     if let Some(why) = list.filter(|_| first.is_none()) {
         return JsVerdict::Outside { why, js };
     }
@@ -579,23 +536,29 @@ fn asked(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The runner's answer for a driver's `sin:<bits>` or `cos:<bits>` key, as
-/// its bits: `exact_motion::math`, the runner's pinned libm.
+/// The runner's answer for a driver's `<fn>:<bits>` or `atan2:<ybits>:<xbits>`
+/// key, as its bits: `exact_motion::math`, the runner's pinned libm.
 fn libm(key: &str) -> Option<String> {
-    let (f, bits) = key.split_once(':')?;
-    let x = f64::from_bits(u64::from_str_radix(bits, 16).ok()?);
+    let hex = |s| u64::from_str_radix(s, 16).ok().map(f64::from_bits);
+    let (f, rest) = key.split_once(':')?;
     let y = match f {
-        "sin" => exact_motion::math::sin(x),
-        "cos" => exact_motion::math::cos(x),
+        "sin" => exact_motion::math::sin(hex(rest)?),
+        "cos" => exact_motion::math::cos(hex(rest)?),
+        "cbrt" => exact_motion::math::cbrt(hex(rest)?),
+        "exp" => exact_motion::math::exp(hex(rest)?),
+        "atan2" => {
+            let (yb, xb) = rest.split_once(':')?;
+            exact_motion::math::atan2(hex(yb)?, hex(xb)?)
+        }
         _ => return None,
     };
     Some(format!("{:016x}", y.to_bits()))
 }
 
-/// How many times a case is driven at most while it asks for `sin` or
-/// `cos` of inputs not yet answered: each drive answers the inputs the one
-/// before it reached, so a chain of `n` trig results takes `n + 1`. A case
-/// still asking after the last is a driver error, never scored.
+/// How many times a case is driven at most while it asks for `sin`, `cos`,
+/// `cbrt` or `atan2` of inputs not yet answered: each drive answers the inputs
+/// the one before it reached, so a chain of `n` libm results takes `n + 1`. A
+/// case still asking after the last is a driver error, never scored.
 const TRIG_ROUNDS: usize = 32;
 
 /// Run `cases` on the runner and the JS target, `batch` cases per driver
@@ -706,8 +669,8 @@ fn run_chunk(
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let files: BTreeSet<&Path> = ready.iter().map(|r| r.file.as_path()).collect();
     let programs: Vec<&str> = files.iter().map(|f| bundles[f].as_str()).collect();
-    // Drive every case, then again each that asked for `sin` or `cos` of an
-    // input the harness had not answered, with those answered.
+    // Drive every case, then again each that asked for `sin`, `cos`, `cbrt` or
+    // `atan2` of an input the harness had not answered, with those answered.
     let mut trig: Vec<Trig> = vec![Trig::new(); ready.len()];
     let mut lines: Vec<String> = vec![String::new(); ready.len()];
     let mut pending: Vec<usize> = (0..ready.len()).collect();
@@ -744,11 +707,11 @@ fn run_chunk(
         .map(|(i, r)| {
             if pending.contains(&i) {
                 JsVerdict::Error(format!(
-                    "sin or cos inputs still unanswered after {TRIG_ROUNDS} drives: {}",
+                    "libm inputs still unanswered after {TRIG_ROUNDS} drives: {}",
                     asked(&lines[i]).join(" ")
                 ))
             } else {
-                verdict(&r.rust, &lines[i], &r.json.missing_at_boot)
+                verdict(&r.rust, &lines[i])
             }
         })
         .collect())
@@ -894,6 +857,7 @@ mod tests {
             stored: false,
             launch: Default::default(),
             prerendered: false,
+            web_host: false,
         };
         let verdicts = [JsVerdict::Refused("syntax error".into())];
         assert!(!report(
@@ -930,7 +894,7 @@ mod tests {
             "slot ready false".into(),
         ];
         let json = serde_json::json!({ "lines": lines.iter().filter(|l: &&String| !l.starts_with("ran ")).collect::<Vec<_>>() });
-        let JsVerdict::Agree { js } = verdict(&lines, &json.to_string(), &BTreeSet::new()) else {
+        let JsVerdict::Agree { js } = verdict(&lines, &json.to_string()) else {
             panic!("configurations agree")
         };
         let properties =
@@ -954,17 +918,14 @@ mod tests {
             vec!["== boot".into(), "outcome ok".into(), line.into()]
         };
         for line in ["view \"t\" -", "view \"t\" \"\""] {
-            let JsVerdict::Agree { js } = verdict(&rust(line), &js, &BTreeSet::new()) else {
+            let JsVerdict::Agree { js } = verdict(&rust(line), &js) else {
                 panic!("{line}");
             };
             assert_eq!(js[2], line);
         }
         for line in ["view \"t\" \"x\"", "view \"u\" -"] {
             assert!(
-                matches!(
-                    verdict(&rust(line), &js, &BTreeSet::new()),
-                    JsVerdict::Diverge { at: 2, .. }
-                ),
+                matches!(verdict(&rust(line), &js), JsVerdict::Diverge { at: 2, .. }),
                 "{line}"
             );
         }
@@ -985,51 +946,9 @@ mod tests {
             "lines": ["== boot", "outcome ok", "== land", "outcome ok", "slot playing true"]
         });
         assert!(matches!(
-            verdict(&rust, &json.to_string(), &BTreeSet::new()),
+            verdict(&rust, &json.to_string()),
             JsVerdict::Agree { .. }
         ));
-    }
-
-    #[test]
-    fn web_store_allows_absence_only_for_a_missing_key_at_its_initial_value() {
-        let rust = [
-            "== boot",
-            "store enabled false",
-            "store seeded true",
-            "== clock +20",
-            "store enabled false",
-            "store seeded true",
-            "== clock +10",
-            "store enabled true",
-            "store seeded true",
-            "== clock +10",
-            "store enabled false",
-            "store seeded true",
-        ]
-        .map(str::to_owned);
-        let missing = BTreeSet::from(["enabled".to_owned()]);
-        let compare = |js: &[String]| {
-            verdict(
-                &rust,
-                &serde_json::json!({ "lines": js }).to_string(),
-                &missing,
-            )
-        };
-        let mut js = rust.clone();
-        js[1] = "store enabled -".into();
-        assert!(matches!(compare(&js), JsVerdict::Agree { .. }));
-        for (index, line) in [
-            (1, "store enabled ?\"{\""),
-            (2, "store seeded -"),
-            (4, "store enabled true"),
-            (7, "store enabled -"),
-            (7, "store different true"),
-            (10, "store enabled -"),
-        ] {
-            let mut js = js.clone();
-            js[index] = line.into();
-            assert!(matches!(compare(&js), JsVerdict::Diverge { at, .. } if at == index));
-        }
     }
 
     /// Compiling is the `--prepare` process's alone: a stand-in for the
@@ -1047,6 +966,7 @@ mod tests {
             stored: false,
             launch: Default::default(),
             prerendered: false,
+            web_host: false,
         };
         let cases = ["a", "b", "a", "b", "a"].map(case);
         let (prepared, batches) = (
@@ -1112,19 +1032,35 @@ mod tests {
         assert_ne!(of[0], of[1]);
     }
 
-    /// The driver's key for `sin(4)` answers the runner's bits, which
-    /// JavaScriptCore's `Math.sin` misses by one unit in the last place.
+    /// The driver's keys for `sin`, `cbrt` and `atan2` answer the runner's
+    /// bits, including `sin(4)` and `atan2(1, 5)` where JavaScriptCore's
+    /// `Math` misses by one unit in the last place.
     #[test]
     fn a_trig_key_answers_the_runners_bits() {
         let key = format!("sin:{:016x}", 4f64.to_bits());
         assert_eq!(libm(&key).as_deref(), Some("bfe837b9dddc1eae"));
+        assert_eq!(
+            libm(&format!("cbrt:{:016x}", (-8f64).to_bits())).as_deref(),
+            Some("c000000000000000")
+        );
+        assert_eq!(
+            libm(&format!("exp:{:016x}", 1f64.to_bits())).as_deref(),
+            Some("4005bf0a8b14576a")
+        );
+        assert_eq!(
+            libm(&format!(
+                "atan2:{:016x}:{:016x}",
+                1f64.to_bits(),
+                5f64.to_bits()
+            ))
+            .as_deref(),
+            Some("3fc94441f8f7260c")
+        );
+        assert_eq!(libm("atan2:3ff0000000000000"), None);
         assert_eq!(libm("tan:3fe0000000000000"), None);
         let ready = Ready {
             rust: Vec::new(),
-            json: Recorded {
-                json: "{\"events\":[]}".into(),
-                missing_at_boot: BTreeSet::new(),
-            },
+            json: Recorded("{\"events\":[]}".into()),
             file: PathBuf::from("a"),
         };
         assert_eq!(
@@ -1148,9 +1084,8 @@ mod tests {
             "ran task openBad poisoned".into(),
             "# Instance(Collection(\"estimated item height must be positive and finite\")) in view 5 (site 4)".into(),
         ];
-        let none = BTreeSet::new();
         assert!(matches!(
-            verdict(&rust_list, &js_ok, &none),
+            verdict(&rust_list, &js_ok),
             JsVerdict::Outside { js, .. } if js == ["== boot", "outcome ok"]
         ));
         let mut rust_due = rust_list[..2].to_vec();
@@ -1158,7 +1093,7 @@ mod tests {
         rust_due.extend_from_slice(&rust_list[5..]);
         rust_due.extend_from_slice(&rust_list[2..5]);
         assert!(matches!(
-            verdict(&rust_due, &js_ok, &none),
+            verdict(&rust_due, &js_ok),
             JsVerdict::Outside { js, .. } if js == ["== boot", "outcome ok"]
         ));
         let js_refuses_at_boot = serde_json::json!({
@@ -1166,7 +1101,7 @@ mod tests {
         })
         .to_string();
         assert!(matches!(
-            verdict(&rust_list, &js_refuses_at_boot, &none),
+            verdict(&rust_list, &js_refuses_at_boot),
             JsVerdict::Diverge { at: 1, .. }
         ));
         let js_extra_view_at_boot = serde_json::json!({
@@ -1174,7 +1109,7 @@ mod tests {
         })
         .to_string();
         assert!(matches!(
-            verdict(&rust_list, &js_extra_view_at_boot, &none),
+            verdict(&rust_list, &js_extra_view_at_boot),
             JsVerdict::Diverge { at: 2, .. }
         ));
 
@@ -1184,7 +1119,7 @@ mod tests {
             "# Instance(Trap(RangeCount { pc: 3, non_finite: false })) in view 1 (site 0) list option scrollBehavior".into(),
         ];
         assert!(matches!(
-            verdict(&rust_opt, &js_ok, &none),
+            verdict(&rust_opt, &js_ok),
             JsVerdict::Outside { js, .. } if js.is_empty()
         ));
 
@@ -1196,7 +1131,7 @@ mod tests {
             "# Trap(UnwrapNone { pc: 0 })".into(),
         ];
         assert!(matches!(
-            verdict(&rust_other, &js_ok, &none),
+            verdict(&rust_other, &js_ok),
             JsVerdict::Diverge { .. }
         ));
     }
@@ -1232,12 +1167,58 @@ mod tests {
             stored: false,
             launch: Default::default(),
             prerendered: false,
+            web_host: false,
         };
         let ready = prepare(&case, Path::new("app.contract"), None, None).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&ready.json.json).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&ready.json.0).unwrap();
         assert_eq!(
             json["events"],
             serde_json::json!([{"clock": {"$": "4024000000000000"}}])
+        );
+    }
+
+    #[test]
+    fn js_prepare_boots_runner_with_web_link_routing() {
+        let source = "\
+routes nav
+  home \"/\" render=build
+  other \"/other\" render=build
+
+component App
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main
+      text `${depth(nav)}` testId=\"depth\"
+      if top(nav).name == \"other\"
+        link href=\"/\" press=follow(\"/\") testId=\"to-home\"
+          text \"Home\"
+      else
+        link href=\"/other\" press=follow(\"/other\") testId=\"to-other\"
+          text \"Other\"
+";
+        let case = Case {
+            name: "web-link-revisit".into(),
+            seed: None,
+            path: None,
+            source: source.into(),
+            events: vec![
+                Event::Tap("to-other".into()),
+                Event::InputLand,
+                Event::Tap("to-home".into()),
+                Event::InputLand,
+            ],
+            answers: Vec::new(),
+            stored: false,
+            launch: Default::default(),
+            prerendered: false,
+            web_host: false,
+        };
+        let ready = prepare(&case, Path::new("app.contract"), None, None).unwrap();
+        let last = crate::chunks(&ready.rust).pop().unwrap();
+        assert!(
+            last.contains(&"view \"depth\" \"3\"".to_string()),
+            "js::prepare must boot the runner under Platform::Web so go follows links: {last:?}"
         );
     }
 }

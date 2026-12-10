@@ -13,6 +13,7 @@ export const APPLE_CUSTOM_TYPE_PREFIX = 'dev.exact.type.';
 export const MAX_CUSTOM_DATA_BYTES = 65_536;
 export const MAX_DROP_CUSTOM_BYTES = 1_048_576;
 export const MAX_DROP_CUSTOM_ITEMS = 256;
+export const MAX_FILE_ENDING_BYTES = 16;
 
 export const IANA_FILE_FAMILIES = new Set([
   'application',
@@ -27,8 +28,9 @@ export const IANA_FILE_FAMILIES = new Set([
   'video',
 ]);
 
-const textEncoder = new TextEncoder();
-const textDecoderFatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+let textEncoder, textDecoderFatal;
+const encodeUtf8 = (s) => (textEncoder ??= new TextEncoder()).encode(s);
+const decodeUtf8Fatal = (bytes) => (textDecoderFatal ??= new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })).decode(bytes);
 
 /** ASCII-only lowercasing (matching Rust `to_ascii_lowercase`). */
 const toAsciiLower = (s) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
@@ -153,12 +155,29 @@ export const isValidCustomData = (data) =>
   && utf8ByteLength(data, MAX_CUSTOM_DATA_BYTES) <= MAX_CUSTOM_DATA_BYTES
   && isWellFormedUnicode(data);
 
+/** Whether `ending` is a canonical lowercase file ending (`.csv`, `.tar.gz`):
+ * starts with `.`, 2 to 16 ASCII bytes of lowercase letters, digits, `+` or `.`,
+ * and does not end with `.` (LLP 1094.002 D2). */
+export function isValidFileEnding(ending) {
+  return (
+    typeof ending === 'string'
+    && ending.length >= 2
+    && ending.length <= MAX_FILE_ENDING_BYTES
+    && ending.charCodeAt(0) === 0x2e
+    && ending.charCodeAt(ending.length - 1) !== 0x2e
+    && /^\.[a-z0-9+.]+$/.test(ending)
+  );
+}
+
 const isValidMimeSubtype = (sub) => /^[a-z0-9][a-z0-9.+-]*$/.test(sub);
 
 function parseSingleToken(lower) {
   if (lower === 'files') return { kind: 'files', value: 'files' };
   if (lower === 'text/plain') return { kind: 'text', value: 'text/plain' };
   if (lower === 'text/uri-list') return { kind: 'url', value: 'text/uri-list' };
+  if (lower.startsWith('.')) {
+    return isValidFileEnding(lower) ? { kind: 'ending', value: lower } : null;
+  }
   if (lower.startsWith(CUSTOM_TYPE_PREFIX)) {
     return isValidCustomType(lower) ? { kind: 'custom', value: lower } : null;
   }
@@ -171,7 +190,8 @@ function parseSingleToken(lower) {
   return isValidMimeSubtype(sub) ? { kind: 'mime', value: lower } : null;
 }
 
-const isFilePredicate = (tok) => tok.kind === 'files' || tok.kind === 'wildcard' || tok.kind === 'mime';
+const isFilePredicate = (tok) =>
+  tok.kind === 'files' || tok.kind === 'wildcard' || tok.kind === 'mime' || tok.kind === 'ending';
 
 /** Strips optional MIME parameters (`;...`) and ASCII-lowercases a file MIME string. */
 export function normalizeMime(mime) {
@@ -191,6 +211,12 @@ export function tokenMatchesFileMime(tok, mime) {
   }
   if (tok.kind === 'mime') return lower === tok.value;
   return false;
+}
+
+/** Whether a file's name matches one parsed file ending token (ASCII case-insensitive suffix). */
+export function tokenMatchesFileName(tok, name) {
+  if (tok.kind !== 'ending' || typeof name !== 'string' || name.length < tok.value.length) return false;
+  return toAsciiLower(name).endsWith(tok.value);
 }
 
 /** Parses a compile-time literal `dropAccept` string strictly per D2 and D8. */
@@ -264,7 +290,7 @@ export function encodeDropReject(values) {
   const HEX = '0123456789ABCDEF';
   let out = '';
   for (const v of values) {
-    for (const b of textEncoder.encode(String(v))) {
+    for (const b of encodeUtf8(String(v))) {
       const unreserved =
         (b >= 0x30 && b <= 0x39)
         || (b >= 0x41 && b <= 0x5a)
@@ -303,12 +329,12 @@ function percentDecodeUtf8(part) {
     } else {
       let j = i + 1;
       while (j < part.length && part.charCodeAt(j) !== 0x25 && part.charCodeAt(j) >= 0x80) j++;
-      for (const b of textEncoder.encode(part.slice(i, j))) bytes.push(b);
+      for (const b of encodeUtf8(part.slice(i, j))) bytes.push(b);
       i = j;
     }
   }
   try {
-    return textDecoderFatal.decode(new Uint8Array(bytes));
+    return decodeUtf8Fatal(new Uint8Array(bytes));
   } catch {
     return null;
   }
@@ -368,6 +394,19 @@ export function ruleAllowsFileMime(rule, mime) {
   return rule.tokens.some((tok) => tokenMatchesFileMime(tok, mime));
 }
 
+/** Whether `rule` accepts a regular file at release time by its concrete MIME types or delivered name (D4). */
+export function ruleAllowsFile(rule, mimes, name = null) {
+  if (!rule || rule.kind === 'omitted') return true;
+  if (rule.kind === 'none') return false;
+  const list = Array.isArray(mimes) ? mimes : (mimes ? [mimes] : []);
+  return rule.tokens.some((tok) => {
+    if (tok.kind === 'files') return true;
+    if (tok.kind === 'wildcard' || tok.kind === 'mime') return list.some((m) => tokenMatchesFileMime(tok, m));
+    if (tok.kind === 'ending') return name != null && tokenMatchesFileName(tok, name);
+    return false;
+  });
+}
+
 /** Selects the first matching custom token in `rule` declaration order from `offeredCustomTypes`. */
 export function winningCustomType(rule, offeredCustomTypes) {
   if (rule?.kind !== 'tokens' || !offeredCustomTypes?.length) return null;
@@ -392,6 +431,13 @@ export function itemMatchesFile(item, rule) {
         item.unknown_file_type
         || item.provisional_uri_list
         || (item.has_file && (item.file_mimes ?? []).some((m) => tokenMatchesFileMime(tok, m))),
+      );
+    }
+    if (tok.kind === 'ending') {
+      return Boolean(
+        item.unknown_file_name
+        || item.provisional_uri_list
+        || (item.has_file && item.file_name != null && tokenMatchesFileName(tok, item.file_name)),
       );
     }
     return false;
@@ -420,6 +466,13 @@ export function itemMatchesNonCustom(item, rule) {
         item.unknown_file_type
         || item.provisional_uri_list
         || (item.has_file && (item.file_mimes ?? []).some((m) => tokenMatchesFileMime(tok, m))),
+      );
+    }
+    if (tok.kind === 'ending') {
+      return Boolean(
+        item.unknown_file_name
+        || item.provisional_uri_list
+        || (item.has_file && item.file_name != null && tokenMatchesFileName(tok, item.file_name)),
       );
     }
     return false;

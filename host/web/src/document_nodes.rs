@@ -22,9 +22,14 @@ pub struct NodeMarks {
     pub bound: Vec<(u16, String, bool)>,
     /// Whether the runtime writes the element's `id` from a binding.
     pub id: bool,
+    /// Whether the element's literal SVG `id` repeats under a `for` and takes a per-view DOM id.
+    pub each_id: bool,
     /// The texts a bound style row's binding can give it that the runtime writes as given and the kernel holds
-    /// in another form ([`kept_as`]), by the row.
+    /// in another form ([`kept_as`]), by the row: listed where the binding gives nothing but literals.
     pub texts: Vec<(u16, String)>,
+    /// Literal SVG reference targets resolved in the template tree: `(row, authored_id, target_view)`,
+    /// where `row == 0` is SVG `href` and `row == style_id as u16 + 1` is a CSS URL row.
+    pub refs: Vec<(u16, String, u32)>,
 }
 
 /// What a document writes for style row `id` while its binding gives it `text`, where the JavaScript runtime
@@ -110,8 +115,22 @@ pub(crate) fn z_index(style: &exact_kernel::StyleProps) -> Option<i32> {
 }
 
 const SAID: &str = "data-exact-said";
-/// The word a button's fill says (element.rs).
-const FILL: &str = "background-color";
+
+/// The said word (element.rs, button_css.rs) that the runtime's mark `mark` stands for beside a bound row
+/// (host/web-js `rows.rs` `style_row`).
+fn said(mark: &str) -> Option<&'static str> {
+    Some(match mark.strip_prefix("data-exact-")? {
+        "top-width" | "top-style" => "border-top",
+        "bottom-width" | "bottom-style" => "border-bottom",
+        "background-image" => "background-image",
+        "width" => "width",
+        "height" => "height",
+        "max-height" => "max-height",
+        "padding-left" | "padding-right" => "padding-inline",
+        "padding-top" | "padding-bottom" => "padding-block",
+        _ => return None,
+    })
+}
 
 impl NodeTables {
     /// The table `.gen/nodes.json` holds, without its media asset hashes;
@@ -161,12 +180,26 @@ impl NodeTables {
                         .collect::<Option<Vec<(u16, String)>>>()?,
                     None => Vec::new(),
                 };
+                let refs = match marks.get("refs") {
+                    Some(refs) => refs
+                        .as_array()?
+                        .iter()
+                        .map(|entry| {
+                            let row = u16::try_from(entry.get(0)?.as_u64()?).ok()?;
+                            let target = u32::try_from(entry.get(2)?.as_u64()?).ok()?;
+                            Some((row, entry.get(1)?.as_str()?.into(), target))
+                        })
+                        .collect::<Option<Vec<(u16, String, u32)>>>()?,
+                    None => Vec::new(),
+                };
                 let marks = NodeMarks {
                     class,
                     attrs,
                     bound,
                     id: marks.get("id").and_then(|id| id.as_bool()) == Some(true),
+                    each_id: marks.get("eachId").and_then(|id| id.as_bool()) == Some(true),
                     texts,
+                    refs,
                 };
                 Some((node.parse().ok()?, marks))
             })
@@ -231,11 +264,31 @@ impl NodeTables {
         self.nodes.get(&site.0).is_some_and(|marks| marks.id)
     }
 
-    /// The view a document for the JavaScript runtime names the DOM id of plan node `site`'s element for: the one
-    /// the runtime's template holds for that node (host/web-js `style.rs` `static_tree`). The element's literal
-    /// `id` and each reference to it are then what the runtime's `h` attributes and static class say, and
-    /// adopting them writes neither. The elements a `for` makes of one node share that DOM id, as they do in the
-    /// runtime, and a reference in any of them reaches the first in the document.
+    /// Whether the element of plan node `site` has a literal SVG `id` under a `for`, so the runtime mints a
+    /// distinct DOM id per instance and the render host names each copy for its own kernel view.
+    pub fn per_view_id(&self, site: exact_plan::NodesId) -> bool {
+        self.nodes.get(&site.0).is_some_and(|marks| marks.each_id)
+    }
+
+    /// Template-resolved target view for a literal SVG reference (`row == 0` for `href`,
+    /// `row == style_id as u16 + 1` for a CSS URL row) when the target lives in an unmounted arm.
+    pub fn static_ref(
+        &self,
+        site: exact_plan::NodesId,
+        row: u16,
+        id: &str,
+    ) -> Option<exact_kernel::ViewId> {
+        self.nodes
+            .get(&site.0)?
+            .refs
+            .iter()
+            .find_map(|(r, name, to)| (*r == row && name == id).then_some(*to))
+    }
+
+    /// The view a document for the JavaScript runtime names the DOM id of plan node `site`'s element for when
+    /// it does not repeat under a `for`: the one the runtime's template holds for that node (host/web-js
+    /// `style.rs` `static_tree`). The element's literal `id` and each reference to it are then what the
+    /// runtime's `h` attributes and static class say, and adopting them writes neither.
     pub fn view(site: exact_plan::NodesId) -> exact_kernel::ViewId {
         site.0 + 1
     }
@@ -246,8 +299,9 @@ impl NodeTables {
     /// one answer, which is there while any of them says so. A bound font size adds to `style` the property
     /// its text style's fill is kept in, and a filled row that holds nothing is written as that property. A
     /// bound `z-index` is `data-exact-zi` with its integer ([`z_index`]), which paint.js reads. A bound row is
-    /// written as the text its binding gave it where the table lists one ([`NodeMarks::texts`]) that the node's
-    /// row holds, and no other listed text is held the same way.
+    /// written as a text the table lists for it ([`NodeMarks::texts`]) where the node's row holds what that
+    /// text is held as and no other listed text is held the same way. The table lists a row's texts only
+    /// where its binding gives nothing but literals, so the text is the one the binding gave.
     pub fn write(
         &self,
         site: u32,
@@ -256,32 +310,29 @@ impl NodeTables {
         style: &mut String,
     ) {
         use exact_kernel::StyleId;
+        // On the JS target, `data-exact-hidden` comes from the static template (`marks.attrs`)
+        // or a bound `display` row (`marks.bound`), never from an SSR-evaluated `@media` rule.
+        attrs.retain(|(n, _)| n != "data-exact-hidden");
         self.mark(site, attrs);
-        // The template's said words are the element's once the runtime adopts it: what a bound row says there is
-        // its mark (`bound`). The runtime adds two words to them, which the document keeps where the node says
-        // them: a button's bound fill, in front, when the pointer comes over it (button-fill.js), which adoption
-        // keeps, and a bound `appearance` at `none`, at the end (host/web-js `said.rs`).
-        let template = (self.nodes.get(&site))
-            .and_then(|marks| marks.attrs.iter().find(|(name, _)| name == SAID));
-        let said = attrs.iter_mut().find(|(name, _)| name == SAID);
-        if let (Some((_, template)), Some((_, Some(said)))) = (template, said) {
-            let adds = |word: &str| {
-                let has = |words: &str| words.split(' ').any(|w| w == word);
-                has(said) && !has(template)
-            };
-            let button = node.node_type == exact_kernel::NodeType::Pressable;
-            let (fill, appearance) = (button && adds(FILL), adds("appearance"));
-            *said = [
-                fill.then_some(FILL),
-                Some(template.as_str()),
-                appearance.then_some("appearance"),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" ");
+        // A word the kernel says of a bound row that the runtime marks instead (`bound`) is the mark's to say,
+        // as in the runtime's element: the sheets read either. The other words stay, a bound value's among
+        // them, which no template holds: a button's fill, an `appearance` at `none`, a tablist's `position`.
+        let marks = self.nodes.get(&site);
+        let bound = marks.map_or(&[][..], |marks| &marks.bound);
+        let template = marks.and_then(|marks| marks.attrs.iter().find(|(name, _)| name == SAID));
+        let template = template.map_or("", |(_, words)| words);
+        let marked = |word: &str| {
+            bound.iter().any(|(_, mark, _)| said(mark) == Some(word))
+                && !template.split(' ').any(|w| w == word)
+        };
+        if let Some(at) = attrs.iter().position(|(name, _)| name == SAID) {
+            let words = attrs[at].1.as_deref().unwrap_or_default();
+            let words: Vec<&str> = words.split(' ').filter(|word| !marked(word)).collect();
+            match words.is_empty() {
+                true => drop(attrs.remove(at)),
+                false => attrs[at].1 = Some(words.join(" ")),
+            }
         }
-        let bound = self.nodes.get(&site).map_or(&[][..], |marks| &marks.bound);
         let texts = self.nodes.get(&site).map_or(&[][..], |marks| &marks.texts);
         for (row, text) in texts {
             let Some(id) = StyleId::from_bit(u32::from(*row)) else {
@@ -301,7 +352,10 @@ impl NodeTables {
             }
         }
         let says = |row: u16| match StyleId::from_bit(u32::from(row)) {
-            Some(StyleId::Display) => node.style.display == exact_kernel::Display::None,
+            Some(StyleId::Display) => {
+                node.style.display == exact_kernel::Display::None
+                    && !exact_kernel::control::is_option_node(node.node_type, node.props)
+            }
             Some(id) => node.style.written.has(id),
             None => false,
         };

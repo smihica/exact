@@ -51,7 +51,8 @@ impl Loader<'_> {
     /// module package.
     pub(super) fn load_data_packages(&mut self) -> Result<(), Vec<crate::CompileError>> {
         if self
-            .root_given
+            .root
+            .given
             .file_name()
             .is_none_or(|n| n != "app.contract")
         {
@@ -66,20 +67,14 @@ impl Loader<'_> {
     /// notice edits to the list.
     pub(super) fn load_rust_data_packages(&mut self) -> Result<(), Vec<crate::CompileError>> {
         if self
-            .root_given
+            .root
+            .given
             .file_name()
             .is_none_or(|n| n != "app.contract")
         {
             return Ok(());
         }
-        let resolved_manifest = self.app_root.join(".shells/app.json");
-        let manifest_path = if resolved_manifest.is_file() {
-            Some(resolved_manifest)
-        } else {
-            let direct = self.app_root.join("app.json");
-            direct.is_file().then_some(direct)
-        };
-        let Some(manifest_path) = manifest_path else {
+        let Some(manifest_path) = crate::Manifest::file_in(self.app_root) else {
             return Ok(());
         };
         if !self.sources.consulted.contains(&manifest_path) {
@@ -271,7 +266,7 @@ fn walk_imports(app: &Path) -> (BTreeSet<String>, BTreeMap<PathBuf, String>) {
         return (names, scripts);
     };
     let entry = app.join("app.ts");
-    if !entry.is_file() {
+    if !crate::observed_is_file(&entry) {
         return (names, scripts);
     }
     let paths = ScriptPaths::new(app);
@@ -292,7 +287,7 @@ fn walk_imports(app: &Path) -> (BTreeSet<String>, BTreeMap<PathBuf, String>) {
         let Some(source) = paths.source(&file) else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(source) else {
+        let Ok(text) = crate::observed_read_to_string(&source) else {
             continue;
         };
         for spec in specifiers(&text) {

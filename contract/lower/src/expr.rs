@@ -7,7 +7,8 @@ use crate::{err, LowerError, Lowerer};
 use contract_syntax::{BinOp, Expr, TemplatePart, UnOp};
 use contract_types::{Ref, Scope, Ty};
 use exact_plan::asm::Asm;
-use exact_plan::{Opcode, Stdlib};
+use exact_plan::{FnsId, Opcode, Operand, Stdlib};
+use std::collections::BTreeMap;
 
 /// `observe`, `observeAttributes` and `observeFeedback` as hosts receive them. A record goes
 /// positionally, each field name before its value in the order the call names
@@ -82,6 +83,11 @@ pub fn command_args<'e>(name: &str, args: &'e [Expr]) -> Vec<Option<&'e Expr>> {
     // then the flag (`none` for a plain reload). Bare `reload()` stays empty.
     if name == "reload" && !args.is_empty() {
         return vec![args.first(), named("ignoreCache")];
+    }
+    // `focus(id, preventScroll=)`: `(id, preventScroll)` when given; plain
+    // `focus()` and `focus(id)` stay unchanged.
+    if name == "focus" && args.len() > 1 {
+        return vec![args.first(), named("preventScroll")];
     }
     // @ref LLP 1020.002 D7 — the id, the `app:/` path, then the clip (`none`
     // for the whole viewport).
@@ -202,17 +208,180 @@ pub(crate) fn compile_or_none(
     }
 }
 
-/// Bounds inline `fn` expansion depth and total work per top-level call.
-#[derive(Default)]
-pub(crate) struct FnBudget {
-    depth: u32,
-    expansions: u32,
-    steps: u32,
+/// AST static-analysis limits for `routes/visit.rs`.
+pub(crate) const MAX_FN_DEPTH: u32 = 32;
+pub(crate) const MAX_FN_EXPANSIONS: u32 = 4096;
+pub(crate) const MAX_FN_STEPS: u32 = 32_768;
+
+/// Structural summary of one emitted `Plan.fns` row.
+#[derive(Clone, Copy)]
+pub(crate) struct EmittedFn {
+    pub(crate) id: FnsId,
+    pub(crate) depth: u64,
+    pub(crate) entries: u64,
+    pub(crate) reach: u64,
 }
 
-const MAX_FN_DEPTH: u32 = 32;
-const MAX_FN_EXPANSIONS: u32 = 4096;
-const MAX_FN_STEPS: u32 = 32_768;
+#[derive(Clone, Copy)]
+enum LoweredFn {
+    Lowering,
+    Emitted(EmittedFn),
+}
+
+struct FnStats {
+    max_callee_depth: u64,
+    entries: u64,
+    reach: u64,
+}
+
+/// Shared `Plan.fns` lowering state (LLP 1005 §§1, 2, 4; expo/exact#1110).
+///
+/// Each Contract `fn` is compiled once into `Plan.fns` on its first non-probe
+/// call, callee-first, so uncalled `fn`s leave nothing in the plan and
+/// repeated calls emit only `Opcode::CallFn`.
+#[derive(Default)]
+pub(crate) struct FnLowering<'a> {
+    emitted: BTreeMap<&'a str, LoweredFn>,
+    stats: Vec<FnStats>,
+    pub(crate) probe: bool,
+    pub(crate) in_fn_body: bool,
+}
+
+/// Compile `e` into a throwaway assembler solely to infer its [`Ty`], without
+/// emitting any `Plan.fns` rows that would be unreached by plan roots.
+pub(crate) fn probe_type(
+    l: &mut Lowerer<'_>,
+    e: &Expr,
+    scope: &Scope,
+    locals: u16,
+) -> Result<Ty, LowerError> {
+    let prev = l.fn_lowering.probe;
+    l.fn_lowering.probe = true;
+    let mut asm = Asm::new();
+    let mut scratch = locals;
+    let ty = compile(l, &mut asm, e, scope, &mut scratch);
+    l.fn_lowering.probe = prev;
+    ty
+}
+
+/// Highest `LoadLocal` index referenced directly inside `bytes`.
+fn max_local_in_bytes(bytes: &[u8]) -> u64 {
+    let mut r = exact_plan::bytes::Reader::new(bytes);
+    let mut max = 0u64;
+    while !r.is_empty() {
+        let Ok(byte) = r.u8() else { break };
+        let Some(op) = Opcode::from_wire(byte) else {
+            break;
+        };
+        if op == Opcode::LoadLocal {
+            if let Ok(idx) = r.u16() {
+                max = max.max(u64::from(idx));
+            }
+        } else {
+            for operand in op.operands() {
+                let ok = match operand {
+                    Operand::U8 | Operand::Enum(_) => r.u8().is_ok(),
+                    Operand::U16 => r.u16().is_ok(),
+                    Operand::U32 | Operand::Str | Operand::Idx(_) => r.u32().is_ok(),
+                    Operand::F64 => r.f64().is_ok(),
+                };
+                if !ok {
+                    break;
+                }
+            }
+        }
+    }
+    max
+}
+
+/// Lower Contract `fn` `name` once into `Plan.fns`, callee-first, and return
+/// its row id and structural summary.
+fn lower_fn(
+    l: &mut Lowerer<'_>,
+    name: &str,
+    span: contract_syntax::Span,
+) -> Result<EmittedFn, LowerError> {
+    if let Some(&state) = l.fn_lowering.emitted.get(name) {
+        return match state {
+            LoweredFn::Emitted(info) => Ok(info),
+            LoweredFn::Lowering => err("lower-fn-depth", format!("`{name}` calls itself"), span),
+        };
+    }
+    let (&key, &(f, shared)) = l
+        .fns
+        .get_key_value(name)
+        .expect("caller checked l.fns contains name");
+    let arity = u16::try_from(f.params.len()).map_err(|_| {
+        err::<()>(
+            "lower-fn-size",
+            format!("`{name}` has too many parameters"),
+            span,
+        )
+        .unwrap_err()
+    })?;
+    l.fn_lowering.emitted.insert(key, LoweredFn::Lowering);
+
+    let param_tys = &l.types.shapes.fns[name].0;
+    let mut inner = Scope::default();
+    inner.push(
+        f.params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.clone(), Ref::Local(i as u32), param_tys[i].clone()))
+            .collect(),
+    );
+    let prev_in_fn = l.fn_lowering.in_fn_body;
+    l.fn_lowering.in_fn_body = true;
+    l.fn_lowering.stats.push(FnStats {
+        max_callee_depth: 0,
+        entries: 1,
+        reach: 0,
+    });
+    let mut body_asm = Asm::new();
+    let mut fn_locals = arity;
+    let compiled = compile(l, &mut body_asm, shared, &inner, &mut fn_locals);
+    l.fn_lowering.in_fn_body = prev_in_fn;
+    let stats = l.fn_lowering.stats.pop().expect("pushed fn stats");
+    if let Err(e) = compiled {
+        l.fn_lowering.emitted.remove(key);
+        return Err(e);
+    }
+
+    let depth = stats.max_callee_depth + 1;
+    if depth > exact_plan::MAX_FN_DEPTH {
+        l.fn_lowering.emitted.remove(key);
+        return err(
+            "lower-fn-depth",
+            format!(
+                "`{name}` nests past {} function levels",
+                exact_plan::MAX_FN_DEPTH
+            ),
+            span,
+        );
+    }
+    if stats.entries > exact_plan::MAX_FN_ENTRIES {
+        l.fn_lowering.emitted.remove(key);
+        return err(
+            "lower-fn-size",
+            format!(
+                "`{name}` enters past {} function calls in one evaluation; move shared work into a `derive`",
+                exact_plan::MAX_FN_ENTRIES
+            ),
+            span,
+        );
+    }
+    let bytes = body_asm.finish();
+    let reach = stats.reach.max(max_local_in_bytes(&bytes));
+    let id = l.b.fn_row(arity, true, &bytes);
+    let info = EmittedFn {
+        id,
+        depth,
+        entries: stats.entries,
+        reach,
+    };
+    l.fn_lowering.emitted.insert(key, LoweredFn::Emitted(info));
+    Ok(info)
+}
 
 /// Emit `e` onto `asm` in `scope` and return its type. `locals` counts
 /// inline-`match` bindings in force, so nested ones index the VM's locals
@@ -224,19 +393,7 @@ pub(crate) fn compile(
     scope: &Scope,
     locals: &mut u16,
 ) -> Result<Ty, LowerError> {
-    if l.fn_budget.depth > 0 {
-        if l.fn_budget.steps >= MAX_FN_STEPS {
-            return err(
-                "lower-fn-size",
-                format!(
-                    "`fn` expansion exceeded {MAX_FN_STEPS} steps: each `fn` call expands inline; move shared work into a `derive`"
-                ),
-                e.span(),
-            );
-        }
-        l.fn_budget.steps += 1;
-    }
-    if !scope.in_action() {
+    if !scope.in_action() && !l.fn_lowering.in_fn_body {
         if let Some((row, ty)) = l.shared_expression(e, scope)? {
             asm.load_derive(row);
             return Ok(ty);
@@ -388,10 +545,10 @@ pub(crate) fn compile(
         },
         Expr::Member(obj, field, span) => {
             let t = compile(l, asm, obj, scope, locals)?;
-            let Some((index, ty)) = l.types.shapes.member(&t, field) else {
-                let Ty::Record(shape) = t else {
-                    return err("lower-not-a-record", format!("`{t}` has no fields"), *span);
-                };
+            let Ty::Record(shape) = t else {
+                return err("lower-not-a-record", format!("`{t}` has no fields"), *span);
+            };
+            let Some((index, ty)) = l.types.shapes.field(&shape, field) else {
                 return err(
                     "lower-unknown-field",
                     format!("`{shape}` has no field `{field}`"),
@@ -399,206 +556,11 @@ pub(crate) fn compile(
                 );
             };
             let ty = ty.clone();
+            l.used_event_fields.include(&shape, index);
             asm.field(index as u16);
             ty
         }
-        Expr::Call(name, args, span) => {
-            if name == "path" && !l.fns.contains_key(name.as_str()) {
-                let template = l.path_expr(args, *span, scope)?;
-                return compile(l, asm, &template, scope, locals);
-            }
-            if !l.fns.contains_key(name.as_str())
-                && contract_types::strings::is_text_call(name, *span, scope, &l.types.shapes)
-            {
-                return l.text_call(asm, args, *span, scope, locals);
-            }
-            if name == "failed" || name == "failure" {
-                let [Expr::Ident(target, _)] = args.as_slice() else {
-                    return err("lower-failed", format!("`{name}(x)` names one resource"), *span);
-                };
-                match scope.lookup(target) {
-                    Some((Ref::Resource(i), _)) => {
-                        let r = l.resources[i as usize];
-                        if name == "failed" { asm.failed_resource(r); } else { asm.failure_resource(r); }
-                    }
-                    Some((Ref::Mutation(i), _)) => {
-                        let m = l.mutations[i as usize];
-                        if name == "failed" { asm.failed_mutation(m); } else { asm.failure_mutation(m); }
-                    }
-                    _ => return err("lower-failed", format!("`{target}` is not a resource or mutation"), *span),
-                }
-                if name == "failed" { return Ok(Ty::Bool); }
-                return Ok(Ty::Option(Box::new(Ty::Record("Failure".into()))));
-            }
-            if name == "current" {
-                // Typed already: one name, a resource (LLP 1161.001 D2).
-                let [Expr::Ident(target, _)] = args.as_slice() else {
-                    return err("lower-current", "`current(x)` names one resource", *span);
-                };
-                let Some((Ref::Resource(i), _)) = scope.lookup(target) else {
-                    return err("lower-current", format!("`{target}` is not a resource"), *span);
-                };
-                asm.current_resource(l.resources[i as usize]);
-                return Ok(Ty::Bool);
-            }
-            if name == "pending" {
-                // Typed already: one name, a resource or a mutation.
-                let Some(Expr::Ident(target, _)) = args.first() else {
-                    return err(
-                        "lower-pending",
-                        "`pending(x)` names one resource or mutation",
-                        *span,
-                    );
-                };
-                match scope.lookup(target) {
-                    Some((Ref::Resource(i), _)) => asm.pending_resource(l.resources[i as usize]),
-                    Some((Ref::Mutation(i), _)) => asm.pending_mutation(l.mutations[i as usize]),
-                    _ => {
-                        return err(
-                            "lower-pending",
-                            format!("`{target}` is not a resource or a mutation"),
-                            *span,
-                        )
-                    }
-                };
-                return Ok(Ty::Bool);
-            }
-            if contract_types::records::is_record_call(name, &l.types.shapes) {
-                return record(l, asm, name, args, scope, locals);
-            }
-            if let Some((f, shared)) = l.fns.get(name.as_str()).copied() {
-                // A `fn` (LLP 1017 P5), expanded here: each argument bound
-                // as a local, the body compiled in a scope of the parameters
-                // only, the locals dropped after — no new opcode, no table,
-                // and (the type pass having refused a cycle) no recursion.
-                if l.fn_budget.depth > MAX_FN_DEPTH {
-                    return err(
-                        "lower-fn-depth",
-                        format!("`{name}` expands too deeply"),
-                        *span,
-                    );
-                }
-                let base = *locals;
-                for a in args {
-                    compile(l, asm, a, scope, locals)?;
-                    asm.bind_local();
-                    *locals += 1;
-                }
-                if l.fn_budget.depth == 0 {
-                    l.fn_budget.expansions = 0;
-                    l.fn_budget.steps = 0;
-                }
-                if l.fn_budget.expansions >= MAX_FN_EXPANSIONS {
-                    return err(
-                        "lower-fn-size",
-                        format!(
-                            "`{name}` expands past {MAX_FN_EXPANSIONS} calls: each `fn` call expands inline; move shared work into a `derive`"
-                        ),
-                        *span,
-                    );
-                }
-                l.fn_budget.expansions += 1;
-                let param_tys = &l.types.shapes.fns[name].0;
-                let mut inner = Scope::default();
-                inner.push(
-                    f.params
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| {
-                            (
-                                p.name.clone(),
-                                Ref::Local((base + i as u16) as u32),
-                                param_tys[i].clone(),
-                            )
-                        })
-                        .collect(),
-                );
-                l.fn_budget.depth += 1;
-                let body = compile(l, asm, shared, &inner, locals);
-                l.fn_budget.depth -= 1;
-                body?;
-                for _ in &f.params {
-                    *locals -= 1;
-                    asm.drop_local();
-                }
-                return Ok(l.types.shapes.fns[name].1.clone());
-            }
-            if let (Some(f @ (Stdlib::Map | Stdlib::Filter)), [list, callback]) =
-                (Stdlib::from_name(name), args.as_slice())
-            {
-                return callback_call(l, asm, f, list, callback, scope, locals);
-            }
-            if let (Some(Stdlib::SortBy), [list, callback, rest @ ..]) =
-                (Stdlib::from_name(name), args.as_slice())
-            {
-                return sort_by(l, asm, list, callback, rest, scope, locals);
-            }
-            let Some(f) = Stdlib::from_name(name) else {
-                return err(
-                    "lower-unknown-function",
-                    format!("`{name}` is not in the stdlib roster"),
-                    *span,
-                );
-            };
-            // `x.length` of a record reads its `length` field, as the checker
-            // resolved it (contract_types `infer_length`).
-            if let (Stdlib::Length, [obj]) = (f, args.as_slice()) {
-                let t = compile(l, asm, obj, scope, locals)?;
-                if let Ty::Record(shape) = &t {
-                    let Some((index, ty)) = l.types.shapes.field(shape, "length") else {
-                        return err("lower-unknown-field", format!("`{shape}` has no field `length`"), *span);
-                    };
-                    let ty = ty.clone();
-                    asm.field(index as u16);
-                    return Ok(ty);
-                }
-                asm.call(f);
-                return Ok(Ty::Number);
-            }
-            let mut given = Vec::with_capacity(args.len());
-            for a in args {
-                given.push(compile(l, asm, a, scope, locals)?);
-            }
-            // The defaults of trailing optional parameters the call omitted
-            // (LLP 1088 D2): the plan's call always carries the full arity.
-            for &d in f.omitted(args.len()) {
-                match d {
-                    exact_plan::StdlibDefault::Number(n) => {
-                        asm.number(n);
-                    }
-                    exact_plan::StdlibDefault::Str(s) => {
-                        let id = l.b.str(s);
-                        asm.str(id);
-                    }
-                }
-            }
-            if f.localized() {
-                if matches!(
-                    (f, args.get(2)),
-                    (Stdlib::FormatTime, Some(Expr::Str(s, _))) if s == "iso"
-                ) {
-                    let empty = l.b.str("");
-                    asm.str(empty);
-                } else {
-                    l.push_format_locale(asm)?;
-                }
-            }
-            asm.call(f);
-            match (f, given.first(), given.get(1)) {
-                // `first(T[])` is `option<T>` (LLP 1054.000 C4).
-                (Stdlib::First | Stdlib::At, Some(Ty::List(item)), _) => Ty::Option(item.clone()),
-                // A list's own type, or text's (LLP 1088 §9.1).
-                (Stdlib::Concat, Some(a), Some(b)) => a.unify(b).unwrap_or(Ty::Unknown),
-                (Stdlib::Slice, Some(Ty::Enum(_)), _) => Ty::String,
-                (Stdlib::Slice, Some(t @ (Ty::String | Ty::List(_))), _) => t.clone(),
-                (Stdlib::Flat, Some(Ty::List(item)), _) => match &**item {
-                    Ty::List(_) => (**item).clone(),
-                    _ => Ty::List(Box::new(Ty::Unknown)),
-                },
-                (Stdlib::Concat | Stdlib::Slice | Stdlib::Flat, ..) => Ty::Unknown,
-                _ => Ty::from_roster(f.returns()),
-            }
-        }
+        Expr::Call(name, args, span) => call(l, asm, name, args, span, scope, locals)?,
         Expr::Unary(op, inner, _) => {
             compile(l, asm, inner, scope, locals)?;
             match op {
@@ -743,6 +705,255 @@ pub(crate) fn compile(
                 "an arrow function is only the argument of `xs.map(…)` or `xs.filter(…)`",
                 *span,
             )
+        }
+    })
+}
+
+/// A call, emitted onto `asm`. It is its own function so that `compile`, whose
+/// frame every level of a nested expression pays for, holds none of a call's
+/// locals: a chain of 65 inlined derives must fit a 2 MiB thread in a debug build.
+fn call(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    name: &str,
+    args: &[Expr],
+    span: &contract_syntax::Span,
+    scope: &Scope,
+    locals: &mut u16,
+) -> Result<Ty, LowerError> {
+    Ok({
+        if name == crate::symbols::ROSTER_STARTS_WITH {
+            let [value, prefix] = args else {
+                unreachable!("roster startsWith takes two arguments");
+            };
+            compile(l, asm, value, scope, locals)?;
+            compile(l, asm, prefix, scope, locals)?;
+            asm.call(Stdlib::StartsWith);
+            return Ok(Ty::Bool);
+        }
+        if name == "path" && !l.fns.contains_key(name) {
+            return l.path_call(asm, args, *span, scope, locals);
+        }
+        if !l.fns.contains_key(name)
+            && contract_types::strings::is_text_call(name, *span, scope, &l.types.shapes)
+        {
+            return l.text_call(asm, args, *span, scope, locals);
+        }
+        if name == "failed" || name == "failure" {
+            let [Expr::Ident(target, _)] = args else {
+                return err(
+                    "lower-failed",
+                    format!("`{name}(x)` names one resource"),
+                    *span,
+                );
+            };
+            match scope.lookup(target) {
+                Some((Ref::Resource(i), _)) => {
+                    let r = l.resources[i as usize];
+                    if name == "failed" {
+                        asm.failed_resource(r);
+                    } else {
+                        asm.failure_resource(r);
+                    }
+                }
+                Some((Ref::Mutation(i), _)) => {
+                    let m = l.mutations[i as usize];
+                    if name == "failed" {
+                        asm.failed_mutation(m);
+                    } else {
+                        asm.failure_mutation(m);
+                    }
+                }
+                _ => {
+                    return err(
+                        "lower-failed",
+                        format!("`{target}` is not a resource or mutation"),
+                        *span,
+                    )
+                }
+            }
+            if name == "failed" {
+                return Ok(Ty::Bool);
+            }
+            return Ok(Ty::Option(Box::new(Ty::Record("Failure".into()))));
+        }
+        if name == "current" {
+            // Typed already: one name, a resource (LLP 1161.001 D2).
+            let [Expr::Ident(target, _)] = args else {
+                return err("lower-current", "`current(x)` names one resource", *span);
+            };
+            let Some((Ref::Resource(i), _)) = scope.lookup(target) else {
+                return err(
+                    "lower-current",
+                    format!("`{target}` is not a resource"),
+                    *span,
+                );
+            };
+            asm.current_resource(l.resources[i as usize]);
+            return Ok(Ty::Bool);
+        }
+        if name == "pending" {
+            // Typed already: one name, a resource or a mutation.
+            let Some(Expr::Ident(target, _)) = args.first() else {
+                return err(
+                    "lower-pending",
+                    "`pending(x)` names one resource or mutation",
+                    *span,
+                );
+            };
+            match scope.lookup(target) {
+                Some((Ref::Resource(i), _)) => asm.pending_resource(l.resources[i as usize]),
+                Some((Ref::Mutation(i), _)) => asm.pending_mutation(l.mutations[i as usize]),
+                _ => {
+                    return err(
+                        "lower-pending",
+                        format!("`{target}` is not a resource or a mutation"),
+                        *span,
+                    )
+                }
+            };
+            return Ok(Ty::Bool);
+        }
+        if contract_types::records::is_record_call(name, &l.types.shapes) {
+            return record(l, asm, name, args, scope, locals);
+        }
+        if let Some((f, _)) = l.fns.get(name).copied() {
+            // A `fn` (LLP 1005 §§1, 4; LLP 1017 P5): compiled once into
+            // `Plan.fns` on first real call and invoked via `CallFn(id, base)`
+            // over its bound argument locals, then those locals are dropped.
+            if l.fn_lowering.probe {
+                for a in args {
+                    compile(l, asm, a, scope, locals)?;
+                }
+                return Ok(l.types.shapes.fns[name].1.clone());
+            }
+            let base = *locals;
+            for a in args {
+                compile(l, asm, a, scope, locals)?;
+                asm.bind_local();
+                *locals = locals.checked_add(1).ok_or_else(|| LowerError {
+                    id: "lower-fn-size",
+                    message: format!("`{name}` exceeds the local variable limit"),
+                    span: *span,
+                })?;
+            }
+            let info = lower_fn(l, name, *span)?;
+            if u64::from(base).saturating_add(info.reach) > u64::from(u16::MAX) {
+                return err(
+                    "lower-fn-size",
+                    format!("`{name}` exceeds the local variable limit"),
+                    *span,
+                );
+            }
+            if let Some(parent) = l.fn_lowering.stats.last_mut() {
+                if info.depth >= exact_plan::MAX_FN_DEPTH {
+                    return err(
+                        "lower-fn-depth",
+                        format!(
+                            "`{name}` nests past {} function levels",
+                            exact_plan::MAX_FN_DEPTH
+                        ),
+                        *span,
+                    );
+                }
+                parent.entries = parent.entries.saturating_add(info.entries);
+                if parent.entries > exact_plan::MAX_FN_ENTRIES {
+                    return err(
+                        "lower-fn-size",
+                        format!(
+                            "`{name}` enters past {} function calls in one evaluation; move shared work into a `derive`",
+                            exact_plan::MAX_FN_ENTRIES
+                        ),
+                        *span,
+                    );
+                }
+                parent.max_callee_depth = parent.max_callee_depth.max(info.depth);
+                parent.reach = parent.reach.max(u64::from(base) + info.reach);
+            }
+            asm.call_fn(info.id, base);
+            for _ in &f.params {
+                *locals -= 1;
+                asm.drop_local();
+            }
+            return Ok(l.types.shapes.fns[name].1.clone());
+        }
+        if let (Some(f @ (Stdlib::Map | Stdlib::Filter)), [list, callback]) =
+            (Stdlib::from_name(name), args)
+        {
+            return callback_call(l, asm, f, list, callback, scope, locals);
+        }
+        if let (Some(Stdlib::SortBy), [list, callback, rest @ ..]) = (Stdlib::from_name(name), args)
+        {
+            return sort_by(l, asm, list, callback, rest, scope, locals);
+        }
+        let Some(f) = Stdlib::from_name(name) else {
+            return err(
+                "lower-unknown-function",
+                format!("`{name}` is not in the stdlib roster"),
+                *span,
+            );
+        };
+        // `x.length` of a record reads its `length` field, as the checker
+        // resolved it (contract_types `infer_length`).
+        if let (Stdlib::Length, [obj]) = (f, args) {
+            let t = compile(l, asm, obj, scope, locals)?;
+            if let Ty::Record(shape) = &t {
+                let Some((index, ty)) = l.types.shapes.field(shape, "length") else {
+                    return err(
+                        "lower-unknown-field",
+                        format!("`{shape}` has no field `length`"),
+                        *span,
+                    );
+                };
+                let ty = ty.clone();
+                asm.field(index as u16);
+                return Ok(ty);
+            }
+            asm.call(f);
+            return Ok(Ty::Number);
+        }
+        let mut given = Vec::with_capacity(args.len());
+        for a in args {
+            given.push(compile(l, asm, a, scope, locals)?);
+        }
+        // The defaults of trailing optional parameters the call omitted
+        // (LLP 1088 D2): the plan's call always carries the full arity.
+        for &d in f.omitted(args.len()) {
+            match d {
+                exact_plan::StdlibDefault::Number(n) => {
+                    asm.number(n);
+                }
+                exact_plan::StdlibDefault::Str(s) => {
+                    let id = l.b.str(s);
+                    asm.str(id);
+                }
+            }
+        }
+        if f.localized() {
+            if matches!(
+                (f, args.get(2)),
+                (Stdlib::FormatTime, Some(Expr::Str(s, _))) if s == "iso"
+            ) {
+                let empty = l.b.str("");
+                asm.str(empty);
+            } else {
+                l.push_format_locale(asm)?;
+            }
+        }
+        asm.call(f);
+        match (f, given.first(), given.get(1)) {
+            // `first(T[])` is `option<T>` (LLP 1054.000 C4).
+            (Stdlib::First | Stdlib::At, Some(Ty::List(item)), _) => Ty::Option(item.clone()),
+            // A list's own type, or text's (LLP 1088 §9.1).
+            (Stdlib::Concat, Some(a), Some(b)) => a.unify(b).unwrap_or(Ty::Unknown),
+            (Stdlib::Slice, Some(Ty::Enum(_)), _) => Ty::String,
+            (Stdlib::Slice, Some(t @ (Ty::String | Ty::List(_))), _) => t.clone(),
+            (Stdlib::Flat, Some(Ty::List(item)), _) => match &**item {
+                Ty::List(_) => (**item).clone(),
+                _ => Ty::List(Box::new(Ty::Unknown)),
+            },
+            (Stdlib::Concat | Stdlib::Slice | Stdlib::Flat, ..) => Ty::Unknown,
+            _ => Ty::from_roster(f.returns()),
         }
     })
 }

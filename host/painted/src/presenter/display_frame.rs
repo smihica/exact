@@ -27,10 +27,14 @@ struct Identity {
     #[cfg(target_os = "linux")]
     allows_ahead: bool,
 }
-struct Witness {
+#[derive(Debug)]
+pub(super) struct Witness {
+    /// Submitted frame identity that produced this witness (`State::submitted`).
+    submitted: u64,
     epoch: u64,
+    /// `Kernel::layouts()` when this picture was painted (catches safe-area/insets layouts at unchanged epoch).
+    layouts: u64,
     /// `Host::presented_generation` when this picture was painted.
-    #[cfg(any(target_os = "android", test))]
     presented: u64,
     /// The presenter's `boxes_serial` this picture was rendered at.
     serial: u64,
@@ -38,31 +42,79 @@ struct Witness {
     /// Each painted node's key, parent and (a box's) scroll bounds: one
     /// table, sized once per paint.
     nodes: IdMap<ViewId, Seen>,
+    hosted_textareas: IdMap<ViewId, ScrollBounds>,
     document: (f32, f32),
     viewport: (f32, f32),
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
     scale: u32,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
+    pixel_grid: bool,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
     model_scroll: BTreeMap<ViewId, collection::ModelScroll>,
     menu: Option<WitnessMenu>,
 }
 /// The painted select menu shown in one frame: its select identity, panel geometry,
 /// scroll offset, and each painted row's option identity in row order.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct WitnessMenu {
     pub select: ViewId,
     pub key: NodeKey,
+    pub serial: u32,
     pub rect: crate::paint::Rect4,
     pub row: f32,
     pub offset: f32,
     pub rows: Vec<(ViewId, NodeKey)>,
 }
 /// What a picture showed of one node.
+#[derive(Debug)]
 struct Seen {
     key: NodeKey,
     parent: Option<ViewId>,
     scroll_parent: Option<ViewId>,
     scroll: Option<ScrollBounds>,
+    scrollport: bool,
+}
+impl Witness {
+    fn allows(&self, kernel: &Kernel, id: ViewId) -> bool {
+        let mut at = Some(id);
+        while let Some(id) = at {
+            let Some(node) = kernel.node(id) else {
+                return false;
+            };
+            let Some(seen) = self.nodes.get(&id) else {
+                return false;
+            };
+            if seen.key != node.key
+                || seen.parent != node.parent
+                || node.style.display == exact_kernel::Display::None
+            {
+                return false;
+            }
+            at = node.parent;
+        }
+        true
+    }
+
+    pub(super) fn scroll_bounds(&self, kernel: &Kernel, id: ViewId) -> Option<ScrollBounds> {
+        let scroll = self.nodes.get(&id)?.scroll?;
+        self.allows(kernel, id).then_some(scroll)
+    }
+
+    pub(super) fn metrics_bounds(&self, kernel: &Kernel, id: ViewId) -> Option<ScrollBounds> {
+        if !self.nodes.get(&id)?.scrollport {
+            return None;
+        }
+        self.scroll_bounds(kernel, id)
+    }
+
+    pub(super) fn hosted_textarea_bounds(
+        &self,
+        kernel: &Kernel,
+        id: ViewId,
+    ) -> Option<ScrollBounds> {
+        let bounds = *self.hosted_textareas.get(&id)?;
+        self.allows(kernel, id).then_some(bounds)
+    }
 }
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
 struct Picture {
@@ -148,7 +200,9 @@ pub(crate) struct State {
     pending: Option<Rc<Identity>>,
     #[cfg(target_os = "linux")]
     ahead: Option<Rc<Identity>>,
-    acknowledged: Option<Witness>,
+    acknowledged: Option<Rc<Witness>>,
+    /// Monotonic id of the last succeeded frame submitted for `origin`.
+    submitted: u64,
     /// Menu geometry retained while the acknowledged boxes are out for painting.
     pub(crate) menu: Option<crate::paint::control::MenuPaint>,
 }
@@ -168,7 +222,7 @@ impl State {
         self.origin = Rc::new(());
         self.active
     }
-    fn witness(&self) -> Option<&Witness> {
+    pub(super) fn witness(&self) -> Option<&Rc<Witness>> {
         self.acknowledged
             .as_ref()
             .filter(|a| Rc::ptr_eq(&a.origin, &self.origin))
@@ -179,27 +233,7 @@ impl State {
         self.witness().map(|w| w.presented)
     }
     pub(super) fn allows(&self, kernel: &Kernel, id: ViewId) -> bool {
-        if !self.active {
-            return true;
-        }
-        let Some(a) = self.witness() else {
-            return false;
-        };
-        let mut at = Some(id);
-        while let Some(id) = at {
-            let Some(node) = kernel.node(id) else {
-                return false;
-            };
-            let seen = a.nodes.get(&id);
-            if seen.map(|s| s.key) != Some(node.key)
-                || seen.map(|s| s.parent) != Some(node.parent)
-                || node.style.display == exact_kernel::Display::None
-            {
-                return false;
-            }
-            at = node.parent;
-        }
-        true
+        !self.active || self.witness().is_some_and(|w| w.allows(kernel, id))
     }
     /// A layout fact for a box the picture omitted must belong to that picture.
     pub(super) fn shows_epoch(&self, epoch: u64) -> bool {
@@ -224,12 +258,9 @@ impl State {
         }
         Some(
             self.witness()
-                .filter(|_| self.allows(kernel, id))
-                .and_then(|a| a.nodes.get(&id).and_then(|s| s.scroll))
-                .unwrap_or(ScrollBounds {
-                    axes: (Overflow::Hidden, Overflow::Hidden),
-                    min: (0., 0.),
-                    max: (0., 0.),
+                .and_then(|w| w.scroll_bounds(kernel, id))
+                .unwrap_or_else(|| {
+                    ScrollBounds::empty((Overflow::Hidden, Overflow::Hidden), (0., 0.))
                 }),
         )
     }
@@ -255,6 +286,52 @@ impl State {
     pub(super) fn viewport(&self) -> Option<(f32, f32)> {
         self.active
             .then(|| self.witness().map_or((0., 0.), |a| a.viewport))
+    }
+    /// Whether the acknowledged picture's boxes match the latest submitted
+    /// frame of this session, the live kernel `epoch`, and `viewport`.
+    pub(super) fn boxes_current(&self, epoch: u64, viewport: (f32, f32)) -> bool {
+        self.witness().is_some_and(|w| {
+            w.epoch == epoch
+                && w.viewport.0.to_bits() == viewport.0.to_bits()
+                && w.viewport.1.to_bits() == viewport.1.to_bits()
+                && w.submitted == self.submitted
+        })
+    }
+    /// Whether the acknowledged picture matches the live document, motion,
+    /// viewport and display scale (always true when no display is attached).
+    pub(super) fn is_current(
+        &self,
+        epoch: u64,
+        layouts: u64,
+        presented: u64,
+        viewport: (f32, f32),
+        scale: f32,
+        pixel_grid: bool,
+    ) -> bool {
+        if !self.active {
+            return true;
+        }
+        self.witness().is_some_and(|w| {
+            let current = w.epoch == epoch
+                && w.layouts == layouts
+                && w.presented == presented
+                && w.viewport.0.to_bits() == viewport.0.to_bits()
+                && w.viewport.1.to_bits() == viewport.1.to_bits();
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
+            {
+                current && w.scale == scale.to_bits() && w.pixel_grid == pixel_grid
+            }
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                test
+            )))]
+            {
+                let _ = (scale, pixel_grid);
+                current
+            }
+        })
     }
     pub(super) fn menu_witness(&self) -> Option<&WitnessMenu> {
         self.witness().and_then(|a| a.menu.as_ref())
@@ -369,6 +446,7 @@ impl<D: DataSource> Presenter<D> {
         next.document == shown.document
             && next.viewport == shown.viewport
             && next.scale == shown.scale
+            && next.pixel_grid == shown.pixel_grid
             && next.model_scroll.is_empty()
             && next.menu == shown.menu
             && self
@@ -480,15 +558,18 @@ impl<D: DataSource> Presenter<D> {
         let limits = self.collection_scroll_limits();
         let kernel = self.host.kernel();
         let mut witness = Witness {
+            submitted: 0,
             epoch: kernel.epoch(),
-            #[cfg(any(target_os = "android", test))]
+            layouts: kernel.layouts(),
             presented: self.host.presented_generation,
             serial: self.boxes_serial,
             origin: self.display.origin.clone(),
             nodes: IdMap::default(),
+            hosted_textareas: IdMap::default(),
             document: self.live_document(),
             viewport: self.viewport,
             scale: self.brush.scale.to_bits(),
+            pixel_grid: self.brush.grid().is_some(),
             model_scroll: self.painted_collection_scroll(&self.boxes),
             menu: if self.last_frame_succeeded {
                 menu_witness
@@ -499,34 +580,38 @@ impl<D: DataSource> Presenter<D> {
         if self.last_frame_succeeded {
             let split_active = self.host.navigation.split.active.as_ref();
             let content_region = self.host.content_region();
-            let scaled_presented = self.host.scaled_presented();
+            let transformed_presented = self.host.transformed_presented();
             witness.nodes.reserve(self.boxes.len());
             for b in &self.boxes {
                 if let Some(n) = kernel.node(b.id) {
-                    let scroll = Some(
-                        if content_region.is_none()
-                            && limits.is_empty()
-                            && n.node_type == NodeType::View
-                            && n.props.is_empty()
-                            && n.style.overflow_x == Overflow::Visible
-                            && n.style.overflow_y == Overflow::Visible
-                        {
-                            ScrollBounds {
-                                axes: (Overflow::Visible, Overflow::Visible),
-                                min: (0., 0.),
-                                max: (0., 0.),
-                            }
-                        } else {
-                            self.brush.scroll_bounds(
-                                kernel,
-                                content_region,
-                                &n,
-                                limits.get(&b.id).copied(),
-                                &|id| self.host.presented(id),
-                                scaled_presented,
-                            )
-                        },
-                    );
+                    if n.node_type == NodeType::TextInput
+                        && self.brush.field_content.contains_key(&b.id)
+                    {
+                        if let Some(bounds) = self.ranges.capture_hosted_textarea(kernel, &n) {
+                            witness.hosted_textareas.insert(b.id, bounds);
+                        }
+                    }
+                    let scroll = if content_region.is_none()
+                        && limits.is_empty()
+                        && n.node_type == NodeType::View
+                        && n.props.is_empty()
+                        && n.style.overflow_x == Overflow::Visible
+                        && n.style.overflow_y == Overflow::Visible
+                    {
+                        ScrollBounds::empty(
+                            (Overflow::Visible, Overflow::Visible),
+                            (n.frame.width, n.frame.height),
+                        )
+                    } else {
+                        self.brush.scroll_bounds(
+                            kernel,
+                            content_region,
+                            &n,
+                            limits.get(&b.id).copied(),
+                            &|id| self.host.presented(id),
+                            transformed_presented,
+                        )
+                    };
                     let scroll_parent = match split_active {
                         Some(s) if s.block(n.id) => Some(s.within),
                         _ => n.parent,
@@ -537,7 +622,8 @@ impl<D: DataSource> Presenter<D> {
                             key: n.key,
                             parent: n.parent,
                             scroll_parent,
-                            scroll,
+                            scroll: Some(scroll),
+                            scrollport: range_frame::is_scrollport(kernel, &n),
                         },
                     );
                     // An `svg`'s elements paint inside its box and are hit
@@ -555,6 +641,7 @@ impl<D: DataSource> Presenter<D> {
                                     parent: node.parent,
                                     scroll_parent: self.geometry_parent(id),
                                     scroll: None,
+                                    scrollport: false,
                                 });
                             }
                         }
@@ -562,7 +649,7 @@ impl<D: DataSource> Presenter<D> {
                 }
             }
         }
-        let picture = Picture {
+        let mut picture = Picture {
             paint: self.brush.replace_presentation(old_paint),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             committed: self.brush.numerals.committed,
@@ -584,6 +671,10 @@ impl<D: DataSource> Presenter<D> {
             self.discard_picture(picture);
             self.repaint();
             return None;
+        }
+        if self.last_frame_succeeded {
+            self.display.submitted += 1;
+            picture.witness.submitted = self.display.submitted;
         }
         let identity = Rc::new(Identity {
             origin: self.display.origin.clone(),
@@ -726,13 +817,18 @@ impl<D: DataSource> Presenter<D> {
                 let scale = picture.witness.scale;
                 let model_scroll = std::mem::take(&mut picture.witness.model_scroll);
                 self.brush.replace_presentation(picture.paint);
+                let access_boxes_changed = self.access_boxes_serial == 0
+                    || !super::content_region::same_access_boxes(&self.boxes, &picture.boxes);
                 self.boxes = picture.boxes;
                 self.keep_shown(pixels, f32::from_bits(scale));
                 self.boxes_page = picture.page;
                 self.boxes_serial += 1;
+                if access_boxes_changed {
+                    self.access_boxes_serial += 1;
+                }
                 self.ranges.shown.set(picture.session);
+                self.display.acknowledged = Some(Rc::new(picture.witness));
                 self.publish_ranges();
-                self.display.acknowledged = Some(picture.witness);
                 // A menu opened before its select's first box existed needs one
                 // more frame once that box is acknowledged.
                 if self.menu.is_some()
@@ -752,6 +848,8 @@ impl<D: DataSource> Presenter<D> {
                 // A keyboard rose under the field being edited before this
                 // picture: these are the boxes that show where it left it.
                 self.reveal_owed();
+                self.drain_pending_scroll_reveals();
+                self.recheck_stale_parts();
                 if let Some(pixels) = pixels.filter(|_| self.host.content_region().is_some()) {
                     let before = self.host.content_region().unwrap().publication_painted();
                     self.last_region_frame = Some(pixels.clone());
@@ -780,7 +878,6 @@ impl<D: DataSource> Presenter<D> {
         {
             self.activate_first_pixel();
             if self.activation_failed.is_none() {
-                // The accepted receipt may precede newer, dirty input.
                 self.connect_hatches();
             }
         }
@@ -830,7 +927,9 @@ impl<D: DataSource> Presenter<D> {
         }
         self.land_cold_share();
         self.land_launch_share();
-        self.land_launch_documents();
+        if !self.pending_launch.defer_documents {
+            self.land_launch_documents();
+        }
         if (!self.reader_blesses || self.reader_drew_after_paint) && !self.blessed {
             self.blessed = true;
             if let Some(u) = self.updates.as_mut() {
@@ -856,6 +955,7 @@ fn witness_svg(kernel: &Kernel, node: &exact_kernel::NodeRef<'_>, witness: &mut 
                 parent: child.parent,
                 scroll_parent: child.parent,
                 scroll: None,
+                scrollport: false,
             });
             seen.key = child.key;
             seen.parent = child.parent;

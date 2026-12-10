@@ -57,7 +57,7 @@
     },
     "WindowManagementStatus": {
       "available": "bool",
-      "state": "enum<granted|prompt|denied>"
+      "state": "enum<prompt|granted|denied>"
     },
     "WindowBounds": {
       "screenX": "number",
@@ -165,8 +165,6 @@
           "outerHeight": 860
         },
         "unsupported": [
-          "linux",
-          "windows",
           "ios",
           "android",
           "tvos",

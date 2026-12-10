@@ -88,6 +88,7 @@ android {
         ndk { abiFilters += providers.gradleProperty("abis").orElse("arm64-v8a").get().split(',') }
         manifestPlaceholders["defaultMediaArtwork"] = (manifest["media_session"] as? Map<*, *>)?.get("default_artwork") as? String ?: ""
         manifestPlaceholders["audioSession"] = manifest["audio_session"] as String? ?: "ambient"
+        manifestPlaceholders["quietPushWhenShown"] = manifest["quiet_push_when_shown"] == true
         manifestPlaceholders["appName"] = providers.gradleProperty("appName").get()
         manifestPlaceholders["videoPictureInPicture"] = providers.gradleProperty("videoPictureInPicture").orNull == "1"
         manifestPlaceholders["screenOrientation"] = screenOrientation
@@ -237,7 +238,7 @@ android {
         val dir = layout.buildDirectory.dir("widgets").get().asFile
         dir.deleteRecursively()
         val res = dir.resolve("res")
-        listOf("xml", "layout", "values", "raw").forEach { res.resolve(it).mkdirs() }
+        listOf("xml", "xml-v36", "layout", "values", "raw").forEach { res.resolve(it).mkdirs() }
         val kotlin = dir.resolve("java/dev/exact/app").apply { mkdirs() }
         val attr = { v: String -> v.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;") }
         val text = { v: String -> attr(v).replace("\\", "\\\\").replace("'", "\\'").replace(Regex("^([@?])"), "\\\\$1") }
@@ -262,14 +263,18 @@ android {
             val configured = row["configuration"] != null
             strings.append("    <string name=\"exact_widget_${i}_title\">${text(title)}</string>\n")
             strings.append("    <string name=\"exact_widget_${i}_description\">${text(description)}</string>\n")
-            res.resolve("xml/exact_widget_$i.xml").writeText("<appwidget-provider xmlns:android=\"http://schemas.android.com/apk/res/android\"\n" +
+            // From API 36, `not_keyguard` keeps a lock-screen surface from offering the widget (D1): its timeline can hold
+            // account content. Earlier releases read the plain directory.
+            val provider = { category: String -> "<appwidget-provider xmlns:android=\"http://schemas.android.com/apk/res/android\"\n" +
                 "    android:minWidth=\"${dp(w)}\" android:minHeight=\"${dp(h)}\" android:targetCellWidth=\"$w\" android:targetCellHeight=\"$h\"\n" +
                 "    android:minResizeWidth=\"${dp(w)}\" android:minResizeHeight=\"${dp(h)}\" android:resizeMode=\"horizontal|vertical\"\n" +
-                "    android:updatePeriodMillis=\"1800000\" android:widgetCategory=\"home_screen\"\n" +
+                "    android:updatePeriodMillis=\"1800000\" android:widgetCategory=\"$category\"\n" +
                 "    android:description=\"@string/exact_widget_${i}_description\"\n" +
                 "    android:initialLayout=\"@layout/exact_widget_${i}_initial\" android:previewLayout=\"@layout/exact_widget_${i}_initial\"" +
                 (if (configured) "\n    android:configure=\"dev.exact.widgets.Configure\" android:widgetFeatures=\"reconfigurable|configuration_optional\"" else "") +
-                " />\n")
+                " />\n" }
+            res.resolve("xml/exact_widget_$i.xml").writeText(provider("home_screen"))
+            res.resolve("xml-v36/exact_widget_$i.xml").writeText(provider("home_screen|not_keyguard"))
             // Until the first render: the widget's background in the system's colours, with the row's title (D9).
             res.resolve("layout/exact_widget_${i}_initial.xml").writeText("<FrameLayout xmlns:android=\"http://schemas.android.com/apk/res/android\"\n" +
                 "    android:id=\"@android:id/background\" android:layout_width=\"match_parent\" android:layout_height=\"match_parent\"\n" +
@@ -439,6 +444,8 @@ android {
     }
     // Generated backup rules (LLP 1133.010 D6, #2401): overrides :canvas's exact_backup.xml / exact_data_extraction.xml when exclusions are declared.
     providers.gradleProperty("backupResDir").orNull?.let { file(it) }?.takeIf { it.isDirectory }?.let { sourceSets["main"].res.directories.add(it.path) }
+    // Generated Digital Asset Links `asset_statements` string resource for `host.android.webCredentials`.
+    providers.gradleProperty("assetStatementsResDir").orNull?.let { file(it) }?.takeIf { it.isDirectory }?.let { sourceSets["main"].res.directories.add(it.path) }
     // The token names `bun exact.mjs forma gen kotlin` wrote (LLP 1121 D12; never committed).
     appDir.resolve(".exact/forma/FormaTokens.kt").takeIf { it.isFile }?.let { sourceSets["main"].kotlin.directories.add(it.parent) }
     if (app == "shelf") sourceSets["test"].kotlin.directories.addAll(listOf(

@@ -9,7 +9,7 @@ impl<D: DataSource> Presenter<D> {
     pub fn type_text(&mut self, id: ViewId, text: &str) -> Result<String, String> {
         if !self.alert_allows(id)
             || self.host.route_visibility(id).1
-            || events::css_hidden(self.host.kernel(), id, &self.alert_roots())
+            || self.host.css_hidden(id, &self.alert_roots())
         {
             return Err(format!("view {id} is hidden or inert"));
         }
@@ -93,7 +93,7 @@ impl<D: DataSource> Presenter<D> {
         if self.focus() != Some(id)
             && self.focusable(id)
             && !self.host.route_visibility(id).1
-            && !events::css_hidden(self.host.kernel(), id, &self.alert_roots())
+            && !self.host.css_hidden(id, &self.alert_roots())
         {
             if let Some(e) = self.set_focus(Some(id), now) {
                 return Err(e);
@@ -237,8 +237,20 @@ impl<D: DataSource> Presenter<D> {
     /// The commands a handler's commits issue, run as the web runs them,
     /// at once, and theirs in turn; 16 rounds bound a handler that loops.
     pub(super) fn run_commands_now(&mut self) {
-        for _ in 0..Self::COMMAND_DRAIN_PASSES {
-            self.run_queued_commands();
+        let limit = self
+            .focus_state
+            .drain_budget
+            .unwrap_or(Self::COMMAND_DRAIN_PASSES);
+        for _ in 0..limit {
+            if self.focus_state.drain_budget == Some(0) {
+                break;
+            }
+            let ran = self.run_queued_commands();
+            if ran {
+                if let Some(budget) = self.focus_state.drain_budget.as_mut() {
+                    *budget = budget.saturating_sub(1);
+                }
+            }
             if self.commands.is_empty() {
                 break;
             }
@@ -582,6 +594,7 @@ impl<D: DataSource> Presenter<D> {
     /// scrolled into view, as the browser's is and WinUI's
     /// `BringIntoViewOnFocusChange` has it.
     pub(crate) fn move_focus(&mut self, backward: bool, now_ms: f64) -> Option<String> {
+        self.advance_overdue(now_ms);
         let before = self.focus;
         let error = self.step_focus(backward, now_ms);
         if let Some(id) = self.focus.filter(|f| Some(*f) != before) {
@@ -687,12 +700,15 @@ impl<D: DataSource> Presenter<D> {
     /// stop needs ([`Self::tabbable`]).
     pub(super) fn shown_boxes(&mut self) -> BTreeSet<ViewId> {
         self.boxes();
-        self.boxes
+        let mut shown: BTreeSet<ViewId> = self
+            .boxes
             .iter()
             .filter(|b| b.rect.2 > 0.0 && b.rect.3 > 0.0)
             .filter(|b| self.display.allows(self.host.kernel(), b.id))
             .map(|b| b.id)
-            .collect()
+            .collect();
+        self.collect_shown_svg_elements(&mut shown);
+        shown
     }
 
     /// A key from the display's keyboard: a character, Enter, or Backspace.
@@ -750,6 +766,7 @@ impl<D: DataSource> Presenter<D> {
     /// [`Self::key_down`] with the key's physical position (`code`) and
     /// whether it is an auto-repeat, which its `KeyboardEvent` carries.
     pub(crate) fn key_down_with(&mut self, name: &str, code: &str, repeat: bool, now_ms: f64) {
+        self.advance_before_key(now_ms);
         // A hatch observes the key after its handlers and its default
         // action (LLP 1075.003.000.001 §2.2.2).
         let mark = self.hatch_key_mark();
@@ -761,14 +778,27 @@ impl<D: DataSource> Presenter<D> {
     }
 
     fn key_pressed(&mut self, name: &str, code: &str, repeat: bool, now_ms: f64) {
+        self.defer_role_recovery(|p| p.key_pressed_inner(name, code, repeat, now_ms));
+    }
+
+    fn key_pressed_inner(&mut self, name: &str, code: &str, repeat: bool, now_ms: f64) {
         // A held Select chooses nothing in a surface it opened either
         // (LLP 1115.001.003 D3).
         if repeat && code == "Select" && self.page_inert() {
             return;
         }
+        // A held Enter or Space chooses a menu's row once, as on Android,
+        // also where the row keeps the menu open.
+        if repeat
+            && matches!(name, "Enter" | " ")
+            && (self.top.open.as_ref()).is_some_and(|open| open.kind == top::SurfaceKind::Menu)
+            && !self.surface_leaves_keys()
+        {
+            return;
+        }
         if self.back_key(name) && self.live_select_list_owner().is_some() {
             if !repeat {
-                self.close_menu();
+                self.dismiss_select_or_hint(now_ms);
             }
             return;
         }
@@ -817,7 +847,7 @@ impl<D: DataSource> Presenter<D> {
             self.remote_key(id, (name, code, repeat), now_ms);
             return;
         }
-        if events::css_hidden(self.host.kernel(), id, &self.alert_roots()) {
+        if self.host.css_hidden(id, &self.alert_roots()) {
             if name == "Tab" {
                 self.key_default(name, code, repeat, now_ms);
             }
@@ -920,7 +950,7 @@ impl<D: DataSource> Presenter<D> {
         {
             return;
         }
-        if self.tab_key(id, name, now_ms) {
+        if self.tab_key(id, name, now_ms) || self.menu_button_key(id, name, repeat, now_ms) {
             return;
         }
         if self.desktop_scroll_key(name) {
@@ -964,6 +994,9 @@ impl<D: DataSource> Presenter<D> {
         for id in &replaced {
             self.chosen.remove(id);
         }
+        if !replaced.is_empty() {
+            self.sync_field_drafts();
+        }
         replaced
     }
 
@@ -1006,6 +1039,7 @@ impl<D: DataSource> Presenter<D> {
             self.host.values.watch(id, None);
             self.chosen.remove(&id);
         }
+        self.sync_field_drafts();
     }
 }
 
