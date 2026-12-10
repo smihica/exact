@@ -29,9 +29,16 @@ on-screen image state and does not start capture during metadata-only
 preparation. Input uses upstream device identities and pointer kinds.
 
 The upstream photo-list result was measured on `d99d5f8f2`; this integration
-adds its five subsequent commits through `d5158c3f9`. That earlier result
-does not measure this fork. Its device validation is recorded separately
-from the December 5 figures below.
+adds its five subsequent commits through `d5158c3f9`.
+
+The final fork at `9a49c835c` was then checked on a Pi 4 with a 60 Hz portrait
+panel using direct Vulkan. Two 16-second photo-list scroll runs completed
+956 and 957 DRM page flips, or 59.78 fps combined, at 15.05 GPU ms per flip.
+The p99 display interval was 16.67 ms in both runs; 99.84% of intervals took
+one refresh. Touch scrolling and camera start, frame updates and stop passed.
+After touch and return to the home screen, its pixels matched the initial
+frame, with no residual cursor. These readings belong to this final fork,
+separately from the December 5 comparison below.
 
 ## Upstream renderer integration (2026-12-05)
 
