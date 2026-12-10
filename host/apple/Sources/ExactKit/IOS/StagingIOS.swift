@@ -1,5 +1,5 @@
-// Staged batches on UIKit: not yet; every batch applies in its own turn
-// (LLP 1072 T13; QUEUE.md).
+// UIKit applies every batch in the turn it arrives, as UIKit applies its own
+// changes; only the Mac stages a large batch (LLP 1072 T13, §3.5).
 #if os(iOS) || os(tvOS)
 import UIKit
 import ExactCore
@@ -14,7 +14,6 @@ extension Presenter {
 }
 
 extension NodeView {
-    var offstageAlpha: CGFloat? { nil }
     var held: Bool { false }
 }
 #endif

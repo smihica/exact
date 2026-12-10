@@ -11,9 +11,31 @@ Read [KIOSK.md](../KIOSK.md) for runtime switches, prototype limits and checks.
 This memo maps the changes to their code and assesses what is worth sharing
 upstream. The assessments are the fork's, not acceptance decisions by Exact's maintainers.
 
+## Upstream photo-list integration (2026-12-10)
+
+The integration pins upstream
+[`d5158c3f9`](https://github.com/expo/exact/tree/d5158c3f9).
+Ink source now comes entirely from upstream, including the larger four-strip
+outer-shadow cutout and far-clip shortcut in
+[`dbc556632`](https://github.com/expo/exact/commit/dbc556632).
+The fork's eight-strip implementation and duplicate shadow tests are removed.
+The painted host also takes the reduced per-picture arrival, polling, mipmap
+and accessibility work in
+[`dc2502416`](https://github.com/expo/exact/commit/dc2502416).
+
+Linux touch scrolling, visual overscroll, dialog fading, the camera preview
+and luminance subscriptions remain. Camera admission follows the current
+on-screen image state and does not start capture during metadata-only
+preparation. Input uses upstream device identities and pointer kinds.
+
+The upstream photo-list result was measured on `d99d5f8f2`; this integration
+adds its five subsequent commits through `d5158c3f9`. That earlier result
+does not measure this fork. Its device validation is recorded separately
+from the December 5 figures below.
+
 ## Upstream renderer integration (2026-12-05)
 
-The fork now integrates upstream
+The December 5 integration used upstream
 [`3bc74bf31`](https://github.com/expo/exact/tree/3bc74bf31).
 Its shadow material specialization, exterior scissor strips and closed-form
 integration replace the fork's three separate shadow optimizations. The renderer

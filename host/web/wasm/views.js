@@ -1,16 +1,21 @@
-import { symbolSize, symbolPlaceholder, symbolMask, syncSymbolPlaceholder, symbolFit, tintFits } from "../symbol-geometry.js";
+import { symbolSize, symbolPlaceholder, symbolMask, syncSymbolPlaceholder, symbolFit, tintFits, naturalSize, completeFailed } from "../symbol-geometry.js";
 import { downForDrag, dragPathFrom, elementOf, observeDragInput, pressedAt } from "../drag-input.js";
 import { picker, documentsGlue, track, iframeLoading, localAssetURL, host, agentMode, pageFacts, pageNative, loadAfterPaint, moduleReady, views, writeIn, now, afterNativePaint, log, retiredViews, lists, root, encoder, readOut, imageProbes, inflight, IMAGE_ERROR, CORS_ERROR, heldValues, composing, loadDecorations, markupPending, scrollDocs, followScroll, pendingScrolls, DATA_LIMIT, authoredDisabled, holdWake, holdOrientation } from "../glue.js";
-import { resolveShortcuts, pageGivenFiles, commitGuestOrigin, frameURL, refuseURL, fieldText, replaceFieldText, valuedControl, renderMarkup, editMenu, inertAncestor, contextAt, liveById, navigates, navigableURL, linkHref, dataURL, settleValue, fitVisualViewport } from "../navigation.js";
+import { resolveShortcuts, pageGivenFiles, commitGuestOrigin, frameURL, refuseURL, fieldText, replaceFieldText, valuedControl, renderMarkup, editMenu, inertAncestor, contextAt, liveById, navigates, navigableURL, linkHref, htmlAnchor, writeLinkHref, dataURL, settleValue, fitVisualViewport, authorRole, projectedRole } from "../navigation.js";
 import { send } from "./commit.js";
-import { attach } from "./input.js";
+import { attach, declare } from "./input.js";
 import { loadOnce } from '../load-once.js';
 import { openPopover } from '../navigation.js';
 
 export function appSource(el, name, value, then) {
-  const p = picker().then((m) => m.appURL(value)).then((url) => {
+  const unwatchKey = `exactAppUnwatch-${name}`;
+  el[unwatchKey]?.();
+  el[unwatchKey] = null;
+  const apply = (url) => {
     if (el[`exactApp-${name}`] !== value) {
-      return;
+      el[unwatchKey]?.();
+      el[unwatchKey] = null;
+      return false;
     }
     const media = el instanceof HTMLMediaElement && name === "src", to = url || (media ? value : null);
     if (el.getAttribute(name) !== to) {
@@ -20,7 +25,24 @@ export function appSource(el, name, value, then) {
       then?.();
       syncMedia(el, { src: to });
     }
-  });
+    return true;
+  };
+  const p = picker().then((m) => m.appURL(value).then((url) => {
+    const current = m.watchAppURL && m.appURLCached ? (m.appURLCached(value) ?? "") : url;
+    if (!apply(current)) return;
+    if (m.watchAppURL && el.isConnected) {
+      el[unwatchKey]?.();
+      const unwatch = m.watchAppURL(value, (next) => {
+        if (el[`exactApp-${name}`] !== value || !el.isConnected) {
+          unwatch();
+          if (el[unwatchKey] === unwatch) el[unwatchKey] = null;
+          return;
+        }
+        apply(next);
+      });
+      el[unwatchKey] = unwatch;
+    }
+  }));
   track(p.catch(() => {}));
   return el.getAttribute(name);
 }
@@ -193,13 +215,17 @@ export function imageEvents(el, fire) {
         return;
       }
       el.exactSettled = src;
-      fire(!failed && probed !== false ? null : failed && !probed ? IMAGE_ERROR : CORS_ERROR);
+      const loaded = !failed && probed !== false;
+      fire(loaded ? null : failed && !probed ? IMAGE_ERROR : CORS_ERROR, loaded ? naturalSize(el) : null);
     });
   };
   el.addEventListener("load", () => settle(false));
   el.addEventListener("error", () => settle(true));
   if (el.complete && el.getAttribute("src")) {
-    setTimeout(() => el.complete && settle(!el.naturalWidth));
+    setTimeout(() => {
+      const src = el.currentSrc;
+      if (el.complete) completeFailed(el).then((failed) => el.currentSrc === src && settle(failed));
+    });
   }
 }
 export function refreshSymbols() {
@@ -266,6 +292,16 @@ export function refreshSymbols() {
   for (const [el, writes] of rasters.map((el) => [el, tintFits(el)[1]])) for (const [name, value] of writes) el.style.setProperty(name, value);
 }
 export function writeValue(el, value, filtered = host.inputField === el) {
+  host.page?.wrote?.(el);
+  // A focused control a batch disables keeps its text until it has lost the focus (`blurDisabledFocus`): a value written
+  // meanwhile, by its blur's handlers too, waits for that, and a later write replaces it.
+  if (host.disabledFocus?.has(el)) {
+    if (el === document.activeElement || blurring) {
+      host.disabledFocus.set(el, [value, filtered]);
+      return;
+    }
+    host.disabledFocus.set(el, undefined);
+  }
   // An option's value getter falls back to its label, so a bound value equal to the label is written still: the
   // attribute holds it when the label changes.
   if (el.localName === "option") {
@@ -294,9 +330,36 @@ export function writeValue(el, value, filtered = host.inputField === el) {
   heldValues.delete(el);
   replaceFieldText(el, value, filtered);
 }
-export function syncMarkup(el) {
+// A focused control a batch disables (`applyProps`) loses the focus once the batch is applied (commit.js `apply`): its
+// blur's handlers, and a composition's end, dispatch actions whose batches must not land among this one's ops. Until
+// the blurs are over it keeps the text it holds, so the `change` its blur fires carries what was typed, and a value a
+// batch wrote (`writeValue`) lands after them. The batches those handlers apply call this again: the outer call blurs
+// the controls they disable too, as the iteration reaches them, and then writes every held value.
+let blurring = false;
+export function blurDisabledFocus() {
+  if (blurring) {
+    return;
+  }
+  blurring = true;
+  try {
+    for (const el of host.disabledFocus.keys()) {
+      if (el === document.activeElement && (el.matches(":disabled") || el.hasAttribute("disabled"))) {
+        el.blur();
+      }
+    }
+  } finally {
+    blurring = false;
+  }
+  for (const [el, held] of host.disabledFocus) {
+    host.disabledFocus.delete(el);
+    if (held) {
+      writeValue(el, ...held);
+    }
+  }
+}
+export function syncMarkup(el, ariaDisabledAuthored = false) {
   if (el.exactMarkup) {
-    el.exactMarkup.sync();
+    el.exactMarkup.sync(ariaDisabledAuthored);
     return;
   }
   if (el.exactDecorations) {
@@ -304,7 +367,7 @@ export function syncMarkup(el) {
   } else if (el instanceof HTMLTextAreaElement && el.hasAttribute("data-decorations")) {
     loadDecorations(el);
   }
-  if (!(el instanceof HTMLTextAreaElement) || el.getAttribute("markup") !== "markdown" || markupPending.has(el)) {
+  if (!(el instanceof HTMLTextAreaElement) || (el.getAttribute("markup") !== "markdown" && !el.hasAttribute("data-atoms")) || markupPending.has(el)) {
     return;
   }
   markupPending.add(el);
@@ -315,16 +378,23 @@ export function syncMarkup(el) {
     }
     // Keep the native marked range until its final input has committed.
     markupPending.delete(el);
-    if (!live(el) || el.getAttribute("markup") !== "markdown") {
+    if (!live(el) || (el.getAttribute("markup") !== "markdown" && !el.hasAttribute("data-atoms"))) {
       return;
     }
     install(el, {
       live,
       replace(node) {
-        views.get(id)?.exactUnload?.abort();
-        views.get(id)?.exactIntersect?.();
+        const from = views.get(id);
+        from?.exactDrop?.retire();
+        from?.exactUnload?.abort();
+        from?.exactIntersect?.();
+        from?.exactComposeClear?.();
         views.set(id, node);
         attach(node, id, el.exactHandlers);
+        // A moved field's editor is moved in its place, and its events go through the field's declaration.
+        if (from && "exactPortalParent" in from) {
+          declare(node, from.exactPortalParent);
+        }
       },
       // (the old node's first entry lets go: the new one is observed)
       select(node, payload) {
@@ -438,6 +508,25 @@ export function writeDraggable(el, value) {
 }
 
 export function applyProps(el, set, clear, adopting = false) {
+  const writeText = (value) => {
+    if (el.childElementCount === 0) {
+      if (el.textContent !== value) el.textContent = value;
+      return;
+    }
+    // Keep child run elements intact: a valued text's own text is its leading text node.
+    const n = el.firstChild;
+    if (n?.nodeType !== 3) {
+      if (value) el.prepend(value);
+    } else if (!value) {
+      n.remove();
+    } else if (n.data !== value) {
+      n.data = value;
+    }
+  };
+  // A focused control this batch disables loses the focus once the batch is applied (`blurDisabledFocus`).
+  if (set?.disabled === "true" && el === document.activeElement && !host.disabledFocus?.has(el)) {
+    (host.disabledFocus ??= new Map()).set(el, undefined);
+  }
   syncMedia(el, set, clear);
   const row = set?.["data-listitemkey"] !== undefined || el.$listPosition !== undefined;
   if (row && (!el.$listPosition || set?.["aria-posinset"] !== undefined || set?.["aria-setsize"] !== undefined)) {
@@ -447,16 +536,34 @@ export function applyProps(el, set, clear, adopting = false) {
   if (set && "data-scrolldocument" in set) {
     scrollDocs.add(el);
   }
+  if (set && "data-hatch" in set && (!host.hatchWords || host.hatchWords.includes(set["data-hatch"]))) {
+    el.$exactHatch = true;
+  }
   let sandboxChanged = false;
   for (const name of clear || []) {
     if (name === "draggable") {
       writeDraggable(el, null);
       continue;
     }
-    if (name === "tabindex") el.exactAuthoredTabIndex = null;
+    if (name === "tabindex") {
+      el.exactAuthoredTabIndex = null;
+      if (
+        el.exactHandlers?.some((k) => ["focus", "blur", "press"].includes(k)) &&
+        !el.matches("input, button, select, textarea, a[href], summary") &&
+        !el.exactMarkup
+      ) {
+        el.tabIndex = 0;
+        continue;
+      }
+    }
+    if (name === "aria-labelledby") el.exactAuthoredLabelledBy = null;
     if (el instanceof HTMLIFrameElement && name === "src") {
       appFrameSource(el, null);
       iframeLoading.set(el, true);
+    } else if (name === "src" || name === "poster") {
+      el[`exactApp-${name}`] = null;
+      el[`exactAppUnwatch-${name}`]?.();
+      el[`exactAppUnwatch-${name}`] = null;
     }
     if (el instanceof HTMLIFrameElement && name === "sandbox" && el.hasAttribute("sandbox")) {
       sandboxChanged = true;
@@ -464,6 +571,7 @@ export function applyProps(el, set, clear, adopting = false) {
     if (name === "scrollFollowEnd") {
       followScroll(el, false);
     } else if (name === "scrollTop" || name === "scrollLeft") {
+      delete el["$" + name];
       const pending = pendingScrolls.get(el);
       if (pending) {
         delete pending[name];
@@ -474,8 +582,8 @@ export function applyProps(el, set, clear, adopting = false) {
       }
       if (el.localName === "time" && el.childElementCount) {
         el.exactLiveTime?.text(null);
-      } else {
-        el.textContent = "";
+      } else if (el.getAttribute("markup") !== "markdown" && !el.hasAttribute("data-atoms")) {
+        writeText("");
       }
     } else if (name === "value") {
       el.exactValue = undefined;
@@ -498,6 +606,10 @@ export function applyProps(el, set, clear, adopting = false) {
     } else if (name === "inert") {
       el.authoredInert = false;
       el.inert = false;
+    } else if (name === "href" && htmlAnchor(el)) {
+      writeLinkHref(el, null);
+    } else if (name === "role") {
+      if (!projectedRole(el)) el.removeAttribute(name);
     } else {
       el.removeAttribute(name);
     }
@@ -520,6 +632,7 @@ export function applyProps(el, set, clear, adopting = false) {
       continue;
     }
     if (name === "tabindex") el.exactAuthoredTabIndex = value;
+    if (name === "aria-labelledby") el.exactAuthoredLabelledBy = value;
     if (el instanceof HTMLIFrameElement && name === "sandbox" && el.getAttribute("sandbox") !== value) {
       sandboxChanged = true;
     }
@@ -543,8 +656,8 @@ export function applyProps(el, set, clear, adopting = false) {
       }
       if (el.localName === "time" && el.childElementCount) {
         el.exactLiveTime?.text(value);
-      } else if (el.childElementCount === 0 && el.textContent !== value) {
-        el.textContent = value;
+      } else if (el.getAttribute("markup") !== "markdown" && !el.hasAttribute("data-atoms")) {
+        writeText(value);
       }
     } else if (name === "markupPieces") {
       if (!renderMarkup(el, value, adopting)) continue;
@@ -611,14 +724,15 @@ export function applyProps(el, set, clear, adopting = false) {
     ].includes(name)) {
       if (value === "true") {
         el.setAttribute(name, "");
-        if (name === "disabled" && el === document.activeElement && el.matches(":disabled")) {
-          el.blur();
-        }
       } else {
         el.removeAttribute(name);
       }
     } else if (el instanceof HTMLIFrameElement && (name === "src" && appFrameSource(el, value) || /^(partition|appleAllowsBackForwardNavigationGestures|appleAllowsMagnification|appleInactiveSchedulingPolicy)$/i.test(name) && (el["$" + name] = value, true))) {} else {
       const app = (name === "src" || name === "poster") && (el[`exactApp-${name}`] = value.startsWith("app:/") ? value : null);
+      if ((name === "src" || name === "poster") && !app && el[`exactAppUnwatch-${name}`]) {
+        el[`exactAppUnwatch-${name}`]();
+        el[`exactAppUnwatch-${name}`] = null;
+      }
       const href = name === "href" ? linkHref(value) : value;
       const v = href !== value ? href : app ? appSource(el, name, value)
         : name === "src" && !(el instanceof HTMLIFrameElement) && value.startsWith("data:") && value.length > DATA_LIMIT
@@ -634,7 +748,13 @@ export function applyProps(el, set, clear, adopting = false) {
       }
       // kept: the sandbox decides a `data:` one
       if (navigates(el, name) && !(name === "src" ? frameURL(value, "sandbox" in set ? set.sandbox : el.getAttribute("sandbox")) : navigableURL(value))) {
+        if (name === "href" && htmlAnchor(el)) writeLinkHref(el, null);
         refuseURL(el, name, value);
+      } else if (name === "href" && htmlAnchor(el)) {
+        writeLinkHref(el, value, v);
+      } else if (name === "role") {
+        if (!same) el.setAttribute(name, v);
+        authorRole(el);
       } else if (!same && v !== null) {
         el.setAttribute(name, v);
       }
@@ -660,7 +780,7 @@ export function applyProps(el, set, clear, adopting = false) {
   if (set && "value" in set || clear?.includes("value")) {
     settleValue(el);
   }
-  syncMarkup(el);
+  syncMarkup(el, Boolean(set && "aria-disabled" in set || clear?.includes("aria-disabled")));
   // a valued control shows its committed value when it changes, not another prop (LLP 1069.001 D4, amended)
   if (set && ("viewportFit" in set || "interactiveWidget" in set) || clear?.some((n) => n === "viewportFit" || n === "interactiveWidget")) {
     syncViewportFit();

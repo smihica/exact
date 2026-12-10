@@ -15,6 +15,7 @@
 // node bundles this.
 import { onEnd, onMount, journal, clock, viewId, inflight, painted, time, paint, drive } from "./rt.js";
 import { loadOnce } from '../web/load-once.js';
+import { treeWatch } from './navigation.js';
 
 const loads = {};
 
@@ -318,6 +319,10 @@ export const watchComposing = () => {
   A.watching = true;
   document.addEventListener("compositionstart", ev => { A.composing = ev.target; }, true);
   document.addEventListener("compositionend", () => { A.composing = null; }, true);
+  // A `compositionstart` handler that takes the focus hands the composition, and its end, to the field that took it
+  // (Chromium), which hears its composing edits and no start; the field it left composes no more.
+  document.addEventListener("input", ev => { if (ev.isComposing) A.composing = ev.target; }, true);
+  document.addEventListener("blur", ev => { if (A.composing === ev.target) A.composing = null; }, true);
 };
 
 // The frame clock (@ref LLP 1075.003.000.001 §2.4): logical time, for what
@@ -484,6 +489,7 @@ export function ht(e) {
       if (!Unhandled.has(word)) { Unhandled.set(word, "plan"); say(`element ${word}: not handled on this platform (app.json \`hatches\`); its nodes are shown and never called`); }
       return;
     }
+    e.$exactHatch = true;
     // What a hatch asks of an element is queued (`ask`): it runs after the
     // effect or commit that called the hatch, never inside it, as on Apple.
     const what = `element ${word} #${id}`;
@@ -639,8 +645,15 @@ export function containers() {
   publish();
   return page().then(m => {
     if (off() || !m) return;
+    // Only a root, a route or a tablist arriving, leaving or rewritten, or a view's exit starting or ending, can mount
+    // or end one (navigation/watch.js): a projection with none, such as a keystroke's, reads nothing.
+    let projectedIn = null, projectedAt;
     const project = root => {
       if (!root) return;
+      const tree = treeWatch(root), at = tree.generation("navigationBack", "navigationKey", "role", "data-exiting");
+      if (root === projectedIn && at === projectedAt) return;
+      projectedIn = root;
+      projectedAt = at;
       const live = new Set();
       const call = (name, what, arg) => {
         if (typeof m[name] !== "function") return;
@@ -650,14 +663,14 @@ export function containers() {
         calls[moment] = (calls[moment] ?? 0) + 1;
         try { timed(scope, null, moment, () => m[name](arg)); } catch (error) { say(`${name} threw ${error?.message ?? error}`); }
       };
-      for (const nav of root.querySelectorAll("[navigationBack]")) {
+      for (const nav of tree.carrying("navigationBack")) {
         if (!roots.has(nav)) { roots.add(nav); call("navigation", `navigation #${viewId(nav)}: built`, nav); }
         for (const list of nav.querySelectorAll('[role="tablist"]')) {
           if (lists.has(list) || list.parentElement?.closest("[navigationKey]") !== nav) continue;
           lists.add(list);
           call("tabs", `tabs: built`, list);
         }
-        for (const element of nav.querySelectorAll("[navigationKey]")) {
+        for (const element of tree.carrying("navigationKey")) {
           // A route is its nearest root's; a nested root is not a route; one
           // leaving (its exit animation playing) has ended.
           if (element.hasAttribute("navigationBack") || element.parentElement?.closest("[navigationBack]") !== nav

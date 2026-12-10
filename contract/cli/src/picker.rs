@@ -124,7 +124,7 @@ pub(super) fn check(file: &File, app_root: Option<&Path>) -> Result<(), Vec<Comp
         file: None,
         related: Box::new([]),
     };
-    let manifest = match app_root.filter(|root| root.join("app.json").is_file()) {
+    let manifest = match app_root.filter(|root| crate::observed_is_file(&root.join("app.json"))) {
         Some(root) => Some(
             Manifest::read(root)
                 .map_err(|message| vec![refusal("app-manifest", message, Span::default())])?,
@@ -141,6 +141,9 @@ pub(super) fn check(file: &File, app_root: Option<&Path>) -> Result<(), Vec<Comp
             if token == "*/*"
                 || contract_lower::controls::media_accept(&token)
                 || declared.contains(&token)
+                // Malformed file endings are refused at lowering (`lower-picker-accept`),
+                // not as undeclared `file_handlers` entries.
+                || (token.starts_with('.') && !exact_plan::drag_accept::is_valid_file_ending(&token))
             {
                 continue;
             }

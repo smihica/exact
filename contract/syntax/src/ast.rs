@@ -2,7 +2,8 @@
 pub use crate::colours::{ColorProfileDecl, DesignSource, ThemeDecl};
 pub use crate::tap::TapForm;
 pub use crate::test_steps::{
-    DragLeg, DuringOp, LayoutOperand, StateComparison, StateOperand, Step, TestDecl, TicketAnswer,
+    DragLeg, DuringOp, FetchCheck, LayoutOperand, StateComparison, StateOperand, Step, TestDecl,
+    TicketAnswer,
 };
 use crate::Span;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,8 +17,8 @@ pub struct NameSpans {
     pub names: BTreeMap<Span, Span>,
     /// Data source name in a resource or send, keyed by its construct.
     pub sources: BTreeMap<Span, Span>,
-    /// The module name a resource or send wrote, where scoping gave it the
-    /// module's program-unique name, keyed by its construct.
+    /// The authored name scoping replaced with a program-unique name (module
+    /// source, style declaration, or `class=` arm), keyed by its construct.
     pub written: BTreeMap<Span, String>,
     /// Authored view ranges for focused symbol lookups, keyed by control
     /// keyword, attribute name or positional expression span.
@@ -132,7 +133,10 @@ impl Component {
     /// to call its actions.
     pub fn hands_on(&self, named: impl Fn(&str) -> bool) -> bool {
         let names = |e: &Expr| matches!(e, Expr::Ident(n, _) | Expr::Call(n, ..) if named(n));
-        self.provides.iter().any(|p| names(&p.expr))
+        self.provides
+            .iter()
+            .chain(&self.exposes)
+            .any(|p| names(&p.expr))
             || Node::walk(&self.view).any(
                 |n| matches!(n, Node::Use { args, .. } if args.iter().any(|a| names(&a.value))),
             )
@@ -248,7 +252,7 @@ pub struct FontFaceDecl {
     pub weight: Option<[u16; 2]>,
     /// Italic, rather than normal.
     pub italic: bool,
-    /// App-relative TTF/OTF source.
+    /// App-relative TTF, OTF or WOFF2 source.
     pub source: String,
     /// Where.
     pub span: Span,
@@ -539,6 +543,9 @@ pub struct Component {
     /// unless a nearer component's section provides it too. A bare name is
     /// `name = name`; the span is the name's.
     pub provides: Vec<Binding>,
+    /// Bindings listed under `slot` (LLP 1006 §2): same form as `provides`,
+    /// reaching only the `inject`s of components in that use's fill.
+    pub exposes: Vec<Binding>,
     /// Whether the component declares `slot`: the nodes indented under a use
     /// of it fill its `children` node (LLP 1017 P4b).
     pub slot: bool,
@@ -754,16 +761,12 @@ impl Action {
         fn walk<'a>(stmts: &'a [Stmt], call: Option<(&'a str, Span)>, out: &mut Vec<Effect<'a>>) {
             for stmt in stmts {
                 match stmt {
-                    Stmt::Assign { target, span, .. } => out.push(Effect {
+                    Stmt::Assign { target, span, .. }
+                    | Stmt::Forget { target, span }
+                    | Stmt::Send { target, span, .. } => out.push(Effect {
                         target,
                         span: *span,
-                        send: false,
-                        call,
-                    }),
-                    Stmt::Send { target, span, .. } => out.push(Effect {
-                        target,
-                        span: *span,
-                        send: true,
+                        send: matches!(stmt, Stmt::Send { .. }),
                         call,
                     }),
                     Stmt::If {
@@ -807,6 +810,13 @@ pub enum Stmt {
         target: String,
         /// The value.
         expr: Expr,
+        /// Where.
+        span: Span,
+    },
+    /// `forget slot` restores a persisted setting's initializer and removes its key (LLP 1018 D2).
+    Forget {
+        /// The persisted state.
+        target: String,
         /// Where.
         span: Span,
     },
@@ -897,6 +907,7 @@ impl Stmt {
         match self {
             Stmt::Let { span, .. }
             | Stmt::Assign { span, .. }
+            | Stmt::Forget { span, .. }
             | Stmt::Command { span, .. }
             | Stmt::Send { span, .. }
             | Stmt::Refresh { span, .. }
@@ -923,10 +934,29 @@ pub struct Task {
     pub key: Option<Expr>,
     /// `(ms, action)` and the entry's span.
     pub timer: (Expr, String, Span),
+    /// Whether the author wrote the delay as a literal (`after(250, …)`,
+    /// `after("250", …)`), preserved across child-component substitution so a
+    /// substituted numeric literal still lowers as a computed delay and an
+    /// authored non-number literal keeps `type-timer`.
+    pub literal_delay: bool,
     /// Named scheduling options, validated by lowering.
     pub options: Vec<(String, Expr, Span)>,
     /// Where.
     pub span: Span,
+}
+
+impl Task {
+    /// Whether this task is an `after` under `when` or `key=`, whose delay
+    /// expression may be computed at arming time (LLP 1092 D8).
+    pub fn allows_computed_delay(&self) -> bool {
+        self.kind == TaskKind::After && (self.gate.is_some() || self.key.is_some())
+    }
+
+    /// Whether this task lowers as a computed `after` delay rather than an
+    /// authored literal (LLP 1092 D8).
+    pub fn is_computed_delay(&self) -> bool {
+        self.allows_computed_delay() && !self.literal_delay
+    }
 }
 
 /// A task's schedule.
@@ -964,8 +994,9 @@ pub enum Node {
         /// root's own elements are 0, a used component's are its use's;
         /// 0 as parsed. The development map and refusal diagnostics read it.
         instance: u32,
-        /// The local source step in the expansion, absent on a generated element.
-        place: Option<u32>,
+        /// The local source step, absent on a generated element, and the innermost
+        /// `children` mount it was expanded under ([`Expanded::slots`](crate::Expanded::slots)).
+        place: Option<(u32, Option<u32>)>,
         /// Lowering's (LLP 1075.003 §9.14): the tag of the arm a tab panel's
         /// children are lowered in, taken from the `if true` the inliner
         /// wrapped them in; `None` as parsed and as expanded.
@@ -1098,19 +1129,20 @@ pub fn input_control(tag: &str, attrs: &[Attr]) -> Option<&'static str> {
         })
 }
 
-/// [`input_control`], or `Some("field")` for a text field whose `select`
-/// is HTML's (x2apps codeedit #2): an `input` that is no control, or a
-/// `textarea` that is not the Markdown editor (no `markup`, or literally
-/// `none`), whose `select` carries the field's `InputEvent`; or
-/// `Some("markdown")` for a textarea that may be the editor, whose `select`
-/// carries its `MarkdownSelection` and whose other field events are a text
-/// field's, over its source (LLP 1045 D6). What a handler's payload is typed by.
+/// [`input_control`], or `Some("field")` for a native text field, whose
+/// `select` carries `InputEvent`. A textarea that can show Markdown is
+/// `Some("markdown")`, and a plain textarea with `atoms` is `Some("atoms")`;
+/// both carry `MarkdownSelection` on `select`, while plain textareas with
+/// `atoms` keep plain-field `compositionstart` and `compositionend` admission
+/// (LLP 1045 D6, LLP 1045.000 D3).
 pub fn payload_control(tag: &str, attrs: &[Attr]) -> Option<&'static str> {
     match tag {
         "iframe" => Some("iframe"), // its `navigate=` is the guest's (LLP 1020.002 D2)
+        "image" => Some("image"),   // its `load=` hands its natural size (LLP 1011 §2)
         "input" if input_control(tag, attrs).is_none() => Some("field"),
         "textarea" => Some(match attrs.iter().find(|a| a.name == "markup") {
             Some(a) if !matches!(&a.value, Expr::Str(m, _) if m == "none") => "markdown",
+            _ if attrs.iter().any(|a| a.name == "atoms") => "atoms",
             _ => "field",
         }),
         _ => input_control(tag, attrs),
@@ -1118,10 +1150,10 @@ pub fn payload_control(tag: &str, attrs: &[Attr]) -> Option<&'static str> {
 }
 
 /// Whether a [`payload_control`] edits text: a text field's or the
-/// Markdown editor's `input`, `selectionchange` and `beforeinput` carry the
-/// field's `InputEvent`.
+/// Markdown/atom editor's `input`, `selectionchange` and `beforeinput` carry
+/// the field's `InputEvent`.
 pub fn edits_text(control: Option<&str>) -> bool {
-    matches!(control, Some("field" | "markdown"))
+    matches!(control, Some("field" | "markdown" | "atoms"))
 }
 
 /// The control an `input`'s literal `type` names; `None` for a text field's

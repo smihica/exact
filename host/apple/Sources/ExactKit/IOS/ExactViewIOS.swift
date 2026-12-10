@@ -40,6 +40,8 @@ public final class ExactView: UIView {
     /// A fit owed when the presenter finishes applying its batch
     private var fitAfterBatch = false
     private(set) var fitting = false
+    /// A fit asked for while one is running, drained immediately when the active fit ends.
+    private var refitDuringFit: (boot: Bool, layoutOwner: Bool)?
     /// The canvas's colour, which this view shows wherever the viewport does
     /// not reach (`paintUnderKeys`).
     private var canvas: UIColor?
@@ -72,6 +74,7 @@ public final class ExactView: UIView {
     private(set) var simulatorHingeAngle: CGFloat?
     #endif
     private var regionRereads = 0
+    private var regionRereadPending = false
     /// The hinge change whose regions the fit has yet to settle, which the owners' telling then ends.
     private var hingeAct: PersonAct?
     private static let regionRereadLimit = 5
@@ -198,7 +201,6 @@ public final class ExactView: UIView {
         canvas = backgroundColor
         addSubview(session.presenter.viewport)
         addSubview(session.presenter.documentMount)
-        addSubview(session.presenter.fixedOverlay.viewportHolder)
         session.view = self
         session.presenter.onViewportFit = { [weak self] in self?.setNeedsLayout(); self?.onViewportFit?() }
         session.presenter.onCanvasColor = { [weak self] color in self?.canvas = color; self?.paintUnderKeys(); self?.onCanvasColor?(color) }
@@ -269,8 +271,10 @@ public final class ExactView: UIView {
                 // settles the regions
                 if hingeStatus != nil { session.nativeChange { act in session.releaseAct(self.hingeAct); self.hingeAct = act } }
                 hingeStatus = status; regionRereads = 0
+                setNeedsLayout()
+            } else if hingeAct != nil || regionRereadPending {
+                setNeedsLayout()
             }
-            setNeedsLayout()
         }
     }
 
@@ -387,6 +391,8 @@ public final class ExactView: UIView {
         let host = KeyboardGuideHost(frame: bounds)
         keyboardGuideHost = host
         insertSubview(host, at: 0)
+        assert(keyboardGuideHost === host && host.superview === self && subviews.filter { $0 is KeyboardGuideHost }.count == 1,
+               "ExactView must hold one KeyboardGuideHost")
         if window != nil { host.layoutIfNeeded() }
         host.onLayout = { [weak self] in self?.fit(layoutOwner: false) }
     }
@@ -402,7 +408,7 @@ public final class ExactView: UIView {
         let before = host.laidCount
         host.setNeedsLayout()
         host.layoutIfNeeded()
-        if host.laidCount == before { fit(layoutOwner: false) }
+        if host.laidCount == before || host.onLayout == nil { fit(layoutOwner: false) }
         #else
         setNeedsLayout()
         layoutIfNeeded()
@@ -530,6 +536,7 @@ public final class ExactView: UIView {
         // The window it joined takes the accent; one it left has its own back
         session.presenter.accent.apply()
         if window != nil { reportScheme(); session.presenter.revealWindowChanged() }
+        session.presenter.scrollPump.windowChanged()
         #if os(tvOS)
         session.presenter.compensateOverscan()
         #endif
@@ -588,6 +595,9 @@ public final class ExactView: UIView {
         presenter.pageMargins = margins
         presenter.fitDocument()
         presenter.reachPageEdges()
+        // Write the page's scrollers again: they moved in the view D14's writer measures their band in, which no change
+        // of their terms tells (LLP 1123 D14)
+        for node in presenter.views.values { node.writeKeptTerms() }
     }
 
     /// Keep the simulated fold in window coordinates so keyboard dismissal
@@ -657,20 +667,39 @@ public final class ExactView: UIView {
     /// An ordinary page resizes its viewport or insets its content.
     package func fit(boot: Bool = true, layoutOwner: Bool = true) {
         guard !fitting else {
-            // A keyboard-guide change can lay this view out synchronously.
-            // Marking it dirty in that layout would keep UIKit in the same pass.
-            if !fitPending {
-                fitPending = true
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    fitPending = false
-                    setNeedsLayout()
-                }
+            if let existing = refitDuringFit {
+                refitDuringFit = (existing.boot || boot, existing.layoutOwner || layoutOwner)
+            } else {
+                refitDuringFit = (boot, layoutOwner)
             }
             return
         }
         fitting = true
-        fitSession(boot: boot, layoutOwner: layoutOwner)
+        var next: (boot: Bool, layoutOwner: Bool)? = (boot, layoutOwner)
+        var passes = 0
+        while let current = next {
+            refitDuringFit = nil
+            fitSession(boot: current.boot, layoutOwner: current.layoutOwner)
+            passes += 1
+            if let pending = refitDuringFit {
+                if passes < 4 {
+                    next = pending
+                } else {
+                    refitDuringFit = nil
+                    next = nil
+                    if !fitPending {
+                        fitPending = true
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            fitPending = false
+                            setNeedsLayout()
+                        }
+                    }
+                }
+            } else {
+                next = nil
+            }
+        }
         fitting = false
         if session.state != .destroyed { session.presenter.owners.finishFitReveal() }
     }
@@ -709,9 +738,10 @@ public final class ExactView: UIView {
             return
         }
         guard bounds.width > 0, bounds.height > 0 else { return }
+        let boundsChanged = bounds.size != fittedSize
         #if os(iOS)
         // A launch resize (including rotation) uses the native owner for the new geometry.
-        if fittedSize != .zero, bounds.size != fittedSize, presenter.navigation.bootHolder != nil { presenter.navigation.finishBootOwner() }
+        if fittedSize != .zero, boundsChanged, presenter.navigation.bootHolder != nil { presenter.navigation.finishBootOwner() }
         #endif
         fittedSize = bounds.size
         // @ref LLP 1123 D1 — the document is the session view's; a
@@ -748,8 +778,6 @@ public final class ExactView: UIView {
             let bottom = frame.maxY < bounds.inset(by: safe).maxY - 0.5 ? frame.maxY : bounds.maxY
             physical = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bottom - bounds.minY)
         }
-        #endif
-        #if os(iOS)
         if physical.maxY < bounds.maxY {
             physical.size.height += min(presenter.keyboardAccessoryHeight, bounds.maxY - physical.maxY)
         }
@@ -786,11 +814,22 @@ public final class ExactView: UIView {
             regions = LayoutRegionsIOS.insets(of: self, viewport: cover ? frame : frame.intersection(bounds.inset(by: safe)))
         }
         presenter.placeDocumentMount()
-        // Establish UIKit's containing bounds before sampling route blocks, except while UIKit
-        // moves a split's columns or during a keyboard-only guide update.
+        // Lay the owner out before sampling route blocks, so that the blocks and the geometry are told
+        // in one batch, except while UIKit moves a split's columns, on a keyboard-only fit, and while a
+        // hinge change settles, which `UIHingeInteraction` announces: UIKit lays the arrangement out in
+        // its own animation, where each pane publishes its block
+        // (`ArrangementPaneController.viewDidLayoutSubviews()`). The owner stays marked, and UIKit's
+        // next layout pass lays it out.
+        let effectiveKeyboard = session.keyboardGeometry.effectiveOverlap(host: keyboardCovers)
+        let hingeOnly = session.booted && !needsGeometryReport && !boundsChanged
+            && presenter.navigation.bootHolder == nil && screen == lastScreen && insets == lastInsets
+            && size == lastSize && !keyboard.changed
+            && Double(effectiveKeyboard) == session.keyboardGeometry.acceptedOverlap && hingeAct != nil
         if let owner = presenter.navigation.primaryOwner ?? presenter.navigation.bootHolder {
             presenter.navigation.fitOwner()
-            if layoutOwner, !presenter.navigation.columnsLayoutHeld { owner.view.layoutIfNeeded() }
+            if layoutOwner, !presenter.navigation.columnsLayoutHeld, !hingeOnly {
+                owner.view.layoutIfNeeded()
+            }
         }
         guard size.width > 0, size.height > 0 else { return }
         // The fold (LLP 1078 D5): the container's active division regions,
@@ -805,13 +844,16 @@ public final class ExactView: UIView {
         // Discard an override accepted before UIKit first reported the hardware fold
         if presenter.hasFold { agentFold = nil }
         let segments = underKeyboard(agentFold ?? fold.fold, size: size)
+        let regionRereadNeeded = ReservedRegions.available && hingeStatus != nil
+            && bent != (fold.activeDivisions > 0) && regionRereads < Self.regionRereadLimit
+        regionRereadPending = regionRereadNeeded
         // The regions can trail the hinge's update by a frame (the handler
         // runs before UIKit flips `isActive`), so a reading that disagrees
         // with the hinge is taken again on the next frames, a bounded number
         // of times per hinge change: a scene whose regions are never
         // reported (seen on the 27.1 simulator) keeps the hinge's posture and
         // stops asking.
-        if ReservedRegions.available, hingeStatus != nil, bent != (fold.activeDivisions > 0), regionRereads < Self.regionRereadLimit {
+        if regionRereadNeeded {
             regionRereads += 1
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.setNeedsLayout() }
         } else if let act = hingeAct {
@@ -828,19 +870,26 @@ public final class ExactView: UIView {
             if boot, let pre = session.launchPreboot {
                 // Record the geometry the preboot laid out with; `fitSession()`
                 // immediately below reconciles any difference (regions, fold, resize).
+                let preInsets = UIEdgeInsets(top: pre.insets.top, left: pre.insets.left, bottom: pre.insets.bottom, right: pre.insets.right)
+                let saved = (lastSize, lastScreen, lastInsets, presenter.insets, lastRegions, presenter.regions, lastFold, presenter.fold, primedGeometry)
                 lastSize = pre.size
                 lastScreen = pre.size
-                lastInsets = .zero
-                presenter.insets = .zero
+                lastInsets = preInsets
+                presenter.insets = preInsets
                 lastRegions = []
                 presenter.regions = nil
                 lastFold = .flat
                 presenter.fold = .flat
                 primedGeometry = true
                 if session.finishPreboot() != nil {
-                    if session.booted { fitSession() }
+                    if session.booted {
+                        fitSession()
+                        return
+                    }
+                    (lastSize, lastScreen, lastInsets, presenter.insets, lastRegions, presenter.regions, lastFold, presenter.fold, primedGeometry) = saved
                     return
                 }
+                (lastSize, lastScreen, lastInsets, presenter.insets, lastRegions, presenter.regions, lastFold, presenter.fold, primedGeometry) = saved
             }
             lastSize = size
             lastScreen = screen
@@ -897,7 +946,6 @@ public final class ExactView: UIView {
         if resized { lastSize = size; change.size = size }
         // LLP 1039 D9 & D11: what the keys cover, or the agent's synthetic overlap;
         // recorded in `keyboardGeometry.acceptedOverlap` only once `session.view` accepts it.
-        let effectiveKeyboard = session.keyboardGeometry.effectiveOverlap(host: keyboardCovers)
         if reportAll || Double(effectiveKeyboard) != session.keyboardGeometry.acceptedOverlap {
             change.keyboard = effectiveKeyboard
         } else {
@@ -931,11 +979,12 @@ public final class ExactView: UIView {
         if keyboard.changed || resized {
             presenter.menus.rehostPopovers()
             #if os(iOS)
-            if session.ownerLayout { presenter.dialogs.refreshFittedSheets() }
+            presenter.dialogs.refreshFittedSheets()
             #endif
             if session.fillInFlight { presenter.owners.revealOnceTold() }
             if presenter.revealEditorAsTheKeysMove() { presenter.owners.clearDeferredTermsChanged() }
         }
+        presenter.owners.syncEmbeddedSafeAreas()
         paintUnderKeys()
     }
 

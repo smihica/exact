@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex};
 mod app_icon;
 mod app_list;
 mod desktop;
+pub(in crate::runner) use desktop::{Numbers, Registrar};
 mod handed;
 mod notification_group;
 mod reach;
@@ -60,9 +61,10 @@ pub type AppState = Arc<Mutex<BTreeMap<String, Json>>>;
 
 #[derive(Default)]
 pub(in crate::runner) struct Declared {
-    /// The shortcut installations each compiled read could have made. A
-    /// native event can identify its registrar only where these agree.
-    shortcut_sites: Vec<Option<Box<desktop::Registration>>>,
+    /// The registrations open now, oldest first (`desktop.rs`).
+    registrations: Vec<desktop::Open>,
+    /// The presses heard whose release is owed, oldest first.
+    owed: Vec<desktop::Owed>,
     held_shortcuts: std::collections::BTreeSet<u64>,
     /// Each keyed list, by its state name, oldest first.
     lists: BTreeMap<String, Vec<Listed>>,
@@ -97,11 +99,22 @@ pub(in crate::runner) struct Declared {
     app_icon: Option<String>,
 }
 
+impl Declared {
+    pub(super) fn has_hold(&self, hold: u64) -> bool {
+        self.held.iter().any(|h| h.hold == hold)
+    }
+
+    pub(super) fn held_for<'a>(&'a self, permission: &'a str) -> impl Iterator<Item = u64> + 'a {
+        self.held
+            .iter()
+            .filter(move |h| h.permission == permission)
+            .map(|h| h.hold)
+    }
+}
+
 /// One entry of a keyed list.
 #[derive(Clone)]
 struct Listed {
-    /// The work that registered this session-local shortcut.
-    registered_by: Option<Cause>,
     reference: u64,
     /// The send that listed it, by its source's name in the plan.
     source: String,
@@ -227,22 +240,17 @@ impl<D: DataSource> Runner<D> {
         cause: Cause,
     ) -> Effect {
         let declared = self.plan.str(row.declared).to_owned();
-        // The grants, origin and foreground every call is held to (LLP
-        // 1133.002 D14), before anything else; a grant matched by value
-        // fails with its own code.
-        if let Err((code, why)) = self.value_grants(row, &args) {
-            self.log(format!("{}: refused, {why}", self.key(row)));
-            return Effect::Now(json!({ "error": code, "message": why }));
-        }
-        if let Some(refused) = self.undeclared(row, &args) {
+        // The member, person, grant, origin and foreground rules every call
+        // is held to (LLP 1133.002 D14), before anything else.
+        if let Some(refused) = self.admit_prefix(row, cause) {
             return Effect::Now(refused);
         }
-        if let Err(why) = self.admit(row, &args, cause) {
+        if let Err((err, why, person)) = self.admit_gate(row, &args, cause) {
             self.log(format!("{}: refused, {why}", self.key(row)));
-            let message = why
-                .starts_with("person-required")
-                .then_some("person-required");
-            return Effect::Now(json!({ "error": "NotAllowedError", "message": message }));
+            if person {
+                self.call_person_required();
+            }
+            return Effect::Now(err);
         }
         if self.host_target() == "android" && self.substitute(row)["list"]["androidGroups"] == true
         {
@@ -263,6 +271,8 @@ impl<D: DataSource> Runner<D> {
         // The implementation answers: bound as in production, or, for an
         // interface that is its own substitute, told it runs under the agent.
         if self.route(row) != super::Route::Substitute {
+            let extension = self.plan.str(row.extension).to_owned();
+            self.ensure_boot_preferred(&extension);
             let mut request = self.as_cause(cause, |r| r.bound_request(row, args, None));
             if row.send {
                 request.body = super::bound::with_authority(&request.body, self.module_grants());
@@ -324,7 +334,7 @@ impl<D: DataSource> Runner<D> {
                 None => Effect::Now(Json::Null),
             };
         }
-        let said = self.say_person_required(row, true, cause);
+        let said = self.say_person_required(row, &args, true, cause);
         // The permission that settles the call: its own, or one it requires.
         let sub = self.substitute_for(row, &args);
         let permission = &sub["permission"];
@@ -525,7 +535,6 @@ impl<D: DataSource> Runner<D> {
                 (event, at)
             });
             let entry = Listed {
-                registered_by: None,
                 reference,
                 source,
                 fields: fields.clone(),
@@ -679,8 +688,33 @@ impl<D: DataSource> Runner<D> {
             .collect()
     }
 
+    /// Apply a permission ticket's tap choice (`allow`, `deny`, or a declared
+    /// choice such as `limited`). Returns `false` when the tap dismissed the
+    /// prompt instead of settling the permission.
+    pub(super) fn apply_permission_choice(
+        &mut self,
+        row: &ModulesRow,
+        name: &str,
+        choice: &str,
+    ) -> bool {
+        let chosen = self.permission_named(row, name)["choices"][choice].is_object();
+        // The access the request asked (`asks`, LLP 1133.018 D13 item 3).
+        let asked = self.asked_line(row);
+        match choice {
+            "allow" => self.set_permission_asked(name, "granted", "allow", asked.as_deref()),
+            "deny" => self.set_permission(name, "denied"),
+            // A grant of less than all (`limited`, LLP 1133.019 D11 item 3).
+            choice if chosen => {
+                self.set_permission_asked(name, "granted", choice, asked.as_deref())
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// The agent answered `hold`: an effect held on it is done or refused.
-    /// False when the hold is no effect's.
+    /// False when the hold is no effect's (or when a dismissed shared hold
+    /// still has non-effect waiters to fail).
     pub(super) fn effect_answered(&mut self, hold: u64, answer: &HoldAnswer) -> bool {
         let Some(h) = self
             .extensions
@@ -693,26 +727,21 @@ impl<D: DataSource> Runner<D> {
         };
         let row = self.module_row(&h.source);
         let name = h.permission.clone();
-        match answer {
-            HoldAnswer::Choice(c) if c == "allow" => self.set_permission(&name, "granted"),
-            HoldAnswer::Choice(c) if c == "deny" => self.set_permission(&name, "denied"),
-            _ => {
-                let at = self
-                    .extensions
-                    .declared
-                    .held
-                    .iter()
-                    .position(|h| h.hold == hold);
-                let h = self
-                    .extensions
-                    .declared
-                    .held
-                    .remove(at.expect("found above"));
-                let code = self.permission_named(&row, &h.permission)["denied"].clone();
-                self.finish_effect(h, json!({ "error": code }));
+        if let HoldAnswer::Choice(c) = answer {
+            if self.apply_permission_choice(&row, &name, c) {
+                return true;
             }
         }
-        true
+        let (mine, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.extensions.declared.held)
+            .into_iter()
+            .partition(|h| h.hold == hold);
+        self.extensions.declared.held = keep;
+        for h in mine {
+            let row = self.module_row(&h.source);
+            let code = self.permission_named(&row, &h.permission)["denied"].clone();
+            self.finish_effect(h, json!({ "error": code }));
+        }
+        !self.extensions.held.iter().any(|h| h.hold == hold)
     }
 
     /// Permission `name` became `state`: its held effects are done
@@ -880,9 +909,14 @@ impl<D: DataSource> Runner<D> {
     }
 
     fn emit_list_show(&mut self, extension: &str, event: &str, args: Vec<Json>) {
-        if let Err(why) =
-            self.queue_module_event(extension, event, args, CallOrigin::Device, true, None)
-        {
+        if let Err(why) = self.queue_module_event(
+            extension,
+            event,
+            args,
+            (CallOrigin::Device, None),
+            true,
+            None,
+        ) {
             self.log(why);
         }
     }
@@ -1121,7 +1155,7 @@ impl<D: DataSource> Runner<D> {
         row: &ModulesRow,
         entry: &Json,
         reference: u64,
-        registered_by: Option<Cause>,
+        registered_by: Option<Registrar>,
     ) -> Result<String, String> {
         let tap = self.substitute(row)["list"]["tap"].clone();
         if let Some(location) = (tap["navigate"].as_str())
@@ -1142,7 +1176,7 @@ impl<D: DataSource> Runner<D> {
             &extension,
             event,
             args,
-            CallOrigin::App,
+            (CallOrigin::App, None),
             false,
             registered_by,
         )?;

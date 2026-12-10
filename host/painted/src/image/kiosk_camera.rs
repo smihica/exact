@@ -169,10 +169,10 @@ impl super::Images {
         let mut wanted = false;
         for (id, view) in &self.views {
             if view.source == SOURCE {
-                let shown = view.visible && view.displayed;
+                let shown = self.decode_enabled && view.on_screen;
                 wanted |= shown;
                 if !shown {
-                    self.bitmaps.remove(id);
+                    self.loaded_dirty |= self.bitmaps.remove(id).is_some();
                 }
             }
         }
@@ -197,8 +197,10 @@ impl super::Images {
                 };
                 let bitmap = Arc::new(Bitmap::decoded(pixels, natural, charge));
                 for (id, view) in &mut self.views {
-                    if view.source == SOURCE && view.visible && view.displayed {
-                        self.bitmaps.insert(*id, bitmap.clone());
+                    if view.source == SOURCE && self.decode_enabled && view.on_screen {
+                        let previous = self.bitmaps.insert(*id, bitmap.clone());
+                        self.loaded_dirty |= previous.is_none_or(|p| p.natural() != natural)
+                            || view.displayed_source != view.source;
                         view.displayed_source = view.source.clone();
                         self.load_events.extend(view.settle(*id, None));
                         reports.push((*id, Some((natural.0 as f32, natural.1 as f32))));
@@ -209,7 +211,7 @@ impl super::Images {
                 eprintln!("Camera: {error}");
                 for (id, view) in &mut self.views {
                     if view.source == SOURCE {
-                        self.bitmaps.remove(id);
+                        self.loaded_dirty |= self.bitmaps.remove(id).is_some();
                         // A stream can fail after its first successful image load.
                         view.settled = false;
                         self.load_events
@@ -382,6 +384,7 @@ mod tests {
         let stop = session.stop.clone();
         *latest.lock().unwrap() = Some(Output::Frame(Pixmap::new(2, 2).unwrap()));
         assert_eq!(images.poll().len(), 2);
+        assert_eq!(images.loaded, vec![(SOURCE.into(), (2, 2)); 2]);
         for id in [1, 2] {
             let mut style = StyleProps::default();
             style.display = Display::None;
@@ -399,6 +402,7 @@ mod tests {
             images.sync(&kernel, &kernel.roots());
             assert!(images.views[&id].visible && !images.views[&id].displayed);
             assert!(!images.bitmaps.contains_key(&id));
+            assert_eq!(images.loaded.len(), (2 - id) as usize);
             assert_eq!(stop.load(Ordering::Relaxed), id == 2);
             *latest.lock().unwrap() = Some(Output::Frame(Pixmap::new(2, 2).unwrap()));
             let reports = images.poll();
@@ -411,6 +415,20 @@ mod tests {
         *latest.lock().unwrap() = Some(Output::Finished(Ok(())));
         images.sync(&kernel, &[]);
         assert!(images.camera.session.is_none());
+    }
+
+    #[test]
+    fn kiosk_camera_metadata_and_offscreen_views_do_not_request_capture() {
+        let (mut images, kernel) = preview(1);
+        assert!(images.prepare_metadata(&kernel, &kernel.roots(), std::time::Duration::ZERO));
+        assert!(!images.camera.wanted);
+        assert!(images.views[&1].source_id.is_none());
+        images.enable_decode();
+        images.sync_shown(&kernel, &kernel.roots(), 1., &|_| true, &|_| false);
+        assert!(images.views[&1].visible && !images.views[&1].on_screen);
+        assert!(!images.camera.wanted);
+        images.sync(&kernel, &kernel.roots());
+        assert!(images.camera.wanted);
     }
 
     #[test]
@@ -427,6 +445,7 @@ mod tests {
                 on_screen: true,
                 rank: 1,
                 zoom: 1.0,
+                on_pixel_grid: true,
                 decoding_sync: true,
                 depends_on_natural_size: false,
             }],

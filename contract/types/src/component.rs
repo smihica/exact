@@ -7,12 +7,18 @@ use super::{
     err, infer, record_source, ComponentTypes, Ref, Scope, Shapes, Sink, Ty, TypeError, Types,
 };
 mod derives;
+mod states;
 pub(super) mod subtree;
 
 use crate::calls::CAPTURE;
 use contract_syntax::inline::calls::shown;
-use contract_syntax::{Binding, Component, Expanded, Expr, Node, Owner, Param, Span, Stmt};
-use std::{collections::BTreeMap, sync::Arc};
+use contract_syntax::{
+    Binding, Component, Expanded, Expr, Node, Owner, Param, PrunedCaptures, Span, Stmt,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// What expansion adds to the root's declarations and view.
 #[derive(Default)]
@@ -23,7 +29,9 @@ pub(crate) struct Expansion<'a> {
     pub(crate) mutation_then_args: &'a [Vec<Expr>],
     pub(crate) task_owners: &'a [Owner],
     pub(crate) task_args: &'a [Vec<Expr>],
+    pub(crate) action_instances: &'a [u32],
     pub(crate) curried_args: Option<&'a BTreeMap<String, (Expr, Owner)>>,
+    pub(crate) pruned_captures: Option<&'a PrunedCaptures>,
     pub(crate) component_params: Vec<Option<&'a [Ty]>>,
 }
 
@@ -36,6 +44,8 @@ impl<'a> Expansion<'a> {
             mutation_then_args: &expanded.mutation_then_args,
             task_owners: &expanded.task_owners,
             task_args: &expanded.task_args,
+            action_instances: &expanded.action_instances,
+            pruned_captures: Some(&expanded.pruned_captures),
             ..Self::default()
         }
     }
@@ -221,14 +231,10 @@ pub(crate) fn check_component(
         if let Some(first) = seen.insert(name.clone(), span) {
             // The survey diary's `mutation exported` and `action exported`:
             // say that the kinds share one set of names.
-            sink.push(TypeError {
-                id: "type-duplicate-name",
-                message: format!(
+            sink.push(TypeError::rejected("type-duplicate-name", format!(
                     "`{name}` is declared twice in `{}` (first on line {}): its props, injects, states, derives, resources, mutations and actions share one set of names; rename one",
                     c.name, first.line
-                ),
-                span,
-            });
+                ), span));
         }
     }
     for p in &c.props {
@@ -273,6 +279,7 @@ pub(crate) fn check_component(
         super::mutations::check(c, m, sink);
     }
     // Slots from initializers (may hold `?` inside an option).
+    let mut root_init_ok = vec![false; c.states.len()];
     if !c.states.is_empty() {
         let mut scope = Scope::default();
         let mut names: Vec<(String, Ref, Ty)> = c
@@ -301,7 +308,16 @@ pub(crate) fn check_component(
                 sink.push(e);
                 Ty::Unknown
             } else {
-                sink.keep(state_type(s, &scope, shapes))
+                match state_type(s, &scope, shapes) {
+                    Ok(t) => {
+                        root_init_ok[i] = true;
+                        t
+                    }
+                    Err(e) => {
+                        sink.push(e);
+                        Ty::Unknown
+                    }
+                }
             };
             // Duplicate declarations were refused above. Each initializer sees
             // only earlier slots, without copying their names and types again.
@@ -309,6 +325,7 @@ pub(crate) fn check_component(
             ct.slots.push(t);
         }
     }
+    let initial_slots = ct.slots.clone();
     // Actions: parameters (declared or `?`), then refine slots from writes.
     for (ai, a) in c.actions.iter().enumerate() {
         let mut params = Vec::new();
@@ -329,6 +346,8 @@ pub(crate) fn check_component(
         }
         ct.actions.push(params);
     }
+    let names = crate::actions::Names::new(c);
+    super::mutations::type_then_replies(c, &names, &mut ct, sink);
     // Derives, then the slots action writes type, until neither changes: a
     // state `none` or `[]` declares is typed by its first write, and what
     // reads it (a derive, a view head, a handler's or a resource's
@@ -342,8 +361,11 @@ pub(crate) fn check_component(
     let _ = infer_owned_state_initializers(c, &mut ct, types, owners);
     let derives = derives::Dependencies::new(c);
     for _round in 0..(c.states.len() + 2) {
+        let init_changed = states::settle_root_initializers(c, &mut ct, types, &root_init_ok);
         derives.settle(c, &mut ct, types);
-        if ct.slots.iter().all(Ty::is_complete) || !probe_writes(c, &mut ct, types) {
+        let writes_changed =
+            !ct.slots.iter().all(Ty::is_complete) && probe_writes(c, &mut ct, types);
+        if !init_changed && !writes_changed {
             break;
         }
     }
@@ -355,26 +377,38 @@ pub(crate) fn check_component(
     let arms = super::checks::owned_scopes(c, &ct, types, resource_owners);
     for (i, r) in c.resources.iter().enumerate() {
         let Some(scope) = resource_scope(resource_owners, &arms, i, &scope) else {
-            resource_args.push(vec![Ty::Unknown; r.args.len()]);
+            resource_args.push(vec![false; r.args.len()]);
             continue;
         };
         let (each, errors) = crate::each::args_scope(r, scope, shapes);
         errors.into_iter().for_each(|e| sink.push(e));
         let scope = each.as_ref().unwrap_or(scope);
-        let args: Vec<Ty> = r
+        let args: Vec<bool> = r
             .args
             .iter()
-            .map(|arg| sink.keep(crate::source_argument(arg, &r.source, scope, shapes)))
+            .enumerate()
+            .map(
+                |(i, arg)| match crate::source_argument(arg, i, &r.source, scope, shapes) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        sink.push(e);
+                        false
+                    }
+                },
+            )
             .collect();
         resource_args.push(args);
     }
+    let owned_before = sink.errors.len();
     sink.keep_unit(infer_owned_state_initializers(c, &mut ct, types, owners));
+    let owned_init_ok = sink.errors.len() == owned_before;
+    let owned_slots = ct.slots.clone();
     // Handler call sites give untyped parameters their types.
     // Row initializers have just resolved the lifted child slots. Curried
     // action-prop arguments must see those types too, not the earlier scope.
     let scope = types.component_scope(c, &ct);
-    let names = crate::actions::Names::new(c);
     let mut miscounted = Vec::new();
+    let mut bound_view = BTreeSet::new();
     sink.keep_unit(refine_params_from_view(
         &c.view,
         &scope,
@@ -383,8 +417,9 @@ pub(crate) fn check_component(
         &mut ct,
         shapes,
         &mut miscounted,
+        &mut bound_view,
     ));
-    refine_params_from_captures(c, expansion, &scope, &names, &mut ct, types);
+    refine_params_from_captures(c, expansion, &scope, &names, &bound_view, &mut ct, types);
     // Then the calls in action bodies (LLP 1089 D8), before any body is checked.
     crate::calls::refine(c, &mut ct, types);
     share_captures(c, &mut ct);
@@ -400,8 +435,11 @@ pub(crate) fn check_component(
     // Handler parameters can type more writes. Settle those slots and their
     // derives before checking assignments or recording source signatures.
     for _round in 0..(c.states.len() + 2) {
+        let init_changed = states::settle_root_initializers(c, &mut ct, types, &root_init_ok);
         derives.settle(c, &mut ct, types);
-        if ct.slots.iter().all(Ty::is_complete) || !probe_writes(c, &mut ct, types) {
+        let writes_changed =
+            !ct.slots.iter().all(Ty::is_complete) && probe_writes(c, &mut ct, types);
+        if !init_changed && !writes_changed {
             break;
         }
     }
@@ -443,8 +481,19 @@ pub(crate) fn check_component(
         scope.pop();
         scope.retype_written(c, &ct, &written);
     }
-    // Keep derive causes before errors from resources and actions that read them.
+    // Keep initializer and derive causes before errors from resources and actions that read them.
     let later_errors = sink.errors.split_off(after_derives);
+    states::recheck_initializers(
+        c,
+        &mut ct,
+        types,
+        owners,
+        &root_init_ok,
+        &initial_slots,
+        owned_init_ok,
+        &owned_slots,
+        sink,
+    );
     derives.check(c, &mut ct, types, sink);
     for e in later_errors {
         sink.push(e);
@@ -467,25 +516,30 @@ pub(crate) fn check_component(
                 .args
                 .iter()
                 .zip(&resource_args[i])
-                .map(|(arg, before)| match before {
-                    Ty::Unknown => Ty::Unknown,
-                    _ => {
-                        let t = infer(arg, scope, shapes).unwrap_or(Ty::Unknown);
-                        // Every write has now typed the slots; what is still
-                        // `?` here has no plan type (a source's parameter
-                        // is not filled in by another site).
-                        if t != Ty::Unknown && !t.is_complete() {
-                            sink.push(TypeError {
-                                id: "type-cannot-infer",
-                                message: format!(
-                                    "cannot infer the type of this argument to `{}`: it is `{t}` after every write",
-                                    r.source
-                                ),
-                                span: arg.span(),
-                            });
-                        }
-                        t
+                .enumerate()
+                .map(|(j, (arg, ok))| {
+                    if !ok {
+                        return Ty::Unknown;
                     }
+                    let t = match infer(arg, scope, shapes) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            sink.push(e);
+                            return Ty::Unknown;
+                        }
+                    };
+                    let t = crate::declared::argument(arg, j, &r.source, &t, scope, shapes)
+                        .unwrap_or(t);
+                    // Every write has now typed the slots; what is still
+                    // `?` here has no plan type (a source's parameter
+                    // is not filled in by another site).
+                    if t != Ty::Unknown && !t.is_complete() {
+                        sink.push(TypeError::rejected("type-cannot-infer", format!(
+                                "cannot infer the type of this argument to `{}`: it is `{t}` after every write",
+                                r.source
+                            ), arg.span()));
+                    }
+                    t
                 })
                 .collect();
             let result = crate::each::answer(r, &ct.resources[i]);
@@ -508,6 +562,7 @@ pub(crate) fn check_component(
                     shapes,
                     &r.name,
                     p.span,
+                    None,
                 ) {
                     for e in errors {
                         sink.push(e);
@@ -518,32 +573,27 @@ pub(crate) fn check_component(
             // `else Row(title="…")` (app farm round 1): a shape's call
             // builds a record, and a placeholder is a source's.
             if shapes.declared.contains(&p.source) {
-                sink.push(TypeError {
-                    id: "type-placeholder-shape",
-                    message: format!(
+                sink.push(TypeError::rejected("type-placeholder-shape", format!(
                         "`{}`'s placeholder calls the shape `{}`: write `else empty(field=…)`, the shape's zero with `field=constant` overrides",
                         r.name, p.source
-                    ),
-                    span: p.span,
-                });
+                    ), p.span));
                 continue;
             }
             if let Some((name, span)) = p.args.iter().find_map(|a| reads_state(a, &scope)) {
-                sink.push(TypeError {
-                    id: "type-placeholder-reads",
-                    message: format!(
+                sink.push(TypeError::rejected("type-placeholder-reads", format!(
                         "`{}`'s placeholder reads `{name}`: a placeholder's arguments are values, answered once at build",
                         r.name
-                    ),
-                    span,
-                });
+                    ), span));
                 continue;
             }
             let values = Scope::default();
             let params = p
                 .args
                 .iter()
-                .map(|arg| sink.keep(crate::source_argument(arg, &p.source, &values, shapes)))
+                .enumerate()
+                .map(|(i, arg)| {
+                    sink.keep(crate::source_argument(arg, i, &p.source, &values, shapes))
+                })
                 .collect();
             let result = crate::each::answer(r, &ct.resources[i]);
             let own = shapes.widget_sources.contains(&p.source);
@@ -556,14 +606,14 @@ pub(crate) fn check_component(
     let failed = !sink.errors.is_empty();
     for (i, s) in c.states.iter().enumerate() {
         if !ct.slots[i].is_complete() && !(failed && ct.slots[i] == Ty::Unknown) {
-            sink.push(TypeError {
-                id: "type-cannot-infer",
-                message: format!(
+            sink.push(TypeError::rejected(
+                "type-cannot-infer",
+                format!(
                     "cannot infer the type of `{}`: nothing writes a value into it",
                     s.name
                 ),
-                span: s.span,
-            });
+                s.span,
+            ));
         }
     }
     let mut said = Vec::new();
@@ -584,7 +634,7 @@ pub(crate) fn check_component(
                 sink.push(untyped_capture(c, &p.name, p.span));
                 continue;
             }
-            sink.push(TypeError { id: "type-cannot-infer", message: format!("cannot infer the type of parameter `{}`; write `{}: <type>` or call the action from a handler", p.name, p.name), span: p.span });
+            sink.push(TypeError::rejected("type-cannot-infer", format!("cannot infer the type of parameter `{}`; write `{}: <type>` or call the action from a handler", p.name, p.name), p.span));
         }
     }
     // A child's `provide` section and the view type. The expanded root's
@@ -592,7 +642,7 @@ pub(crate) fn check_component(
     // to preserve action invocation diagnostics (LLP 1006 §3).
     let scope = types.component_scope(c, &ct);
     if owners.is_none() {
-        for b in &c.provides {
+        for b in c.provides.iter().chain(&c.exposes) {
             sink.keep(infer(&b.expr, &scope, shapes));
         }
     }
@@ -657,14 +707,10 @@ fn hides_fn(c: &Component, p: &Param, ty: &Ty, kind: &str, shapes: &Shapes) -> O
         .chain(chars)
         .collect();
     let what = format!("action {kind} `{name}` (as in `on{on}`)");
-    Some(TypeError {
-        id: "type-prop-hides-fn",
-        message: format!(
+    Some(TypeError::rejected("type-prop-hides-fn", format!(
             "rename the {what} or `fn {name}`: in `{}` the call `{name}(…)` at line {} cannot be both the {kind} and the fn",
             c.name, call.line
-        ),
-        span: p.span,
-    })
+        ), p.span))
 }
 
 /// Resource `i`'s scope: `root` for the root's own and for a use outside
@@ -721,7 +767,14 @@ fn expression_call(c: &Component, name: &str) -> Option<Span> {
         .iter()
         .chain(&c.states)
         .chain(&c.provides)
-        .find_map(|b| in_expr(&b.expr, name))
+        .chain(&c.exposes)
+        .map(|b| &b.expr)
+        .chain(
+            c.tasks
+                .iter()
+                .flat_map(|t| t.gate.iter().chain(&t.key).chain([&t.timer.0])),
+        )
+        .find_map(|e| in_expr(e, name))
         .or_else(|| in_nodes(&c.view, name))
 }
 
@@ -757,6 +810,8 @@ pub(crate) fn handler_attr(name: &str) -> bool {
             | "paste"
             | "selectionchange"
             | "beforeinput"
+            | "compositionstart"
+            | "compositionend"
             | "beforeunload"
             | "midimessage"
             | "wheel"
@@ -773,6 +828,7 @@ pub(crate) fn handler_attr(name: &str) -> bool {
             | "refresh"
             | "reachstart"
             | "reachend"
+            | "visiblerangechange"
             | "scroll"
             | "scrollend"
             | "scrolldragstart"
@@ -868,6 +924,7 @@ fn probe_writes(c: &Component, ct: &mut ComponentTypes, types: &Types) -> bool {
     changed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refine_params_from_view(
     nodes: &[Node],
     scope: &Scope,
@@ -876,6 +933,7 @@ fn refine_params_from_view(
     ct: &mut ComponentTypes,
     shapes: &Shapes,
     miscounted: &mut Vec<(usize, TypeError)>,
+    bound: &mut BTreeSet<usize>,
 ) -> Result<(), TypeError> {
     for (n, scope) in Node::walk_with(nodes, std::sync::Arc::new(scope.clone()), |node, scope| {
         crate::view_frames(node, scope, shapes)
@@ -913,6 +971,7 @@ fn refine_params_from_view(
                         _ => continue,
                     };
                     if let Some(ai) = names.actions.get(name).copied() {
+                        bound.insert(ai);
                         for (i, arg) in args.iter().enumerate() {
                             if i < ct.actions[ai].len() {
                                 let t = infer(arg, scope, shapes)?;
@@ -987,6 +1046,8 @@ fn refine_params_from_view(
                             }
                             "change"
                             | "input"
+                            | "compositionstart"
+                            | "compositionend"
                             | "key"
                             | "keycapture"
                             | "keyup"
@@ -1003,9 +1064,8 @@ fn refine_params_from_view(
                             // A drag's numbers and a drop's keys, as
                             // analysis's `handler_arity` counts them
                             // (LLP 1057 §1.1).
-                            "scroll" | "pan" | "panrelease" | "heightrelease" | "resize" => {
-                                vec![Ty::Number, Ty::Number]
-                            }
+                            "scroll" | "pan" | "panrelease" | "heightrelease" | "resize"
+                            | "visiblerangechange" => vec![Ty::Number, Ty::Number],
                             "pinch" | "pinchrelease" => vec![Ty::Number; 3],
                             "transformgeometry" => vec![Ty::Number; 4],
                             "transformrelease" => vec![Ty::Number; 6],
@@ -1059,7 +1119,7 @@ fn refine_params_from_view(
                                 &arg_types,
                             );
                             let (id, span) = ("analyze-handler-arity", a.span);
-                            miscounted.push((ai, TypeError { id, message, span }));
+                            miscounted.push((ai, TypeError::rejected(id, message, span)));
                         }
                         let start = ct.actions[ai].len().saturating_sub(payload.len());
                         for (offset, ty) in payload.into_iter().enumerate() {
@@ -1120,6 +1180,7 @@ fn refine_params_from_captures(
     expansion: &Expansion<'_>,
     scope: &Scope,
     names: &crate::actions::Names<'_>,
+    bound_view: &BTreeSet<usize>,
     ct: &mut ComponentTypes,
     types: &Types,
 ) {
@@ -1182,6 +1243,18 @@ fn refine_params_from_captures(
             }
         }
     }
+    if let Some(pruned) = expansion.pruned_captures {
+        crate::calls::refine_pruned_captures(
+            c,
+            expansion.action_instances,
+            pruned,
+            bound_view,
+            scope,
+            names,
+            ct,
+            types,
+        );
+    }
 }
 
 /// Every lifted action of one use takes the same hidden captures, of the
@@ -1218,11 +1291,7 @@ fn untyped_capture(c: &Component, capture: &str, declared: Span) -> TypeError {
         None => "cannot infer the type of what this action prop was curried with: bind the action that calls it to a handler or call it from one".into(),
     };
     let span = found.map_or(declared, |(_, (_, binding))| binding);
-    TypeError {
-        id: "type-cannot-infer",
-        message,
-        span,
-    }
+    TypeError::rejected("type-cannot-infer", message, span)
 }
 
 /// The call in `body` that hands `capture` on, as its callee and the
@@ -1263,14 +1332,16 @@ pub(crate) fn state_type(s: &Binding, scope: &Scope, shapes: &Shapes) -> Result<
     };
     let declared = shapes.resolve_value(declared, &format!("state `{}`", s.name))?;
     let t = infer(value, scope, shapes)?;
-    super::fits(&declared, &t, value, scope, shapes).ok_or_else(|| TypeError {
-        id: "type-state-initializer",
-        message: format!(
-            "{}{}",
-            super::enums::initializer_error(&s.name, &declared, value, &t, shapes),
-            super::records::nominal_note(&declared, &t, shapes)
-        ),
-        span: value.span(),
+    super::fits(&declared, &t, value, scope, shapes).ok_or_else(|| {
+        TypeError::rejected(
+            "type-state-initializer",
+            format!(
+                "{}{}",
+                super::enums::initializer_error(&s.name, &declared, value, &t, shapes),
+                super::records::nominal_note(&declared, &t, shapes)
+            ),
+            value.span(),
+        )
     })
 }
 
@@ -1327,11 +1398,7 @@ pub(crate) fn initializer_scope(
     } else {
         format!("`{shown}` is declared after `{state}`; {reads}: declare `{shown}` above `{state}`")
     };
-    Some(TypeError {
-        id: "type-initializer-scope",
-        message,
-        span,
-    })
+    Some(TypeError::rejected("type-initializer-scope", message, span))
 }
 
 /// The longest member chain in `e` rooted at `name`, as written (`board.cols`).

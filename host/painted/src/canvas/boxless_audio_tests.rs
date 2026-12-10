@@ -211,7 +211,7 @@ fn paint(p: &Presenter<()>, painter: &mut Painter, hidden: &dyn Fn(u32) -> bool)
         roots: &kernel.roots(),
         hidden,
         presented: &|id| p.host().presented(id),
-        scaled_presented: &Default::default(),
+        transformed_presented: &Default::default(),
         paths: &|_| None,
         filters: &|_| None,
         clips: &|_| None,
@@ -987,7 +987,8 @@ fn sized_audio_and_modules_survive_transparent_and_software_picture_painters() {
     for effect in [
         "opacity=0",
         r#"rotate="y 30deg""#,
-        r#"filter="blur(2px)" rotate="5deg""#,
+        // Too faint a blur for HWUI: the CPU chain's picture.
+        r#"filter="blur(0.25px)" rotate="5deg""#,
     ] {
         let mut frames = MediaFrames::default();
         let mut p = boot(

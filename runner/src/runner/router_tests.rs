@@ -260,3 +260,434 @@ fn host_tab_back_handles_rooted_launch_and_webview_root() {
         assert_eq!(runner.derive("depth"), Some(&Value::Number(1.0)));
     }
 }
+
+/// An external entry keeps its location only where the route table admits it
+/// unchanged, and each router change says so of its visit (LLP 1133.004 §9
+/// P5): a `notfound` visit included, which a navigation root's `navigate`
+/// opens again.
+#[test]
+fn an_external_entry_keeps_its_location_only_when_admitted_unchanged() {
+    use exact_route::{ExternalPolicy, Route};
+    let route = |name: &str, pattern: &str, external, external_fallback| Route {
+        name: name.into(),
+        pattern: pattern.into(),
+        external,
+        external_fallback,
+        ..Default::default()
+    };
+    let table = Table {
+        routes: vec![
+            route("home", "/", ExternalPolicy::Link, None),
+            route("chat", "/conversations/:id", ExternalPolicy::Link, None),
+            route("secret", "/secret", ExternalPolicy::None, None),
+            route("transfer", "/transfer", ExternalPolicy::None, Some(0)),
+            Route {
+                notfound: true,
+                ..route("notfound", "", ExternalPolicy::Link, None)
+            },
+        ],
+        external: ExternalPolicy::None,
+        external_fallback: Some(0),
+    };
+    let mut runner = Runner::boot(
+        test_fixture::plan(&table),
+        (),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/conversations/c1?tab=1#msg-1",
+    )
+    .unwrap();
+    // Each change a host presents says whether an external entry keeps its visit's location.
+    let published = |runner: &mut Runner<()>| runner.take_router_change().unwrap().external;
+    assert!(published(&mut runner));
+
+    // The canonical path and query, without the fragment; `_exact_share` is stripped as the tap strips it.
+    let c1 = Some("/conversations/c1?tab=1".to_owned());
+    assert_eq!(
+        runner.admitted_external("/conversations/c1?tab=1#msg-9"),
+        c1
+    );
+    assert_eq!(
+        runner.admitted_external("/conversations/x/../c1?tab=1&_exact_share=forged"),
+        c1
+    );
+    assert_eq!(
+        runner.admitted_external("conversations/c2"),
+        Some("/conversations/c2".to_owned())
+    );
+
+    // A route that refuses external entry, or redirects it to a fallback, keeps none.
+    assert_eq!(runner.admitted_external("/secret"), None);
+    assert_eq!(runner.admitted_external("/transfer"), None);
+    runner.act("push", vec![Value::str("/secret")]).unwrap();
+    assert!(!published(&mut runner));
+    runner.act("push", vec![Value::str("/transfer")]).unwrap();
+    assert!(!published(&mut runner));
+    runner.act("push", vec![Value::str("/")]).unwrap();
+    assert!(published(&mut runner));
+
+    // `notfound` admits the entry: whether its tap reaches the visit is where the host sends it.
+    assert_eq!(
+        runner.admitted_external("/bogus"),
+        Some("/bogus".to_owned())
+    );
+    runner.act("push", vec![Value::str("/bogus")]).unwrap();
+    assert!(published(&mut runner));
+
+    assert!(
+        !runner.journal().any(|line| line.contains("external entry")),
+        "{:?}",
+        runner.journal().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn refused_commit_drops_queued_router_refusals_while_idle_commit_logs_them() {
+    use exact_plan::{asm::Asm, Opcode, Stdlib, TypeKind};
+    let table = Table {
+        routes: [
+            ("home", "/", None, true),
+            ("detail", "/detail", Some(0), false),
+        ]
+        .into_iter()
+        .map(|(name, pattern, parent, tab)| exact_route::Route {
+            name: name.into(),
+            pattern: pattern.into(),
+            parent,
+            tab,
+            notfound: false,
+            ..Default::default()
+        })
+        .collect(),
+        ..Default::default()
+    };
+    let mut b = test_fixture::builder(&table);
+    let string = b.primitive(TypeKind::String);
+    let nav = exact_plan::SlotsId(1);
+    let mut a = Asm::new();
+    // Queue a router refusal, then trap so the commit is refused after queueing it.
+    a.load_slot(nav)
+        .load_param(0)
+        .call(Stdlib::Push)
+        .store_slot(nav)
+        .load_param(0)
+        .load_param(0)
+        .op(Opcode::Add, &[])
+        .op(Opcode::Unit, &[]);
+    let code = b.code(a);
+    b.action("refuse_then_fail", &[("location", string)], &[nav], code);
+    let mut runner = Runner::boot(
+        b.finish().unwrap(),
+        (),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let err = runner
+        .act("refuse_then_fail", vec![Value::str("/absent")])
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RunnerError::Evaluation { ref error, .. }
+                if matches!(error.as_ref(), RunnerError::Trap(_))
+        ),
+        "expected Trap refusal, got {err:?}"
+    );
+    let refused_count = |r: &Runner<()>| {
+        r.journal()
+            .filter(|l| l.contains("router push refused"))
+            .count()
+    };
+    assert_eq!(refused_count(&runner), 0, "refused commit logs no refusal");
+
+    // A later standing commit must not inherit the refused commit's queued router refusal.
+    runner.act("push", vec![Value::str("/detail")]).unwrap();
+    assert_eq!(
+        refused_count(&runner),
+        0,
+        "stale router refusal leaked into later standing commit"
+    );
+
+    // An idle standing commit that refuses a route still logs its own refusal.
+    runner.act("push", vec![Value::str("/absent")]).unwrap();
+    assert_eq!(
+        refused_count(&runner),
+        1,
+        "idle standing commit still logs its own router refusal"
+    );
+}
+
+#[test]
+fn path_parameter_trap_logs_path_refusal_while_dropping_speculative_push_refusal() {
+    use exact_plan::{asm::Asm, Opcode, Stdlib, TypeKind};
+    let table = Table {
+        routes: [
+            ("home", "/", None, true),
+            ("detail", "/detail", Some(0), false),
+        ]
+        .into_iter()
+        .map(|(name, pattern, parent, tab)| exact_route::Route {
+            name: name.into(),
+            pattern: pattern.into(),
+            parent,
+            tab,
+            notfound: false,
+            ..Default::default()
+        })
+        .collect(),
+        ..Default::default()
+    };
+    let mut b = test_fixture::builder(&table);
+    let string = b.primitive(TypeKind::String);
+    let nav = exact_plan::SlotsId(1);
+    let mut a = Asm::new();
+    // Queue a speculative `router push refused`, then fail with `EncodeRouteSegment("")`.
+    a.load_slot(nav)
+        .load_param(0)
+        .call(Stdlib::Push)
+        .store_slot(nav)
+        .load_param(1)
+        .call(Stdlib::EncodeRouteSegment)
+        .op(Opcode::Pop, &[])
+        .op(Opcode::Unit, &[]);
+    let code = b.code(a);
+    b.action(
+        "push_then_bad_path",
+        &[("location", string), ("segment", string)],
+        &[nav],
+        code,
+    );
+    let mut runner = Runner::boot(
+        b.finish().unwrap(),
+        (),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let err = runner
+        .act(
+            "push_then_bad_path",
+            vec![Value::str("/absent"), Value::str("")],
+        )
+        .unwrap_err();
+    assert!(
+        err.is_path_parameter(),
+        "expected PathParameter, got {err:?}"
+    );
+    let push_refusals = runner
+        .journal()
+        .filter(|l| l.contains("router push refused"))
+        .count();
+    let path_refusals = runner
+        .journal()
+        .filter(|l| l.contains("router path refused: a path parameter cannot be empty"))
+        .count();
+    assert_eq!(push_refusals, 0, "speculative push refusal must be dropped");
+    assert_eq!(path_refusals, 1, "causing path refusal must be journaled");
+
+    // Next standing commit inherits no stale refusal.
+    runner.act("push", vec![Value::str("/detail")]).unwrap();
+    assert_eq!(
+        runner
+            .journal()
+            .filter(|l| l.contains("router push refused"))
+            .count(),
+        0
+    );
+    assert_eq!(
+        runner
+            .journal()
+            .filter(|l| l.contains("router path refused"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn system_back_pops_duplicate_url_on_one_stack_while_go_stays_pure() {
+    use exact_plan::{asm::Asm, Opcode, Stdlib, TypeKind};
+    let table = Table {
+        routes: vec![
+            exact_route::Route {
+                name: "home".into(),
+                pattern: "/".into(),
+                ..Default::default()
+            },
+            exact_route::Route {
+                name: "detail".into(),
+                pattern: "/detail".into(),
+                parent: Some(0),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let build = |mode: &str| {
+        let mut b = test_fixture::builder(&table);
+        let string = b.primitive(TypeKind::String);
+        let nav = exact_plan::SlotsId(1);
+        let handler_action = match mode {
+            "go" => Some(
+                b.plan()
+                    .actions
+                    .iter()
+                    .position(|a| b.plan().str(a.name) == "go")
+                    .map(|i| exact_plan::ActionsId(i as u32))
+                    .unwrap(),
+            ),
+            "decline" => {
+                let mut a = Asm::new();
+                // Evaluate go(nav, url) inside the action, then decline by writing nav = nav.
+                a.load_slot(nav)
+                    .load_param(0)
+                    .call(Stdlib::Go)
+                    .op(Opcode::Pop, &[])
+                    .load_slot(nav)
+                    .store_slot(nav)
+                    .op(Opcode::Unit, &[]);
+                let code = b.code(a);
+                Some(b.action("decline", &[("url", string)], &[nav], code))
+            }
+            "none" => None,
+            _ => unreachable!(),
+        };
+        let handlers = handler_action
+            .map(|act| vec![(EventKind::Navigate, act, &[][..])])
+            .unwrap_or_default();
+        b.node(
+            exact_kernel::NodeType::View as u8,
+            Some(exact_plan::NodesId(0)),
+            None,
+            0,
+            &[],
+            &handlers,
+            None,
+        );
+        b.finish().unwrap()
+    };
+
+    let boot_dup = |mode: &str| {
+        let mut runner = Runner::boot(
+            build(mode),
+            (),
+            exact_kernel::Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let root_view = runner.kernel().node(runner.roots()[0]).unwrap().children()[0];
+        let root_id = runner.carry_router().unwrap().1.tabs[0].stack[0].id;
+        runner.act("push", vec![Value::str("/detail")]).unwrap();
+        runner.act("replace", vec![Value::str("/")]).unwrap();
+        let stack = runner.carry_router().unwrap().1.tabs[0].stack.clone();
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack[0].id, root_id);
+        assert_eq!(stack[0].url, "/");
+        assert_eq!(stack[1].url, "/");
+        assert_ne!(stack[1].id, root_id);
+        (runner, root_view, root_id, stack[1].id)
+    };
+
+    // 1. Ordinary `go(nav, "/")` keeps LLP 1038's pure top-idempotence law (depth stays 2).
+    let (mut runner, root_view, root_id, dup_id) = boot_dup("go");
+    runner.act("go", vec![Value::str("/")]).unwrap();
+    assert_eq!(runner.derive("depth"), Some(&Value::Number(2.0)));
+    assert_eq!(runner.location_beneath(dup_id).as_deref(), Some("/"));
+
+    // 2. System Back with `navigate=go` pops to the earlier "/" visit (depth 1, Back disabled).
+    let adv = runner.host_navigation_at(
+        crate::runner::NativeNavigation::Back {
+            root: root_view,
+            from: Some(dup_id),
+            to: None,
+            acted: false,
+        },
+        10.,
+    );
+    assert!(adv.error.is_none(), "{:?}", adv.error);
+    assert_eq!(runner.derive("depth"), Some(&Value::Number(1.0)));
+    assert_eq!(
+        runner.carry_router().unwrap().1.tabs[0].stack[0].id,
+        root_id
+    );
+    assert_eq!(runner.location_beneath(root_id), None);
+
+    // 3. Routeless System Back (`from: None`) also pops the duplicate top "/".
+    let (mut runner, root_view, root_id, _) = boot_dup("go");
+    let adv = runner.host_navigation_at(
+        crate::runner::NativeNavigation::Back {
+            root: root_view,
+            from: None,
+            to: None,
+            acted: false,
+        },
+        10.,
+    );
+    assert!(adv.error.is_none(), "{:?}", adv.error);
+    assert_eq!(runner.derive("depth"), Some(&Value::Number(1.0)));
+    assert_eq!(
+        runner.carry_router().unwrap().1.tabs[0].stack[0].id,
+        root_id
+    );
+
+    // 4. History jump across [/, /detail, /] from top "/" to root "/" pops to depth 1.
+    let (mut runner, root_view, root_id, _) = boot_dup("go");
+    runner.act("push", vec![Value::str("/detail")]).unwrap();
+    runner.act("replace", vec![Value::str("/")]).unwrap();
+    let top_id = runner.carry_router().unwrap().1.tabs[0]
+        .stack
+        .last()
+        .unwrap()
+        .id;
+    assert_eq!(runner.derive("depth"), Some(&Value::Number(3.0)));
+    let adv = runner.host_navigation_at(
+        crate::runner::NativeNavigation::Back {
+            root: root_view,
+            from: Some(top_id),
+            to: Some(root_id),
+            acted: false,
+        },
+        10.,
+    );
+    assert!(adv.error.is_none(), "{:?}", adv.error);
+    assert_eq!(runner.derive("depth"), Some(&Value::Number(1.0)));
+    assert_eq!(
+        runner.carry_router().unwrap().1.tabs[0].stack[0].id,
+        root_id
+    );
+
+    // 5. A declining `navigate` handler (`nav = nav`) keeps both "/" visits.
+    let (mut runner, root_view, _, dup_id) = boot_dup("decline");
+    let adv = runner.host_navigation_at(
+        crate::runner::NativeNavigation::Back {
+            root: root_view,
+            from: Some(dup_id),
+            to: None,
+            acted: false,
+        },
+        10.,
+    );
+    assert!(adv.error.is_none(), "{:?}", adv.error);
+    assert_eq!(runner.derive("depth"), Some(&Value::Number(2.0)));
+
+    // 6. A root without `navigate` pops directly to depth 1.
+    let (mut runner, root_view, root_id, dup_id) = boot_dup("none");
+    let adv = runner.host_navigation_at(
+        crate::runner::NativeNavigation::Back {
+            root: root_view,
+            from: Some(dup_id),
+            to: None,
+            acted: false,
+        },
+        10.,
+    );
+    assert!(adv.error.is_none(), "{:?}", adv.error);
+    assert_eq!(runner.derive("depth"), Some(&Value::Number(1.0)));
+    assert_eq!(
+        runner.carry_router().unwrap().1.tabs[0].stack[0].id,
+        root_id
+    );
+}

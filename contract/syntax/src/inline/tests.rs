@@ -9,6 +9,40 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const NAMES: [&str; 4] = ["a", "b", "o", "p"];
 
+#[test]
+fn child_call_scan_includes_task_constants() {
+    let file = crate::parse(
+        r#"component App
+  view
+    Child()
+component Child
+  state count = 0
+  action tick
+    count = count + 1
+  task ticker when enabled()
+    every(interval(), tick, tolerance=tolerance())
+  view
+    text label()
+"#,
+    )
+    .unwrap();
+    let mut calls = Vec::new();
+    let free = super::free_calls(&file, |name, _, span| calls.push((name.to_owned(), span)));
+    let seen: Vec<_> = calls
+        .iter()
+        .map(|(name, span)| (name.as_str(), free.contains(span)))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("enabled", true),
+            ("label", true),
+            ("interval", false),
+            ("tolerance", false),
+        ]
+    );
+}
+
 /// The names of Editor's state in rendering order, including both arms of a branch.
 fn editor_names(view: &str) -> Vec<String> {
     let source = format!("component App\n  view\n    main\n{view}\ncomponent Editor\n  state draft = \"\"\n  view\n    text draft\ncomponent Twice\n  slot\n  view\n    column\n      children\n      children\n");
@@ -191,7 +225,9 @@ component Cell
     };
     assert!(matches!(&args[0], Expr::Binary(BinOp::Add, a, b, _)
         if matches!(**a, Expr::Binary(BinOp::Mul, ..)) && matches!(**b, Expr::Binary(BinOp::Mul, ..))));
-    assert!(expressions.iter().any(|e| matches!(e, Expr::Let { .. })));
+    assert!(expressions
+        .iter()
+        .any(|e| e.walk().any(|e| matches!(e, Expr::Let { .. }))));
     let clock = expressions
         .iter()
         .find(|e| call_count(e, "performanceNow") > 0)
@@ -793,4 +829,52 @@ fn child_task_gate_and_key_resolve_derives_read_nowhere_else() {
     assert_eq!(expanded.root.tasks.len(), 1);
     assert!(expanded.root.tasks[0].gate.is_some());
     assert!(expanded.root.tasks[0].key.is_some());
+}
+
+#[test]
+fn child_task_computed_delay_resolves_derives_and_substitutes_props() {
+    let parsed = crate::parse(
+        "component App\n  state delay = 250\n  view\n    Child(open=true, base=delay)\ncomponent Child\n  props\n    open: bool\n    base: number\n  state ticks = 0\n  derive waitMs = base + 50\n  action tick\n    ticks = ticks + 1\n  task pulse when open\n    after(waitMs, tick)\n  view\n    text `${ticks}`\n",
+    )
+    .unwrap();
+    let names: BTreeSet<&str> = super::resolved_derives(&parsed.components[1])
+        .unwrap()
+        .into_iter()
+        .map(|(b, _)| b.name.as_str())
+        .collect();
+    assert_eq!(names, BTreeSet::from(["waitMs"]));
+    let expanded = super::expand(&parsed).unwrap();
+    assert_eq!(expanded.root.tasks.len(), 1);
+    assert!(
+        matches!(expanded.root.tasks[0].timer.0, crate::Expr::Binary(..)),
+        "expected substituted binary delay, got {:?}",
+        expanded.root.tasks[0].timer.0
+    );
+}
+
+/// Every lifted action takes only the captures it reads, so a component's
+/// handlers do not carry its whole prop list at each use (expo/exact#3935).
+#[test]
+fn lifted_actions_take_only_the_captures_they_read() {
+    let parsed = crate::parse(
+        "component App\n  state n = 0\n  view\n    Child(x=n, y=n + 1)\n    Child(x=n * 2, y=n)\ncomponent Child\n  props\n    x: number\n    y: number\n  state seen = 0\n  action noop\n  action go\n    noop()\n    seen = y\n  view\n    button \"go\" press=go\n",
+    )
+    .unwrap();
+    let expanded = super::expand(&parsed).unwrap();
+    let actions = |prefix: &str| -> Vec<_> {
+        (expanded.root.actions.iter())
+            .filter(|a| a.name.starts_with(prefix))
+            .collect()
+    };
+    let (noops, gos) = (actions("noop#"), actions("go#"));
+    assert_eq!((noops.len(), gos.len()), (2, 2));
+    for (noop, go) in noops.iter().zip(&gos) {
+        assert!(noop.params.is_empty(), "{:?}", noop.params);
+        assert_eq!(go.params.len(), 1, "only `y` is read: {:?}", go.params);
+        let crate::Stmt::Call { action, args, .. } = &go.body[0] else {
+            panic!("expected call to noop, got {:?}", go.body);
+        };
+        assert_eq!(action, &noop.name);
+        assert!(args.is_empty());
+    }
 }

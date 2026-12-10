@@ -59,5 +59,102 @@ extension NavigationBarIOSTests {
         waitFor("the search dismisses cleanly") { !search.isActive && search.transitionCoordinator == nil }
         XCTAssertFalse(nav.isNavigationBarHidden)
     }
+
+    func testActionsFocusAndBlurTheProjectedSearchField() throws {
+        let session = try fixture("action-search", module: false)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
+        let search = try XCTUnwrap(nav.topViewController?.navigationItem.searchController)
+        let source = try node(session, "header-search")
+        source.props["id"] = "action-search"
+        session.presenter.focusElement(["action-search"])
+        XCTAssertTrue(search.searchBar.searchTextField.isFirstResponder)
+        session.presenter.blurElement(["action-search"])
+        // In a scene's window UIKit moves the bar into search in a transition, and the blur waits for it (`HeaderSearch.resign`)
+        until("the blur ends the field's editing") { !search.searchBar.searchTextField.isFirstResponder }
+    }
+
+    /// #3897: typing into a bar's search field starts UIKit's search presentation transition;
+    /// `searchTransitioning` and `clock settle` wait for that transition to finish so an
+    /// immediate `rebuild` succeeds on the first try without leaking a queued replacement.
+    func testHeaderSearchPresentationSettlesBeforeRebuildAndRefusedRebuildQueuesNothing() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else {
+            throw missing("scene", "UIKit presents a search controller in a transition only in a scene window")
+        }
+        let session = try fixture("action-search", module: false)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
+        let route = try XCTUnwrap(nav.topViewController as? RouteController)
+        let search = try XCTUnwrap(route.navigationItem.searchController)
+        let barSearch = try XCTUnwrap(route.search)
+        let input = try node(session, "header-search")
+        let agent = Agent(session: session)
+
+        // Start typing directly in the bar's search field, launching UIKit's search presentation.
+        XCTAssertNil(agent.type(["id": Int(input.id), "text": "plank"])["error"])
+        XCTAssertTrue(search.searchBar.searchTextField.isFirstResponder)
+
+        // While the presentation transition is active, `searchTransitioning` and `hostsInTransition`
+        // report it and a refused `rebuild()` must not enqueue a delayed replacement.
+        if barSearch.presenting || search.transitionCoordinator != nil || route.transitionCoordinator != nil {
+            XCTAssertTrue(session.presenter.navigationHost.searchTransitioning)
+            XCTAssertTrue(agent.hostsInTransition)
+            if session.app.replacements.interactionHold != nil {
+                XCTAssertFalse(session.app.rebuild(), "rebuild refuses while UIKit's search transition holds")
+                XCTAssertNil(session.app.replacements.reason, "refused rebuild must not leave a queued replacement")
+            }
+        }
+
+        // `clock settle` waits until the search presentation transition ends so `rebuild()` succeeds at once.
+        let settled = agent.clock(["settle": true])
+        XCTAssertEqual(settled["settled"] as? Bool, true, "clock settle finishes after search presentation: \(settled)")
+        XCTAssertFalse(barSearch.presenting)
+        XCTAssertNil(search.transitionCoordinator)
+        XCTAssertNil(route.transitionCoordinator)
+        XCTAssertFalse(session.presenter.navigationHost.searchTransitioning)
+        XCTAssertTrue(session.app.rebuild(), "rebuild succeeds on the first try once clock settle returns")
+        XCTAssertNil(session.app.replacements.reason)
+    }
+
+    /// Removing a search root's inactive header search field in the action that pushes a route
+    /// detaches `navigationItem.searchController` immediately while the root is covered.
+    func testRemovingSearchFieldWhilePushingRouteDetachesSearchControllerWhileCovered() throws {
+        let session = try fixture("search-detach-covered-inactive", module: false)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
+        let home = try XCTUnwrap(nav.topViewController as? RouteController)
+        let search = try XCTUnwrap(home.navigationItem.searchController)
+        XCTAssertFalse(search.isActive)
+        let field = try node(session, "header-search")
+        field.style["display"] = .string("none")
+        XCTAssertTrue(session.navigate("/photo"))
+        waitFor("photo is pushed over home") {
+            (nav.topViewController as? RouteController)?.node.props["testId"] == "route-photo" && nav.transitionCoordinator == nil
+        }
+        XCTAssertNil(home.search, "covered root detaches Exact search once its header field is removed")
+        XCTAssertNil(home.navigationItem.searchController, "covered root clears navigationItem.searchController while covered")
+    }
+
+    /// Removing an active header search field in the action that pushes a route completes
+    /// UIKit's push and detaches `navigationItem.searchController` once the root is covered.
+    func testRemovingActiveSearchFieldWhilePushingRouteCompletesPushAndDetaches() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else {
+            throw missing("scene", "a search controller presents only in a scene's window")
+        }
+        let session = try fixture("search-detach-covered-active", module: false)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
+        let home = try XCTUnwrap(nav.topViewController as? RouteController)
+        let search = try XCTUnwrap(home.navigationItem.searchController)
+        search.isActive = true
+        waitFor("the header search is active") { search.isActive && search.transitionCoordinator == nil }
+        let field = try node(session, "header-search")
+        field.style["display"] = .string("none")
+        XCTAssertTrue(session.navigate("/photo"))
+        waitFor("photo stays pushed and covered root detaches search") {
+            (nav.topViewController as? RouteController)?.node.props["testId"] == "route-photo"
+                && nav.transitionCoordinator == nil
+                && home.search == nil
+                && home.navigationItem.searchController == nil
+        }
+        XCTAssertNil(home.search)
+        XCTAssertNil(home.navigationItem.searchController)
+    }
 }
 #endif

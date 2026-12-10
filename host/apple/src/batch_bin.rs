@@ -31,6 +31,7 @@ pub(crate) const FLAG_STORED: u32 = 1 << 13;
 pub(crate) const FLAG_STORE_READ_PENDING: u32 = 1 << 15;
 pub(crate) const FLAG_STORE_ACTIVATION_PENDING: u32 = 1 << 16;
 pub(crate) const FLAG_WAIT_CONTINUE: u32 = 1 << 21;
+pub(crate) const FLAG_NEEDS_APPLY: u32 = 1 << 22;
 
 // Optional envelope field bits (`envelope_opt_mask: u32`)
 const OPT_CLOCK: u32 = 1 << 0;
@@ -77,6 +78,7 @@ pub(crate) const OP_COLLECTIONS: u8 = 0x12;
 pub(crate) const OP_TITLE: u8 = 0x13;
 pub(crate) const OP_ROLES: u8 = 0x14;
 pub(crate) const OP_COLLECTIONS_BIN: u8 = 0x15;
+pub(crate) const OP_SVG_SIMPLE: u8 = 0x16;
 pub(crate) const OP_RAW_JSON: u8 = 0xFE;
 
 thread_local! {
@@ -133,21 +135,27 @@ pub(crate) fn peek_binary_wire() -> Option<Vec<u8>> {
     LAST_BINARY.with(|slot| slot.borrow().clone())
 }
 
-/// Mark `waitContinue` on a finished batch, whether binary or JSON.
-pub(crate) fn mark_wait_continue(reply: &mut String) {
+fn mark_flag(reply: &mut String, flag: u32, key: &str) {
     if reply == BIN_MARKER {
         LAST_BINARY.with(|slot| {
             if let Some(buf) = slot.borrow_mut().as_mut() {
                 if buf.len() >= 10 && buf[0..2] == MAGIC {
                     let flags = u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]);
-                    buf[6..10].copy_from_slice(&(flags | FLAG_WAIT_CONTINUE).to_le_bytes());
+                    buf[6..10].copy_from_slice(&(flags | flag).to_le_bytes());
                 }
             }
         });
     } else {
         reply.pop();
-        reply.push_str(",\"waitContinue\":true}");
+        reply.push_str(",\"");
+        reply.push_str(key);
+        reply.push_str("\":true}");
     }
+}
+
+/// Mark `waitContinue` on a finished batch, whether binary or JSON.
+pub(crate) fn mark_wait_continue(reply: &mut String) {
+    mark_flag(reply, FLAG_WAIT_CONTINUE, "waitContinue");
 }
 
 #[inline]
@@ -663,6 +671,9 @@ impl BinOpsBuf {
             if !c.fixed.is_empty() {
                 f2 |= 1 << 3;
             }
+            if c.window.as_ref().is_some_and(|w| w.visible_range.is_some()) {
+                f2 |= 1 << 4;
+            }
             self.buf.push(f1);
             self.buf.push(f2);
             if let Some(parent) = c.parent {
@@ -686,6 +697,11 @@ impl BinOpsBuf {
                 self.buf.push(w.mask);
                 push_f64(&mut self.buf, w.lead_seconds);
                 push_f64(&mut self.buf, w.max_lead);
+                if let Some(vr) = w.visible_range {
+                    push_f64(&mut self.buf, vr[0]);
+                    push_f64(&mut self.buf, vr[1]);
+                    self.buf.push(w.visible_range_mask);
+                }
             }
             if !c.fixed.is_empty() {
                 push_var_u32(&mut self.buf, c.fixed.len() as u32);
@@ -726,6 +742,15 @@ impl BinOpsBuf {
         }
         let payload_len = (self.buf.len() - payload_start) as u32;
         self.buf[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
+        self.finish_op();
+    }
+
+    pub(crate) fn op_svg_simple(&mut self, id: u32, payload: &[u8]) {
+        self.buf.reserve(9 + payload.len());
+        self.buf.push(OP_SVG_SIMPLE);
+        push_u32(&mut self.buf, id);
+        push_u32(&mut self.buf, payload.len() as u32);
+        self.buf.extend_from_slice(payload);
         self.finish_op();
     }
 
@@ -874,7 +899,7 @@ impl BinOpsBuf {
             let op = &self.buf[start..end];
             start = end;
             let keep = match op[0] {
-                OP_FRAME | OP_CONTENT | OP_FIELD_CONTENT | OP_LAYOUT_HITS => false,
+                OP_FRAME | OP_CONTENT | OP_FIELD_CONTENT | OP_LAYOUT_HITS | OP_SVG_SIMPLE => false,
                 OP_PRESENT | OP_PRESENT4 => {
                     if keep_motion {
                         true
@@ -961,6 +986,9 @@ pub(crate) fn finish_binary(
     }
     if batch.landing {
         flags |= FLAG_LANDING;
+    }
+    if batch.needs_apply {
+        flags |= FLAG_NEEDS_APPLY;
     }
     if batch.stored {
         flags |= FLAG_STORED;
@@ -1211,6 +1239,7 @@ pub(crate) fn finish_json(
         ("controls", batch.controls),
         ("facts", batch.facts),
         ("landing", batch.landing),
+        ("needsApply", batch.needs_apply),
         ("stored", batch.stored),
     ] {
         if present {

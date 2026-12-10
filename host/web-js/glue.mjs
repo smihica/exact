@@ -35,6 +35,21 @@ export const developmentStatePrefix = digest => {
   return `exact.state.@${digest}/`;
 };
 
+export const releaseSecretPrefix = appId => {
+  if (typeof appId !== 'string' || !appId) throw new Error('releaseSecretPrefix requires a non-empty app ID');
+  return `exact.app/${encodeURIComponent(appId)}/secret.`;
+};
+
+export const developmentSecretPrefix = digest => {
+  if (typeof digest !== 'string' || !digest) throw new Error('developmentSecretPrefix requires a non-empty digest');
+  return `exact.secret.@${digest}/`;
+};
+
+export const releaseAuthReturnKey = appId => {
+  if (typeof appId !== 'string' || !appId) throw new Error('releaseAuthReturnKey requires a non-empty app ID');
+  return `exact.app/${encodeURIComponent(appId)}/auth.return`;
+};
+
 export function bindRuntimeConstants(dir, bindings) {
   for (const [file, name, value] of bindings) {
     if (!value) continue;
@@ -82,11 +97,15 @@ export function copyBytes(from, to, stat = statSync(from)) {
 
 /** Copy the host/web glue from the repository at `root` into `dir`, the input piece without the wasm host's paths
  * (input-glue.js `WASM_HOST`, LLP 1047.002 D4.1): this runtime hears its own pointers and routes its own links. Nor
- * has it the behaviours `unused` names (input.flag, LLP 1047.002 D4.2). */
+ * has it the behaviours `unused` names (input.flag, LLP 1047.002 D4.2), including `menu-rows.js`'s `ROVING` cut. */
 export function stageHostGlue(root, dir, unused = []) {
   for (const f of HOST_WEB_GLUE) copyBytes(resolve(root, 'host/web', f), resolve(dir, f));
   const piece = resolve(dir, 'input-glue.js');
   writeFileSync(piece, writeFalse(readFileSync(piece, 'utf8'), 'host/web/input-glue.js', ['WASM_HOST', ...unused]));
+  if (unused.includes('ROVING')) {
+    const rows = resolve(dir, 'menu-rows.js');
+    writeFileSync(rows, writeFalse(readFileSync(rows, 'utf8'), 'host/web/menu-rows.js', ['ROVING']));
+  }
 }
 
 /**
@@ -177,20 +196,21 @@ export async function bundleModuleGlue(root, file, { production, minify = true }
 
 /** Bundle one host entry; the wasm glue keeps navigation as its other shipped module. `unused`: the navigation
  * behaviours the page leaves out (navigation.flag; LLP 1047.002 D2.1). */
-export async function bundleHostModule(root, name, { grants = false, production = false, unused = [], packageViews = false, hrefBase = '/' } = {}) {
+export async function bundleHostModule(root, name, { grants = false, production = false, unused = [], packageViews = false, hrefBase = '/', releaseState = null } = {}) {
   const web = resolve(root, 'host/web');
   const externals = name === 'glue.js' ? ['navigation.js'] : name === 'gpu-glue.js' ? ['gpu-jobs.js', 'picker-glue.js'] : grants ? ['grant-admission.js'] : [];
   const { rolldown } = await import('rolldown'), { gateAgent } = production ? await import('./agent-gate.mjs') : {};
   const bundle = await rolldown({
     input: resolve(web, name),
     tsconfig: false,
-    transform: { define: { HAS_PACKAGE_VIEWS: String(Boolean(packageViews)), PACKAGE_VIEW_OWNERS: JSON.stringify(packageViews || {}), EXACT_HREF_BASE: JSON.stringify(hrefBase) } },
+    transform: { define: { HAS_PACKAGE_VIEWS: String(Boolean(packageViews)), PACKAGE_VIEW_OWNERS: JSON.stringify(packageViews || {}), EXACT_HREF_BASE: JSON.stringify(hrefBase), EXACT_RELEASE_STATE: JSON.stringify(releaseState) } },
     treeshake: name === 'gpu-glue.js' || name === 'gpu-modules.js',
     optimization: { inlineConst: false },
     plugins: [{
       name: 'host-module-boundary',
       transform(code, id) {
-        if (id.endsWith('/host/web/navigation/routes.js')) code = writeFalse(code, 'host/web/navigation/routes.js', unused);
+        if (id.endsWith('/host/web/navigation/routes.js')) code = writeFalse(code, 'host/web/navigation/routes.js', unused.filter(k => k !== 'SCROLL_LOCK'));
+        if (id.endsWith('/host/web/navigation/scroll.js') && unused.includes('SCROLL_LOCK')) code = writeFalse(code, 'host/web/navigation/scroll.js', ['SCROLL_LOCK']);
         return production ? gateAgent(code, id) : code;
       },
       resolveId(source, importer) {
@@ -210,12 +230,12 @@ export async function bundleHostModule(root, name, { grants = false, production 
 }
 
 /** Build the host files consumed by the wasm build, servers and bare-plan fixtures. */
-export async function buildHostGlue(root, { production = false, packageViews = false, out = resolve(root, 'target/web-host') } = {}) {
+export async function buildHostGlue(root, { production = false, packageViews = false, out = resolve(root, 'target/web-host'), releaseState = null } = {}) {
   mkdirSync(out, { recursive: true });
   const stage = mkdtempSync(resolve(out, '.build-'));
   try {
     for (const name of HOST_ENTRIES) {
-      writeFileSync(resolve(stage, name), await bundleHostModule(root, name, { production, packageViews }));
+      writeFileSync(resolve(stage, name), await bundleHostModule(root, name, { production, packageViews, releaseState }));
     }
     // The shipped grant-admission.js asks navigation.js for every name: one it lacks unlinks each importer at run time.
     const names = Object.keys(await import(resolve(root, 'host/web/grant-admission.js')));
@@ -230,5 +250,47 @@ export async function buildHostGlue(root, { production = false, packageViews = f
     }
   } finally {
     rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+/** Specialize the staged runtime's URL boundaries for a non-root `siteBase` (`/sub/`). */
+export function applySiteBase(gen, here, siteBase, runtime, io = null) {
+  const read = io ? f => io.read(f) : f => readFileSync(resolve(gen, f), 'utf8');
+  const write = io ? (f, s) => io.write(f, s) : (f, s) => writeFileSync(resolve(gen, f), s);
+  write('site.js', readFileSync(resolve(here, 'site.js'), 'utf8').replace('__EXACT_SITE_BASE__', JSON.stringify(siteBase)));
+  runtime.push('site.js');
+  const edits = [
+    ['rt.js', "export { animationClocks, launchVisits } from './navigation.js';", `export { animationClocks } from './navigation.js';
+import { launchVisits as browserVisits } from './navigation.js';
+import { appLocation } from './site.js'; export const launchVisits = () => browserVisits().map(appLocation);`],
+    ['rt.js', 'export const launchLocation = pageLocation;', 'export const launchLocation = () => appLocation(pageLocation());'],
+    ['router.js', 'import { canonical, fragmentOf,', 'import { fragmentOf,'],
+    ['document.js', 'import { canonical } from "./route-pattern.js";', 'import { appLocation, siteCanonical as canonical } from "./site.js";'],
+    ['router.js', 'export { canonical };', `import { canonical, appLocation, siteLocation } from './site.js';
+export { canonical };`],
+    ['router.js', 'let at = browserLocation();', 'let at = appLocation(browserLocation());'],
+    ['router.js', 'index = matchPattern(Routes, url, (name, value) => { params[Names.indexOf(name)] = value; });', 'index = url.startsWith("/") ? matchPattern(Routes, url, (name, value) => { params[Names.indexOf(name)] = value; }) : -1;'],
+    ['document.js', 'projectRoots(history, dispatchNavigation, say, After, hostBack, hostGo, routeMatches, canonical);',
+      'projectRoots(history, (location, traversal) => dispatchNavigation(appLocation(location), traversal), say, After, hostBack, hostGo && ((location, traversal) => hostGo(appLocation(location), traversal)), routeMatches && (href => routeMatches(appLocation(href))), canonical);'],
+    ['router.js', 'url: top[5] ? `${top[2]}#${top[5]}` : top[2]', 'url: siteLocation(top[5] ? `${top[2]}#${top[5]}` : top[2])'],
+    ['router.js', '[e[0], e[2]]', '[e[0], siteLocation(e[2])]'],
+    ['router.js', 'e && [e[0], e[5] ? `${e[2]}#${e[5]}` : e[2]]', 'e && [e[0], siteLocation(e[5] ? `${e[2]}#${e[5]}` : e[2])]'],
+    ['router.js', 'const url = t && canonical(t.url)', 'const url = t && canonical(appLocation(t.url))'],
+    ['router.js', '[...t.beneath.slice(held), [t.visit, url]]', '[...t.beneath.slice(held).map(([id, u]) => [id, u == null ? u : appLocation(u)]), [t.visit, url]]'],
+    ['router.js', 'map(d => [d.url, d.tab])', 'map(d => [siteLocation(d.url), d.tab])'],
+    ['router.js', 'const mapLaunched = list => list;', 'const mapLaunched = list => list?.map(e => e && { ...e, url: siteLocation(e.url), under: e.under.map(siteLocation) });'],
+    ['router.js', 'projected(top[0], top[5] ? `${top[2]}#${top[5]}` : top[2])', 'projected(top[0], siteLocation(top[5] ? `${top[2]}#${top[5]}` : top[2]))'],
+    ['router.js', 'sampleBefore(top_(r)[0], top_(r)[2])', 'sampleBefore(top_(r)[0], siteLocation(top_(r)[2]))'],
+    ['router.js', 'linkDestination(a, shown[2])', 'linkDestination(a, siteLocation(shown[2]))'],
+    ['router.js', 'm = matchRoute(canonical(to))', 'm = matchRoute(canonical(appLocation(to)))'],
+    ['router.js', 'canonical(stripShareIdParam(to)) === shown?.[2]', 'canonical(stripShareIdParam(appLocation(to))) === shown?.[2]'],
+    ['router.js', 'const target = to + url.hash;', 'const target = appLocation(to + url.hash);'],
+    ['elements.js', readFileSync(resolve(here, 'elements.js'), 'utf8').match(/let Release;[\s\S]*? : v;/)[0], `export { siteAsset as releaseAsset } from './site.js';`],
+    ['document.js', 'const MOUNTED = null;', `import { siteHref as MOUNTED } from './site.js';`],
+  ];
+  for (const [file, from, to] of edits) {
+    const source = read(file);
+    if (!source.includes(from)) throw new Error(`${file} has no URL boundary to mount: ${from}`);
+    write(file, source.replace(from, to));
   }
 }

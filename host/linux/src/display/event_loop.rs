@@ -6,9 +6,7 @@ use exact_painted::presenter::{PanelImage, Presenter, SubmittedFrame};
 use exact_runner::DataSource;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::time::Duration;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tiny_skia::Pixmap;
 
 pub(crate) struct PanelFrame {
@@ -168,8 +166,11 @@ pub(crate) fn run<D: DataSource>(
     // SIGUSR1 (LLP 1079 D3, D5); a production binary does neither.
     let measured = !exact_runner::delivery::production(p.compat());
     let mut frames = exact_painted::frames::Frames::new(display.refresh());
+    let period = display.period_ms();
+    let frame_period = (period.is_finite() && period > 0.0)
+        .then(|| Duration::from_secs_f64((period / 1000.0).max(1e-4)));
     // A GPU canvas's `Frame::period_ms` (LLP 1009).
-    p.set_frame_period(display.period_ms());
+    p.set_frame_period(period);
     let mut local_plan = config.dev_plan.as_deref().map(LocalPlan::new);
     // First pixel is the first frame presented (LLP 1026 D11). It asks for
     // the launch's update check; the presenter's cadence asks for the rest
@@ -178,6 +179,7 @@ pub(crate) fn run<D: DataSource>(
     let mut first_pixel: Option<Instant> = None;
     let timings = std::env::var("KIOSK_TIMING").as_deref() == Ok("1");
     let mut fps = (std::env::var("KIOSK_FPS").as_deref() == Ok("1")).then(fps::Fps::default);
+    let mut last_present: Option<Instant> = None;
     loop {
         let scrolling = events.advance_scroll(&mut p, wall());
         if measured {
@@ -192,6 +194,12 @@ pub(crate) fn run<D: DataSource>(
             if let Some(value) = fps.as_mut().and_then(|fps| fps.frame(start)) {
                 p.set_kiosk_fps(value);
             }
+            // LLP 1145 D6: clamp this frame's reveal allowance to the next vblank.
+            p.set_frame_deadline(
+                frame_period
+                    .zip(last_present)
+                    .map(|(period, anchor)| next_vblank_deadline(anchor, Instant::now(), period)),
+            );
             #[cfg(target_os = "linux")]
             let frame = if display.direct() {
                 p.panel_frame_ahead(events.mirror())
@@ -200,6 +208,7 @@ pub(crate) fn run<D: DataSource>(
             };
             #[cfg(not(target_os = "linux"))]
             let frame = p.panel_frame(false, events.mirror());
+            p.set_frame_deadline(None);
             if let Some(frame) = frame {
                 let sample = measured.then(|| {
                     frames.submitted(
@@ -227,7 +236,8 @@ pub(crate) fn run<D: DataSource>(
                     // The first picture's synchronous modeset has no flip event:
                     // it is presented when `set_crtc` returns (LLP 1003.001 D9).
                     Ok(Completion::Shown(frame)) => {
-                        presented(&mut p, frame.picture, wall(), events, &mut first_pixel)
+                        presented(&mut p, frame.picture, wall(), events, &mut first_pixel);
+                        last_present = Some(Instant::now());
                     }
                     Ok(Completion::Pending) => {}
                     Ok(Completion::Retry(lost)) => {
@@ -251,6 +261,12 @@ pub(crate) fn run<D: DataSource>(
                 return 1;
             }
         }
+        // The frames follow the tree before the loop waits: after everything
+        // that can commit (input, timers, hatches, frame tasks, a reload, the
+        // paint), on every turn, the first included. What a frame told may
+        // commit; the wait below is then cut short to paint it.
+        #[cfg(target_os = "linux")]
+        p.web_turn(true);
         if p.module_pending() {
             p.first_pixel();
         }
@@ -299,6 +315,10 @@ pub(crate) fn run<D: DataSource>(
         fds.push(p.executor_fd());
         fds.push(p.image_fd());
         fds.push(p.surface_wake_fd());
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = p.web_wake_fd() {
+            fds.push(fd);
+        }
         if let Some(fd) = p.content_region_fd() {
             fds.push(fd);
         }
@@ -332,6 +352,18 @@ pub(crate) fn run<D: DataSource>(
                         #[cfg(not(target_os = "linux"))]
                         let at = wall();
                         presented(&mut p, frame.picture, at, events, &mut first_pixel);
+                        #[cfg(target_os = "linux")]
+                        {
+                            last_present = Some(
+                                display
+                                    .last_flip()
+                                    .map_or_else(Instant::now, monotonic_instant),
+                            );
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            last_present = Some(Instant::now());
+                        }
                         // Read after the runner heard the present, so work the
                         // present starts (a task on `page.presented`) holds TTI.
                         #[cfg(target_os = "linux")]
@@ -481,6 +513,45 @@ pub(super) fn work_timeout(blocked: bool, animation: bool, due: Option<f64>, now
     }
 }
 
+/// Advance `anchor` (last flip) by whole `period` steps to the next vblank
+/// strictly after `now` (LLP 1145 D6). After a long idle gap, returns
+/// `now + period`.
+fn next_vblank_deadline(anchor: Instant, now: Instant, period: Duration) -> Instant {
+    if now < anchor {
+        return anchor;
+    }
+    let elapsed = now.duration_since(anchor);
+    let nanos = period.as_nanos();
+    if nanos == 0 {
+        return now;
+    }
+    let steps = elapsed.as_nanos() / nanos + 1;
+    if steps > 120 {
+        return now + period;
+    }
+    anchor
+        .checked_add(Duration::from_nanos((steps * nanos) as u64))
+        .unwrap_or(now + period)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn monotonic_instant(at: Duration) -> Instant {
+    let mut now_ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now_ts` is a valid timespec for the call to fill.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now_ts) };
+    let now = Instant::now();
+    let now_dur = Duration::new(now_ts.tv_sec.max(0) as u64, now_ts.tv_nsec.max(0) as u32);
+    if now_dur >= at {
+        now.checked_sub(now_dur - at).unwrap_or(now)
+    } else {
+        now + (at - now_dur)
+    }
+}
+
 /// A `CLOCK_MONOTONIC` instant (a DRM flip's) on the loop's clock, `wall`
 /// being that clock now: `Instant` reads `CLOCK_MONOTONIC` on Linux.
 #[cfg(target_os = "linux")]
@@ -523,7 +594,24 @@ fn presented<D: DataSource>(
 
 #[cfg(test)]
 mod timer_tests {
-    use super::work_timeout;
+    use super::{next_vblank_deadline, work_timeout};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn next_vblank_deadline_advances_on_display_cadence() {
+        let period = Duration::from_millis(16);
+        let anchor = Instant::now();
+        assert_eq!(
+            next_vblank_deadline(anchor, anchor + Duration::from_millis(14), period),
+            anchor + period
+        );
+        assert_eq!(
+            next_vblank_deadline(anchor, anchor + Duration::from_millis(16), period),
+            anchor + period * 2
+        );
+        let late = anchor + Duration::from_secs(5);
+        assert_eq!(next_vblank_deadline(anchor, late, period), late + period);
+    }
 
     #[test]
     fn timer_deadlines_do_not_request_intermediate_frame_wakes() {
@@ -555,3 +643,6 @@ mod attach_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "event_loop/ahead_tests.rs"]
 mod ahead_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "event_loop/web_tests.rs"]
+mod web_tests;

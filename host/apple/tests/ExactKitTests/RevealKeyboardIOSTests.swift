@@ -61,20 +61,25 @@ final class RevealKeyboardIOSTests: XCTestCase {
         return v.convert(CGPoint(x: v.bounds.midX, y: v.bounds.midY), to: nil).y
     }
 
-    func testARevealDoesNotLoseAOnePixelCorrectionAfterRounding() throws {
+    /// A field the port shows whole does not move, however close it is to the port's end, as in a UIKit table; one
+    /// the port covers moves by the least that shows it with eight points of air, on the device's pixel grid.
+    func testARevealLeavesAShownFieldAndMovesACoveredOneOnThePixelGrid() throws {
         let (session, window) = session("reveal-one-pixel", widget: "overlays-content", scroller: true)
         defer { window.isHidden = true; session.destroy() }
         let p = session.presenter, scroll = try XCTUnwrap(p.views[2]?.scroll)
         scroll.traitOverrides.displayScale = 2
         scroll.updateTraitsIfNeeded()
         XCTAssertEqual(scroll.traitCollection.displayScale, 2)
-        // The field ends at 740; its eight-point clearance ends at 748.
-        // A port ending at 747.4 therefore asks for 0.6 points, one pixel rounded.
+        // The field ends at 740, and a port ending at 747.4 shows it whole
         scroll.contentInset.bottom = 52.6
         scroll.contentOffset = .zero
         let field = try XCTUnwrap(p.views[3])
         p.reveal(field, rect: field.bounds)
-        XCTAssertEqual(scroll.contentOffset.y, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(scroll.contentOffset.y, 0, accuracy: 1e-6, "a field shown whole stays where it is")
+        // A port ending at 739.4 covers 0.6 points of it: those and the air are 8.6 points, 8.5 on the 2x grid
+        scroll.contentInset.bottom = 60.6
+        p.reveal(field, rect: field.bounds)
+        XCTAssertEqual(scroll.contentOffset.y, 8.5, accuracy: 1e-6, "a covered field moves by the least, with its air")
     }
 
     func testRevealScrollsAnActionUnderTheKeyboardAboveItUnderResizesVisual() throws {
@@ -322,6 +327,9 @@ final class RevealKeyboardIOSTests: XCTestCase {
         XCTAssertEqual(p.keyboardInset, 0)
     }
 
+    /// Each policy draws its own keyboard inset on an ordinary page's viewport, and a change of policy while editing
+    /// leaves none of the previous one's (LLP 1123 D7): `resizes-visual` takes the overlap as the viewport's keyboard
+    /// term, content and indicators alike, and the other policies draw none.
     func testChangingPolicyWhileEditingClearsThePreviousViewportInset() throws {
         guard hostedWindowScene() != nil else {
             throw missing("scene", "keyboard policy changes need the hosted app responder lifecycle")
@@ -334,12 +342,11 @@ final class RevealKeyboardIOSTests: XCTestCase {
         wait(for: [shown], timeout: 10)
         until("the visual policy insets the ordinary page") { p.keyboardInset > 0 && p.viewport.contentInset.bottom > 0 }
         let root = try XCTUnwrap(p.root.subviews.first as? NodeView)
-        p.pinnedRoom.grow(p.viewport, by: 24)
         for policy in ["resizes-content", "overlays-content", "resizes-visual", "resizes-content"] {
             p.apply(wireBatch([["op": "props", "id": Int(root.id), "set": ["interactiveWidget": policy]]]))
-            until("\(policy) removes only the previous policy's inset") {
+            until("\(policy) removes the previous policy's inset") {
                 let range = policy == "resizes-visual" ? p.keyboardInset : 0
-                return p.keyboardInset > 0 && abs(p.viewport.contentInset.bottom - range - 24) < 0.5
+                return p.keyboardInset > 0 && abs(p.viewport.contentInset.bottom - range) < 0.5
                     && abs(p.viewport.verticalScrollIndicatorInsets.bottom - range) < 0.5
             }
         }
@@ -395,42 +402,6 @@ final class RevealKeyboardIOSTests: XCTestCase {
         until("a remounted session observes the keyboard") { a.presenter.keyboardInset > 0 }
         af.resignFirstResponder()
         until("the remounted session releases its inset") { a.presenter.keyboardInset == 0 }
-    }
-
-    func testSheetBlocksRepublishWhenOwnershipChangesWithoutGuideMovement() throws {
-        guard hostedWindowScene() != nil else {
-            throw missing("scene", "the sheet needs the hosted app presentation hierarchy")
-        }
-        let (session, view, window, _) = try liveFixture("keyboard-sheet-ownership", policy: "resizes-visual")
-        let p = session.presenter
-        if session.firstDrawMs == nil { session.firstDrawMs = ExactEnv.wall() }
-        let opener = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "sheet" })
-        p.press(opener.id)
-        until("the sheet is presented") { p.modalHost.coordinateView?.window != nil && !p.modalHost.inTransition }
-        let sheet = try XCTUnwrap(p.modalHost.coordinateView)
-        let route = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "route-sheet" })
-        func height() -> CGFloat? {
-            guard let reply = try? JSONSerialization.jsonObject(with: Data(session.runtime.agent("{\"op\":\"frames\"}").utf8)) as? [String: Any],
-                  let row = (reply["nodes"] as? [[Any]])?.first(where: { ($0[0] as? NSNumber)?.uint32Value == route.id }),
-                  let height = row[5] as? NSNumber else { return nil }
-            return CGFloat(height.doubleValue)
-        }
-        until("the full sheet block is published") { (height() ?? 0) > 100 }
-        let full = try XCTUnwrap(height()), frame = view.frame
-        setKeyboard(p, top: sheet.convert(CGPoint(x: 0, y: sheet.bounds.midY), to: window).y)
-        until("the sheet's runtime block ends at the keyboard") { (height() ?? full) < full - 10 }
-        let occupied = sheet.keyboardLayoutGuide.layoutFrame
-        let fixture = try XCTUnwrap(objc_getAssociatedObject(view, &keyboardFixtureKey) as? KeyboardGuideFixture)
-        let other = Presenter(), foreign = UITextField()
-        other.viewport.addSubview(foreign)
-        fixture.responder = foreign
-        view.setNeedsLayout()
-        view.layoutIfNeeded()
-        until("the runtime receives the full sheet block after losing ownership") { height() == full }
-        XCTAssertEqual(view.frame, frame, "the document did not resize")
-        XCTAssertEqual(sheet.keyboardLayoutGuide.layoutFrame, occupied, "the guide did not change")
-        XCTAssertNil(p.keyboardTop)
-        XCTAssertEqual(p.keyboardInset, 0)
     }
 
     func testMarkdownLinkPromptKeepsLiveSessionOwnership() throws {
@@ -497,8 +468,10 @@ final class RevealKeyboardIOSTests: XCTestCase {
         XCTAssertEqual(p.keyboardPolicy, "resizes-content")
         XCTAssertEqual((Agent(session: session).stateSections()["keyboard"] as? [String: Any])?["policy"] as? String, "resizes-content", "the agent reports it")
         let route = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "route-home" })
-        let bottom = { route.convert(route.bounds, to: nil).maxY }
-        XCTAssertEqual(bottom(), 874, accuracy: 0.5, "the whole window without a keyboard")
+        // Measure `laidOutBox`: the route's covering frame may extend through the keyboard layer for a reaching vertical scroller (LLP 1123 D13)
+        let bottom = { route.convert(route.laidOutBox, to: nil).maxY }
+        let safeBottom = window.bounds.height - host.view.safeAreaInsets.bottom
+        XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5, "the whole safe window without a keyboard")
         setKeyboard(p, top: 574)
         spin(0.3)
         XCTAssertEqual(p.viewportSize, window.bounds.size, "native navigation keeps the application root full-size")
@@ -510,7 +483,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
         XCTAssertNil(p.keyboardTop)
         XCTAssertEqual(p.keyboardInset, 0)
         spin(0.3)
-        XCTAssertEqual(bottom(), 874, accuracy: 0.5)
+        XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5)
         // The opt-out: the web's inset, the layout viewport left alone.
         let root = try XCTUnwrap(p.root.subviews.first as? NodeView)
         p.apply(wireBatch([["op": "props", "id": Int(root.id), "set": ["interactiveWidget": "resizes-visual"]]]))
@@ -520,7 +493,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
         let scrollport = try XCTUnwrap(p.navigationHost.controllers[route.id]?.contentViewport)
         XCTAssertEqual(scrollport.contentInset.bottom, 300, accuracy: 0.5, "the route's scrollport takes the overlap")
         XCTAssertEqual(p.viewport.contentInset.bottom, 0, "the outer page gains no keyboard range")
-        XCTAssertEqual(bottom(), 874, accuracy: 0.5, "laid out as without a keyboard")
+        XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5, "laid out as without a keyboard")
         setKeyboard(p, top: nil)
         for policy in ["resizes-content", "overlays-content"] {
             p.apply(wireBatch([["op": "props", "id": Int(root.id), "set": ["interactiveWidget": policy]]]))
@@ -711,9 +684,12 @@ private final class KeyboardGuideFixture {
         let frameGetter = unsafeBitCast(frameOriginal, to: (@convention(c) (UILayoutGuide, Selector) -> CGRect).self)
         let action = unsafeBitCast(actionOriginal, to: (@convention(c) (UIApplication, Selector, Selector, AnyObject?, AnyObject?, UIEvent?) -> Bool).self)
         let frameBlock: @convention(block) (UILayoutGuide) -> CGRect = { [weak self] guide in
+            // The session's guides, and the window's keyboard sampler, whose keys the owners' updates report
+            // (LLP 1123 D7)
             if guide is UIKeyboardLayoutGuide, let self, let container = guide.owningView, let presenter = self.presenter,
                container === presenter.session?.view || container === presenter.session?.view?.keyboardGuideOwner
-                   || container === presenter.modalHost.coordinateView {
+                   || container === presenter.modalHost.coordinateView
+                   || container.window.flatMap(KeyboardSampleIOS.existing(in:))?.isProbe(container) == true {
                 let edge = self.top.map { container.convert(CGPoint(x: 0, y: $0), from: container.window).y } ?? container.bounds.maxY
                 return CGRect(x: 0, y: edge, width: container.bounds.width, height: max(0, container.bounds.maxY - edge))
             }

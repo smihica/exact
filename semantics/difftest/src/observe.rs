@@ -178,14 +178,7 @@ fn shown_node_value(node: &exact_kernel::NodeRef<'_>) -> Option<String> {
 fn node_text(r: &Runner<Oracle>, id: ViewId) -> Option<String> {
     use exact_kernel::NodeType;
     let node = r.kernel().node(id)?;
-    let own = node.props.str(PropId::Text);
-    // A paragraph reads as it is drawn: its own value, then its runs. A
-    // Markdown text reads as its source alone.
-    let paragraph = matches!(
-        node.node_type,
-        NodeType::Text | NodeType::SvgText | NodeType::SvgTSpan
-    ) && node.props.str(PropId::Markup) != Some("markdown");
-    if let (Some(t), false) = (own, paragraph) {
+    if let Some(t) = node.props.str(PropId::Text) {
         return Some(t.to_string());
     }
     if node.node_type == NodeType::Control {
@@ -201,22 +194,32 @@ fn node_text(r: &Runner<Oracle>, id: ViewId) -> Option<String> {
             return;
         };
         for child in node.children() {
-            if let Some(c) = r.kernel().node(child) {
-                if let Some(t) = c.props.str(PropId::Text) {
-                    *any = true;
-                    out.push_str(t);
-                }
+            // A text with a value speaks for what it holds: the kernel
+            // draws no run of one (`text_runs`).
+            if let Some(t) = r
+                .kernel()
+                .node(child)
+                .and_then(|c| c.props.str(PropId::Text))
+            {
+                *any = true;
+                out.push_str(t);
+            } else {
+                collect_descendant_text(r, child, out, any);
             }
-            collect_descendant_text(r, child, out, any);
         }
     }
-    let mut joined = own.unwrap_or_default().to_string();
-    let mut any = own.is_some();
+    let mut joined = String::new();
+    let mut any = false;
     collect_descendant_text(r, id, &mut joined, &mut any);
     if any {
         return Some(joined);
     }
-    shown_node_value(&node)
+    // A text that draws nothing reads as "".
+    let text = matches!(
+        node.node_type,
+        NodeType::Text | NodeType::SvgText | NodeType::SvgTSpan
+    );
+    shown_node_value(&node).or_else(|| text.then(String::new))
 }
 
 /// Boot `plan` against `oracle`, on the device store the oracle holds,
@@ -227,27 +230,41 @@ pub(crate) fn boot(
 ) -> Result<Runner<Oracle>, exact_runner::RunnerError> {
     let snapshot = oracle.snapshot();
     let every = oracle.prerendered;
+    let web_host = oracle.web_host;
     let mut launch = oracle.launch.clone();
     // Match the JS target's per-target module answers from the very first boot
     // settle so resources that are unavailable on web (e.g. powerState) use
     // their `else` fallback instead of retaining a macOS boot answer (#2255).
     launch.module_target = Some("web");
+    launch.page_host = Some("localhost".into());
+    let unanswered_source = oracle
+        .web
+        .is_some()
+        .then_some((Oracle::web_query as _, Oracle::note_unanswered as _));
     let mut r = exact_runner::time::launching_with(launch, || {
-        Runner::boot_with_delivery_linked(
-            exact_runner::RunnerLinks::ALL,
-            exact_runner::ModuleLinks {
-                source_answer: Some(Oracle::platform_answer),
-                ..exact_runner::ModuleLinks::ALL
-            },
-            plan,
-            oracle,
-            Kernel::with_monospace(),
-            None,
-            snapshot,
-            Default::default(),
-            Default::default(),
-            "/",
-        )
+        let run = || {
+            Runner::boot_with_delivery_linked(
+                exact_runner::RunnerLinks::ALL,
+                exact_runner::ModuleLinks {
+                    source_answer: Some(Oracle::platform_answer),
+                    unanswered_source,
+                    ..exact_runner::ModuleLinks::ALL
+                },
+                plan,
+                oracle,
+                Kernel::with_monospace(),
+                None,
+                snapshot,
+                Default::default(),
+                Default::default(),
+                "/",
+            )
+        };
+        if web_host {
+            exact_runner::page::Platform::Web.boot(run)
+        } else {
+            run()
+        }
     })?;
     // A module's per-target answers are the web's, as the JS target gives them, not those of the machine the
     // runner was built for: Photo Editor's wallet can pay on macOS and cannot on Linux, so a walk there never
@@ -270,26 +287,34 @@ fn state(r: &mut Runner<Oracle>, plan: &Plan, out: &mut Vec<String>) {
         if row.owner.is_some() || plan.locale == Some(id) || plan.format == Some(id) {
             continue;
         }
-        let name = plan.str(row.name);
-        if let Some(v) = r.slot(name) {
+        if let Some(v) = r.slot_at(i) {
+            let name = plan.str(row.name);
             out.push(format!("slot {name} {}", value(v)));
         }
     }
     // What the store keeps for each persisted state (LLP 1116 D5).
-    for row in plan.slots.iter().filter(|s| s.is_persisted()) {
+    for (i, row) in plan
+        .slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.is_persisted())
+    {
         let name = plan.str(row.name);
-        let kept = r.persisted(name).map_or("-".to_string(), |v| value(&v));
+        let kept = r.persisted_at(i).map_or("-".to_string(), |v| value(&v));
         out.push(format!("store {name} {kept}"));
     }
-    for d in &plan.derives {
-        let name = plan.str(d.name);
-        if let Some(v) = r.derive(name) {
+    for (i, d) in plan.derives.iter().enumerate() {
+        if d.unsettled {
+            continue;
+        }
+        if let Some(v) = r.derive_at(i) {
+            let name = plan.str(d.name);
             out.push(format!("derive {name} {}", value(v)));
         }
     }
-    for res in &plan.resources {
-        let name = plan.str(res.name);
-        if let Some(v) = r.resource(name) {
+    for (i, res) in plan.resources.iter().enumerate() {
+        if let Some(v) = r.resource_at(i) {
+            let name = plan.str(res.name);
             out.push(format!("resource {name} {}", value(v)));
         }
     }
@@ -355,6 +380,13 @@ pub struct Driver {
     plan: Plan,
     runner: Option<Runner<Oracle>>,
     oracle: Oracle,
+    /// Previous configuration without `command ` lines, reused as the next block's `before`.
+    last_state: Vec<String>,
+}
+
+fn strip_commands(mut lines: Vec<String>) -> Vec<String> {
+    lines.retain(|l| !l.starts_with("command "));
+    lines
 }
 
 /// A live runner's tree, read as `scripts/agent-test.mjs` reads a device's.
@@ -392,6 +424,7 @@ impl Driver {
     pub fn new(plan: Plan, oracle: Oracle) -> (Self, Vec<String>) {
         let kept = oracle.handle();
         let mut out = vec!["== boot".into()];
+        let mut last_state = Vec::new();
         let runner = match boot(plan.clone(), oracle) {
             Err(e) => {
                 out.extend(["outcome refused".into(), format!("# {e:?}")]);
@@ -404,7 +437,7 @@ impl Driver {
             Ok(mut r) => {
                 out.push("outcome ok".into());
                 trapped(&r, 0, &mut out);
-                for res in &plan.resources {
+                for (i, res) in plan.resources.iter().enumerate() {
                     // Only what the runner answers itself: one of the app's
                     // sources may be asked nothing at boot (a closed `when`,
                     // LLP 1161.002) and asked of the oracle later.
@@ -417,7 +450,7 @@ impl Driver {
                         let unanswered = r.resource_is_placeholder(name)
                             || r.failed_resources().iter().any(|(n, _)| *n == name)
                             || r.pending().iter().any(|(n, _)| n == name);
-                        if let Some(v) = r.resource(name).filter(|_| !unanswered).cloned() {
+                        if let Some(v) = r.resource_at(i).filter(|_| !unanswered).cloned() {
                             r.data()
                                 .facts
                                 .borrow_mut()
@@ -426,7 +459,10 @@ impl Driver {
                     }
                 }
                 r.data().command_types.borrow_mut().push(Vec::new());
-                state(&mut r, &plan, &mut out);
+                let mut boot_state = Vec::new();
+                state(&mut r, &plan, &mut boot_state);
+                out.extend(boot_state.iter().cloned());
+                last_state = strip_commands(boot_state);
                 Some(r)
             }
         };
@@ -435,6 +471,7 @@ impl Driver {
                 plan,
                 runner,
                 oracle: kept,
+                last_state,
             },
             out,
         )
@@ -470,9 +507,8 @@ impl Driver {
         if !self.live() {
             return Vec::new();
         }
+        let mut before = std::mem::take(&mut self.last_state);
         let r = self.runner.as_mut().expect("live runner");
-        let mut before = Vec::new();
-        state(r, &self.plan, &mut before);
         r.data().command_types.borrow_mut().push(Vec::new());
         let mut out = Vec::new();
         let mut due = None;
@@ -483,10 +519,7 @@ impl Driver {
                 let (block, after) = self.block("due", journaled, &result, receipts, ran, &before);
                 // The due work's commands are printed with it, not carried
                 // as part of the configuration the handler starts from.
-                before = after
-                    .into_iter()
-                    .filter(|l| !l.starts_with("command "))
-                    .collect();
+                before = strip_commands(after);
                 out.extend(block);
                 let r = self.runner.as_mut().expect("live runner");
                 journaled = r.journal_start() + r.journal().count();
@@ -519,10 +552,9 @@ impl Driver {
             }
         }
         let label = event.label();
-        out.extend(
-            self.block(&label, journaled, &result, receipts, ran, &before)
-                .0,
-        );
+        let (block, after) = self.block(&label, journaled, &result, receipts, ran, &before);
+        self.last_state = strip_commands(after);
+        out.extend(block);
         out
     }
 

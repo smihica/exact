@@ -2,8 +2,9 @@
 // targets it compiles and links for, and the SDK its executable records, with the
 // device launch link of LLP 1047.001.001.
 import { experimental, spawnSync } from './toolchain.mjs';
-import { readFileSync, writeFileSync, mkdirSync, rmSync, cpSync, statSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, cpSync, statSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
+import { compatHasTypescript, scanEmbeddedCompat, singleEmbeddedCompat } from '../../js/bake/src/__exact_env.mjs';
 
 /** Save a distributed image's symbols before removing its local symbol table.
  * `strip` keeps the image's UUID; `strip: false` writes the dSYM alone.
@@ -128,9 +129,13 @@ export function appleComposition(graph, production, ahead = [], compat = null, d
     || String(compat?.inputs?.grantCeiling ?? '').split('\n').some((line) => /^device\.calls(?:-push)?(?:\s|$)/.test(line.trim()));
   const byUse = production ? compat?.inputs?.linked
     : Array.isArray(uses) ? [...uses, ...ahead, ...(compat?.reach?.auth?.sessions === true ? ['auth_session'] : []), ...(callsGranted ? ['calls'] : [])] : null;
-  const link = !Array.isArray(byUse) ? 'all'
+  // Frame health follows the bake's set in development too, which leaves it out where app.json says `"mode": "off"`
+  // (LLP 1079.000 §5.1)
+  const off = compat?.inputs?.linked?.includes('frame_health') === false;
+  const names = SWIFT_CAPABILITIES.map(([name]) => name).filter((name) => !off || name !== 'frame_health');
+  const link = !Array.isArray(byUse) ? (off ? names.join(',') : 'all')
     : production ? [...new Set(byUse)].join(',') || 'none'
-    : SWIFT_CAPABILITIES.map(([name]) => name).filter((name) => !BY_USE_IN_DEVELOPMENT.includes(name) || byUse.includes(name)).join(',');
+    : names.filter((name) => !BY_USE_IN_DEVELOPMENT.includes(name) || byUse.includes(name)).join(',');
   const linked = (name) => link === 'all' || link.split(',').includes(name);
   const products = SWIFT_CAPABILITIES.filter(([name]) => name === 'animations' ? PLAYED.some(linked) : linked(name)).map(([, product]) => product);
   return { link, products };
@@ -175,6 +180,34 @@ function dylibName(executable, bytes) {
   const at = bytes.length >= 24 ? bytes.readUInt32LE(8) : -1, end = bytes.indexOf(0, at);
   if (at < 24 || at >= bytes.length || end < at) throw new Error(`host/apple: ${basename(executable)} has an invalid dylib load command`);
   return bytes.toString('utf8', at, end);
+}
+
+/** Read the baked compatibility records embedded in an Apple executable or its linked ExactCore framework. */
+export function embeddedAppleCompat(executable, shared = null) {
+  const linked = loadedDylibs(executable).some(name => /@rpath\/ExactCore\.framework\/(?:Versions\/A\/)?ExactCore/.test(name));
+  const runtime = shared ?? resolve(dirname(executable), existsSync(resolve(dirname(executable), 'Frameworks')) ? 'Frameworks/ExactCore.framework/ExactCore' : '../Frameworks/ExactCore.framework/ExactCore');
+  return scanEmbeddedCompat(readFileSync(linked ? runtime : executable));
+}
+
+/** Select receipt metadata only when it agrees with the executable's baked identity. */
+export function selectedAppleBuild(executable, receipts, appId) {
+  let compat;
+  try { ({ compat } = singleEmbeddedCompat(embeddedAppleCompat(executable), appId)); }
+  catch { return null; }
+  if (!compat) return null;
+  const typescript = compatHasTypescript(compat);
+  for (const receipt of receipts) {
+    if (!receipt || !existsSync(receipt)) continue;
+    try {
+      const doc = JSON.parse(readFileSync(receipt, 'utf8'));
+      const build = doc.build ?? doc;
+      const recorded = build.compat ?? build;
+      if (recorded.id === compat.id && (!recorded.inputs?.app || recorded.inputs.app === appId)) {
+        return { ...build, compat, ...(typescript === undefined ? {} : { typescript }) };
+      }
+    } catch { /* the embedded record can stand on its own */ }
+  }
+  return { compat };
 }
 
 /** One LC_ID_DYLIB per slice; null means that slice is not a dynamic library. */

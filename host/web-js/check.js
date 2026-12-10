@@ -7,11 +7,11 @@
 // the viewport's sides. Read from the page, never a second model; the
 // background a text stands on is the nearest fill painted under it (LLP
 // 1116.006 D5), else the driver's, from the pixels.
-import { inertAncestor, knowsPopoverOpen, viewChildren } from './navigation.js';
+import { inertAncestor, knowsPopoverOpen, openLayers, viewChildren } from './navigation.js';
 const CONTROL = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="menuitem"], [data-exact-on~="press"]';
 // A user agent's own control at its own size (WCAG 2.5.8's exception), unless the author sized it.
 const AGENT_SIZED = 'input[type="checkbox"], input[type="radio"], input[type="range"], input[type="color"], input[type="date"], input[type="time"], input[type="datetime-local"], select, progress';
-const SIZE = ['width', 'height', 'min-width', 'min-height', 'max-width', 'max-height', 'padding-top', 'padding-bottom', 'padding-left', 'padding-right', 'flex-basis'];
+const SIZE = ['width', 'height', 'min-width', 'min-height', 'max-width', 'max-height', 'padding-top', 'padding-bottom', 'padding-left', 'padding-right', 'padding-inline-start', 'padding-inline-end', 'flex-basis'];
 const isControl = el => el.matches(CONTROL) && !el.parentElement?.closest('button, a[href]');
 
 // The browser lays the slop pseudo-element out from its containing block's padding edge.
@@ -97,7 +97,9 @@ export function observe(views, inactive = () => false) {
   const authored = (el, prop) => { for (const c of [...(el.classList ?? [])].reverse()) for (const st of rules.get(c) ?? []) { const v = st.getPropertyValue(prop); if (v) return v; } return el.style?.getPropertyValue(prop) ?? ''; };
   const role = (el, prop) => /^var\(--exact-([\w-]+)/.exec(authored(el, prop))?.[1];
   const W = innerWidth, H = innerHeight, r2 = (x) => Math.round(x * 100) / 100;
-  const modal = document.querySelector('dialog:modal');
+  // Active modal dialog (HTML §6.3 "Modal dialogs and inert subtrees"): frontmost in top-layer
+  // stacking order, not merely first in DOM order.
+  const { modal } = openLayers();
   // Folded text has line boxes but no element box. Its nearest box controls rendering; its own visibility can
   // override that box's, as an ordinary descendant's can.
   const box = el => {

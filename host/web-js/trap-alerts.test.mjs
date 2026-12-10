@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { engineTests } from '../../scripts/coverage.mjs';
 import { runtimeHarness } from '../web/tests/js-runtime-harness.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const { chromium: test } = await engineTests(['chromium']);
 const source = `routes nav
@@ -205,7 +206,7 @@ test.each(modes)('%s reports typed evaluation outcomes from mounted views and co
     expect(boot.filter(line => line.startsWith('boot:'))).toHaveLength(1);
     expect(takeErrors()).toEqual([]);
     alert(await step('body'), /^refused action \(bigAction\): Trap\(IterationLimit.* in action "bigAction":/);
-    alert(await step('open-empty'), /^refused action \(openEmpty\): Trap\(PathParameter \{ pc: \d+ \}\) in action "openEmpty"$/);
+    alert(await step('open-empty'), /^refused action \(openEmpty\): Trap\(PathParameter \{ pc: \d+ \}\) in action "openEmpty": route "item" parameter "id" cannot be empty, `\.` or `\.\.`$/);
     alert(await step('argument'), /^refused action \(take\): Trap\(IterationLimit.* in site \d+ press argument 1:/);
     alert(await step(p => p.getByTestId('input').fill('x')), /^refused action \(edit\): Trap\(IterationLimit.* in action "edit":/);
     alert(await step('settlement'), /^refused action \(tripDerive\): Trap\(IterationLimit.* in derive "heavy":/);
@@ -230,7 +231,7 @@ test.each(modes)('%s reports typed evaluation outcomes from mounted views and co
       const dropped = await step(p => p.evaluate(() => {
         // Enter the compiled handler inside its caller's commit, as dispatchDrop does after certifying a gap.
         const list = document.querySelector('[data-testid="list"]');
-        return globalThis.exact.commit(() => list.$reorderdrop('0', '2'), 'action');
+        return list.$reorderdrop(action => globalThis.exact.commit(() => action('0', '2'), 'action'));
       }).then(result => expect(result).toBe(false)));
       alert(dropped, /^refused action \(dropTrap\): Trap\(IterationLimit.* in action "dropTrap":/);
     }

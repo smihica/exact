@@ -1,6 +1,6 @@
 import { test, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { createDocument } from './dom.js';
@@ -8,6 +8,7 @@ import { webCompiler } from './module.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { engineTests } from '../../scripts/coverage.mjs';
 import { stageRuntime } from '../web/tests/stand-ins.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const engineTest = await engineTests(['chromium']);
 // The runtime modules every staged test here runs for real; `stageRuntime` stands in for the rest. A module one of
@@ -546,10 +547,12 @@ test('onFocus follows replaced Markdown editor and onClipboard stores original-e
     };
     let focused = 0;
     onFocus(textarea, 'focus', () => { focused++; }, (t, fn) => textarea.addEventListener(t, fn));
-    listeners.focus[0]();
+    listeners.focus[0]({ target: {} });
+    expect(focused).toBe(0);
+    listeners.focus[0]({ target: textarea });
     expect(focused).toBe(1);
     textarea._exactEditor.isConnected = false;
-    listeners.focus[0]();
+    listeners.focus[0]({ target: textarea });
     expect(focused).toBe(1);
 
     let pastedText = null, stopped = false;
@@ -737,6 +740,49 @@ test('JS router leaves out a deep link ancestor an earlier route names (exact-ro
     expect(launched[1][0][1].map(e => [e[1], e[2]])).toEqual([['home', '/'], ['edit', '/item/new/edit']]);
     expect(router.validRouter(launched)).toBe(true);
     expect(router.launch('/item/7/edit', [])[1][0][1].map(e => e[2])).toEqual(['/', '/item/7', '/item/7/edit']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('matchPattern preserves declaration order across static and parameterized routes and rejects trailing slashes', async () => {
+  const { matchPattern } = await import('./route-pattern.js');
+  const table = [
+    { name: 'home', pattern: '/', notfound: false },
+    { name: 'before', pattern: '/items/new', notfound: false },
+    { name: 'param', pattern: '/items/:id', notfound: false },
+    { name: 'after', pattern: '/items/edit', notfound: false },
+    { name: 'dup', pattern: '/items/new', notfound: false },
+    { name: 'nf', pattern: '', notfound: true },
+  ];
+  const bound = [];
+  expect(matchPattern(table, '/')).toBe(0);
+  expect(matchPattern(table, '/?a=1')).toBe(0);
+  expect(matchPattern(table, '/items/new')).toBe(1);
+  expect(matchPattern(table, '/items/edit', (k, v) => bound.push([k, v]))).toBe(2);
+  expect(bound).toEqual([['id', 'edit']]);
+  expect(matchPattern(table, '/items/new/')).toBe(-1);
+  expect(matchPattern(table, '/items/')).toBe(-1);
+});
+
+test('JS router resets cached validation on routes() and refuses forged routers', async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-router-valid-'));
+  try {
+    stageRuntime(dir, [...RUNTIME, 'document.js']);
+    const router = await import(resolve(dir, 'router.js'));
+    router.routes([
+      ['home', '/', null, false, false],
+      ['about', '/about', 0, false, false],
+    ]);
+    const launched = router.launch('/about', []);
+    expect(router.x_top(launched)[1]).toBe('about');
+    const forged = structuredClone(launched);
+    forged[1][0][1][0][1] = 'bogus';
+    expect(() => router.x_top(forged)).toThrow('invalid router');
+    // Re-declaring routes invalidates the previous table's entries.
+    router.routes([['home', '/', null, false, false]]);
+    expect(router.validRouter(launched)).toBe(false);
+    expect(() => router.x_top(launched)).toThrow('invalid router');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

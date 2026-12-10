@@ -26,17 +26,17 @@ import { generatedInputFiles } from '../../game/inputs.mjs';
 // Developer builds bake development trust; EXACT_UPDATE_TRUST=production
 // requires signing keys, and the deploy verb always selects production.
 import { grantOrigins } from './navigation/grant-origins.js';
-import { buildHostGlue, bundleModuleGlue, modulePrelude, writeFalse } from '../web-js/glue.mjs';
+import { buildHostGlue, bundleModuleGlue, modulePrelude, releaseAuthReturnKey, releaseStatePrefix, writeFalse } from '../web-js/glue.mjs';
 import { gateAgent } from '../web-js/agent-gate.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, relative, resolve, sep } from 'node:path';
 import { within } from '../../scripts/paths.mjs';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { sourceProvenance, writeInstallPages } from '../../scripts/install-page.mjs';
-import { sealEnvelope } from '../../scripts/deploy-signing.mjs';
+import { sourceDateEpoch, sourceProvenance, writeInstallPages } from '../../scripts/install-page.mjs';
+import { parseJson, sealEnvelope, stringifyExactJson } from '../../scripts/deploy-signing.mjs';
 import { compilerWarnings, oneScheme, webInputDigests, webInputPresent } from '../../scripts/agent-launch.mjs';
 import { webBuildFailure } from '../../scripts/app-cli.mjs';
 import { webPackageBinding, webPackageEntries } from '../../js/bake/src/package-config.mjs';
@@ -53,7 +53,7 @@ import { guardFlags, reportBuilt } from '../../scripts/help.mjs';
 import { BINARYEN_DOWNLOAD, optimizeWasm, placeholderImports, splitStages, stripWasm, Unsplittable, unsplitReason } from './stages.mjs';
 import { interfaceStyle, launchBackground, launchSplash, schemeHead, withInterfaceStyle, withLook } from './look.mjs';
 import { webIconLinks, webThemeColors } from '../../scripts/app-icons.mjs';
-import { appManifestDigest, appSources, buildFileCards, copyStaticTreeIfPresent, listAssets, planRouteTable, planViewTable, publicFileCards, replaceBuild, webEnvelope, moduleCards, MODULE_FILES } from './serve.mjs';
+import { appManifestDigest, appSources, assetNames, buildFileCards, copyStaticTreeIfPresent, listAssets, planRouteTable, planViewTable, publicFileCards, replaceBuild, webEnvelope, moduleCards, MODULE_FILES } from './serve.mjs';
 import { hostingNotes } from './hosting-rule.mjs';
 import { foreignBeside } from './generations.mjs';
 import { writeLinkFiles } from './association.mjs';
@@ -100,22 +100,35 @@ function scanEntries(dir, previous, directories) {
   return entries;
 }
 
-function scanText(path, previous, records) {
+function scanRecord(path, previous, records) {
   const info = statSync(path, { bigint: true });
   const cached = previous?.get(path);
   if (sameScanStamp(info, cached?.stamp)) {
     records.set(path, cached);
-    return cached.text;
+    return cached;
   }
   const at = Date.now(), text = readFileSync(path, 'utf8');
-  if (info.isFile() && oldScanStamp(info, at) && sameScanStamp(scanStat(path), info)) records.set(path, { stamp: scanStamp(info), text });
-  return text;
+  const record = { stamp: scanStamp(info), text, parsed: null };
+  if (info.isFile() && oldScanStamp(info, at) && sameScanStamp(scanStat(path), info)) records.set(path, record);
+  return record;
 }
 
 const digest = path => { try { return createHash('sha256').update(readFileSync(path)).digest('hex'); } catch { return null; } };
+function metadataInput(path) {
+  const info = scanStat(path), at = Date.now(), sha = digest(path);
+  const stamp = info?.isFile() && oldScanStamp(info, at) && sameScanStamp(scanStat(path), info) ? scanStamp(info) : null;
+  return { path, sha, stamp };
+}
+function metadataInputUnchanged(entry) {
+  if (entry.stamp && sameScanStamp(scanStat(entry.path), entry.stamp)) return true;
+  const info = scanStat(entry.path), at = Date.now();
+  if (digest(entry.path) !== entry.sha) return false;
+  if (info?.isFile() && oldScanStamp(info, at) && sameScanStamp(scanStat(entry.path), info)) entry.stamp = scanStamp(info);
+  return true;
+}
 function webMetadata(workspace) {
   const cached = metadataCache.get(workspace);
-  if (cached && cached.inputs.every(([path, bytes]) => digest(path) === bytes)) return cached.metadata;
+  if (cached && cached.inputs.every(metadataInputUnchanged)) return cached.metadata;
   const result = spawnSync('cargo', ['metadata', '--locked', '--offline', '--format-version', '1'], {
     cwd: workspace, env: developmentBuildEnv(), encoding: 'utf8', maxBuffer: 128 << 20,
   });
@@ -125,9 +138,15 @@ function webMetadata(workspace) {
   const metadata = JSON.parse(result.stdout);
   const paths = ['Cargo.toml', 'Cargo.lock', '.cargo/config.toml', '.cargo/config'].map(file => resolve(workspace, file));
   paths.push(...metadata.packages.filter(pkg => !pkg.source).map(pkg => pkg.manifest_path));
-  metadataCache.set(workspace, { metadata, inputs: [...new Set(paths)].map(path => [path, digest(path)]) });
+  metadataCache.set(workspace, { metadata, inputs: [...new Set(paths)].map(metadataInput) });
   return metadata;
 }
+
+/** The next step when an authored workspace (docs/reference.md, "An authored workspace") dropped its `web/` crate,
+ * which the web build and the dev loop, also for a native client, compile. */
+const missingWebCrate = (app, name) => app.crate && name === app.crate('web') && existsSync(resolve(app.dir, 'Cargo.toml')) && !existsSync(resolve(app.dir, 'web/Cargo.toml'))
+  ? `: this app writes its own Cargo workspace and has no web/ crate, which the web build and the dev loop compile. Add one as docs/reference.md, "An authored workspace", says`
+  : '';
 
 /** Source roots of the tools and artifacts this build consumes. A JS-only app needs no Cargo workspace (LLP 1153 D2.1). */
 export function webSourceRoots(app, js, render = 'rust') {
@@ -140,7 +159,7 @@ export function webSourceRoots(app, js, render = 'rust') {
     const nodes = new Map(metadata.resolve.nodes.map(node => [node.id, node]));
     const pending = names.map(name => {
       const pkg = metadata.packages.find(pkg => pkg.name === name);
-      if (!pkg) throw new Error(`web build: Cargo has no ${name} package`);
+      if (!pkg) throw new Error(`web build: Cargo has no ${name} package${missingWebCrate(app, name)}`);
       return pkg.id;
     }), seen = new Set();
     const local = [];
@@ -163,6 +182,11 @@ export function webSourceRoots(app, js, render = 'rust') {
   closure(recorded ?? webMetadata(SDK_ROOT), WEB_CRATES);
   const names = [];
   const data = rustDataOf(app.manifest);
+  // The JS build of an app with a Rust module bakes through exact-logic-bake (web-js/module.mjs `bakeRustPlan`),
+  // which no set holds.
+  const hasRust = Boolean(data || app.manifest.rust?.module);
+  const baker = js && !missing && hasRust ? ['exact-logic-bake'] : [];
+  if (baker.length) closure(webMetadata(SDK_ROOT), baker);
   if (data) names.push(data.krate);
   if (app.crate) {
     if (!js || authoredWebBake(resolve(app.dir, 'web'))) names.push(app.crate('web'));
@@ -223,7 +247,7 @@ export function webSourceRoots(app, js, render = 'rust') {
     if (kinds.some(k => builtKind.has(k))) return true;
     if (!kinds.includes('bin') || target['required-features']?.length) return false;
     if (renderBin && target.name === renderBin) return true;
-    return rootNames.has(pkg.name) && WEB_CRATES.includes(pkg.name);
+    return rootNames.has(pkg.name) && (WEB_CRATES.includes(pkg.name) || baker.includes(pkg.name));
   };
   const targetsOf = [];
   for (const { packages, rootNames } of workspaces) {
@@ -258,10 +282,14 @@ export function webSourceRoots(app, js, render = 'rust') {
         else if (scope === 'unit' && name === (runUnit ? 'run' : 'out')) scan(path, previous, next, name, packageName);
       } else if (kind === 'dep-info' && (scope === 'out' || scope === 'profile')) {
         if (!ours(name)) continue;
-        const text = scanText(path, previous?.records, next.records);
-        if (!text.includes(': ')) continue;
+        const record = scanRecord(path, previous?.records, next.records);
+        if (!record.text.includes(': ')) continue;
         for (const { metadata } of workspaces) {
-          const paths = compilerPaths(text, metadata.workspace_root);
+          let paths = record.parsed?.get(metadata.workspace_root);
+          if (!paths) {
+            paths = compilerPaths(record.text, metadata.workspace_root);
+            (record.parsed ??= new Map()).set(metadata.workspace_root, paths);
+          }
           if (!sources.has(paths[0])) continue;
           // Registry inputs belong to their locked packages, not this checkout's source receipt.
           for (const input of paths) if (!/[/\\](registry|git)[/\\](src|checkouts)[/\\]/.test(input)) add(input);
@@ -271,15 +299,23 @@ export function webSourceRoots(app, js, render = 'rust') {
         for (const { packages } of workspaces) {
           const pkg = packages.find(pkg => pkg.name === packageName);
           if (pkg) {
-            const stdout = scanText(path, previous?.records, next.records);
-            for (const input of [...cargoInputPaths(stdout, dirname(pkg.manifest_path)), ...rustBindingInputs(stdout)]) add(input, true);
+            const record = scanRecord(path, previous?.records, next.records);
+            const manifestDir = dirname(pkg.manifest_path);
+            let inputs = record.parsed?.get(manifestDir);
+            if (!inputs) {
+              inputs = [...cargoInputPaths(record.text, manifestDir), ...rustBindingInputs(record.text)];
+              (record.parsed ??= new Map()).set(manifestDir, inputs);
+            }
+            for (const input of inputs) add(input, true);
           }
         }
       } else if (kind === 'kept') {
-        const kept = JSON.parse(scanText(path, previous?.records, next.records));
+        const record = scanRecord(path, previous?.records, next.records);
+        const kept = record.parsed ??= JSON.parse(record.text);
         if (kept.entry && existsSync(resolve(kept.entry, 'inputs.json'))) {
-          const record = JSON.parse(readFileSync(resolve(kept.entry, 'inputs.json'), 'utf8'));
-          for (const [input] of record.files) add(resolve(SDK_ROOT, input), true);
+          const inputRecord = scanRecord(resolve(kept.entry, 'inputs.json'), previous?.records, next.records);
+          const inputs = inputRecord.parsed ??= JSON.parse(inputRecord.text);
+          for (const [input] of inputs.files) add(resolve(SDK_ROOT, input), true);
         }
       }
     }
@@ -307,7 +343,7 @@ export function partitionWebRoots(roots) {
 /** A receipt's `sources` (serve.mjs `appSources`): the app's files as the build ends, or null when one came or went
  * while it built (`atStart`), so that `serve` builds it again. */
 function sourcesBuilt(app, dist, atStart) {
-  const now = appSources(app.dir, dist).digest;
+  const now = appSources(app.dir, dist, { stat: false }).digest;
   return now === atStart ? now : null;
 }
 
@@ -352,8 +388,10 @@ export async function buildPackageViews(appDir, placed, provided, stage, product
     }
     const runtime = resolve(SDK_ROOT, 'host/web/wasm/package-views.js');
     const entry = resolve(gen, 'views.js');
+    // Web-served files under `assets/`, every name not dot-prefixed, for `context.asset` (LLP 1067.001 D5).
+    const assets = assetNames(stage, ['assets'], name => !name.startsWith('.')).map(name => name.slice('assets/'.length));
     writeFileSync(entry, `import { packageHost } from ${JSON.stringify(runtime)};
-globalThis.exact.wasmViewHost = (session, options) => packageHost(${JSON.stringify(views)}, {${loaders.join(',')}}, session, options, ${!production});
+globalThis.exact.wasmViewHost = (session, options) => packageHost(${JSON.stringify(views)}, {${loaders.join(',')}}, session, options, ${!production}, ${JSON.stringify(assets)});
 `);
     const { rolldown } = await import('rolldown');
     const { bundleOptions } = await import('../../js/bake/src/typescript.mjs');
@@ -383,6 +421,7 @@ globalThis.exact.wasmViewHost = (session, options) => packageHost(${JSON.stringi
 
 async function main() {
 guardFlags('web-build', process.argv.slice(2));
+sourceDateEpoch(process.env);
 const target = ['--js', '--wasm'].find((flag) => process.argv.includes(flag));
 // `--bake` (internal, delivery's): the web crate's bake without its wasm —
 // `cargo check` runs the build script (the baked plan, its receipt, a
@@ -392,26 +431,37 @@ const target = ['--js', '--wasm'].find((flag) => process.argv.includes(flag));
 const bakeOnly = process.argv.includes('--bake');
 const checkOnly = process.argv.includes('--check');
 const sizes = process.argv.includes('--sizes');
+const json = process.argv.includes('--json');
 const callerCwd = process.cwd(), args = process.argv.slice(2);
 const explicitOut = webPathArgument(args, callerCwd, '--out');
 if (explicitOut) process.argv.splice(2 + args.indexOf('--out'), 2);
-process.argv = process.argv.filter((a) => !['--js', '--wasm', '--bake', '--check', '--sizes'].includes(a));
+process.argv = process.argv.filter((a) => !['--js', '--wasm', '--bake', '--check', '--sizes', '--json'].includes(a));
 // `--render <rust|js|none>`: the JS target's pages at build (host/web-js/build.mjs).
-const renderFlag = process.argv.indexOf('--render');
-const render = renderFlag < 0 ? [] : process.argv.splice(renderFlag, 2);
+let render = [];
+for (let i; (i = process.argv.indexOf('--render')) >= 0;) render = process.argv.splice(i, 2);
 // `--out <dir>`: the JS target's build written there, a site to host (LLP 1153 D3), in place of target/web-dist.
 const outDir = explicitOut?.arg;
 const envOut = process.env.EXACT_WEB_DIST;
 const outOption = explicitOut ?? (envOut ? webBuildPath(callerCwd, envOut) : null);
 if (!explicitOut && outOption && !checkOnly) requireWebOutput(outOption);
-const app = resolveApp(process.argv[2]);
+const selector = process.argv.slice(2).find((a) => !a.startsWith('-'));
+// Resolve without taking the app output lock or refreshing dependencies so an unowned destination fails first.
+const inspected = resolveApp(selector, { useOutput: false });
+const outRoot = explicitOut && outPath(explicitOut, inspected);
+const dist = outRoot ?? (outOption ? resolveOutputParent(outOption.path) : webDist(inspected));
+const output = { arg: outOption?.arg ?? dist, path: dist };
+if (!explicitOut && !checkOnly) {
+  if (!outOption || dist !== outOption.path) requireWebOutput(output);
+  const foreign = foreignBeside(dist);
+  if (foreign) { console.error(foreign); process.exit(2); }
+}
+const app = resolveApp(selector);
 if ((app.manifest.host?.web?.base ?? '/') !== '/' && (target === '--wasm' || bakeOnly || app.manifest.game)) {
   throw new Error('host.web.base: the wasm target and native update store require /; build a standalone JS site');
 }
-const outRoot = explicitOut && outPath(explicitOut);
-const dist = outRoot ?? (outOption ? resolveOutputParent(outOption.path) : webDist(app));
-const output = { arg: outOption?.arg ?? dist, path: dist };
-if (!explicitOut && !checkOnly && (!outOption || dist !== outOption.path)) requireWebOutput(output);
+if (app.manifest.host?.web?.authCallback !== undefined && (target === '--wasm' || app.manifest.game)) {
+  throw new Error('host.web.authCallback: the wasm target returns to /.exact/auth/callback; remove the key or build the JS target');
+}
 const checkOutput = () => {
   const refusal = webOutputRefusal(output);
   if (refusal) throw new Error(refusal);
@@ -419,11 +469,11 @@ const checkOutput = () => {
 const publish = stage => replaceBuild(stage, dist, checkOutput);
 /** Resolve ancestor links in an explicit site destination and return its physical path.
  * Within the app, `dist` and `target` stay out of source scans. */
-function outPath({ arg, path: at }) {
+function outPath({ arg, path: at }, targetApp) {
   const path = resolveOutputParent(at);
   const target = existsSync(path) ? realpathSync.native(path) : path;
   const refuse = (why) => { console.error(`web-build: --out ${arg}: ${why}`); process.exit(2); };
-  const appDir = realpathSync(app.dir), checkout = realpathSync(fileURLToPath(new URL('../..', import.meta.url)));
+  const appDir = realpathSync(targetApp.dir), checkout = realpathSync(fileURLToPath(new URL('../..', import.meta.url)));
   for (const [dir, what] of [[appDir, 'the app'], [checkout, 'this exact2 checkout']]) if (within(target, dir)) refuse(`it is or holds ${what} (${dir}), which the build would replace`);
   const first = within(appDir, target) ? relative(appDir, target).split(sep)[0] : null;
   if (first !== null && !['dist', 'target'].includes(first)) refuse('inside the app, the build goes in dist (or under dist/ or target/), which no source scan of the app reads');
@@ -472,12 +522,10 @@ if (target !== '--wasm' && !game && !bakeOnly) {
   // What this build reads, and when, as it starts: the next check (webChanges) compares every input
   // changed since then, so a source changed or gone while it compiles, or a build published over it
   // meanwhile, is a change, never taken as built. A site to host is no drive's, and its marker names no source.
-  const inputsAt = Date.now(), inputs = outDir ? null : webInputDigests(app, true, inputRoots), sources = appSources(app.dir, dist).digest;
-  // A hosted release's storage uses the ID in its receipt. The crate name can differ from the app selector.
-  const release = outDir
-    ? { flags: ['--production', '--resolved-app-id', app.id], env: { EXACT_UPDATE_TRUST: 'production' } }
-    : { flags: [], env: {} };
-  const js = spawnSync(process.execPath, [fileURLToPath(new URL('../web-js/build.mjs', import.meta.url)), app.name, '--out', stage, ...render, ...release.flags, ...(sizes ? ['--sizes'] : [])], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 64 << 20, env: { ...process.env, EXACT_APP_DIR: app.dir, EXACT_WEB_DIST:dist, ...release.env } });
+  const inputsAt = Date.now(), inputs = outDir ? null : webInputDigests(app, true, inputRoots), sources = appSources(app.dir, dist, { stat: false }).digest;
+  // Storage uses the ID in the receipt. The crate name can differ from the app selector.
+  const release = outDir ? { flags: ['--production'], env: { EXACT_UPDATE_TRUST: 'production' } } : { flags: [], env: {} };
+  const js = spawnSync(process.execPath, [fileURLToPath(new URL('../web-js/build.mjs', import.meta.url)), app.name, '--out', stage, '--resolved-app-id', app.id, ...render, ...release.flags, ...(sizes ? ['--sizes'] : [])], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 64 << 20, env: { ...process.env, EXACT_APP_DIR: app.dir, EXACT_WEB_DIST:dist, ...release.env } });
   // What it says names the output, not the stage.
   const said = (text) => (text ?? '').replaceAll(stage, dist);
   js.stderr = said(js.stderr);
@@ -522,7 +570,7 @@ if (target !== '--wasm' && !game && !bakeOnly) {
     stage = null;
     if (outDir) console.log(hostingNotes(dist, existsSync(resolve(app.dir, 'exact.mjs')) ? 'bun exact.mjs serve' : 'bun host/web/serve.mjs').join('\n'));
     // A release is `--out`'s alone: without it the JS target builds for development, whatever EXACT_UPDATE_TRUST says.
-    if (process.argv.includes('--json')) reportBuilt({ path: dist, target: 'web', trust: outDir ? 'production' : 'development' });
+    if (json) reportBuilt({ path: dist, target: 'web', trust: outDir ? 'production' : 'development' });
     process.exit(0);
   }
   // Its warnings as a success says them: the colours in one line unless a drive reads each (`EXACT_WARNINGS_WHOLE`).
@@ -540,8 +588,12 @@ const previous = `${dist}.previous`;
 // A hard stop can land after dist moved aside but before the completed stage
 // took its place. Restore the prior complete build before doing slow work;
 // serve.mjs/dev.mjs also fall back to it during the live rename window.
-if (!existsSync(dist) && existsSync(previous)) renameSync(previous, dist);
-else if (existsSync(dist) && existsSync(previous)) rmSync(previous, { recursive: true, force: true });
+if (lstatSync(previous, { throwIfNoEntry: false })) {
+  const foreign = foreignBeside(dist);
+  if (foreign) { console.error(foreign); process.exit(2); }
+  if (!existsSync(dist)) renameSync(previous, dist);
+  else rmSync(previous, { recursive: true, force: true });
+}
 const buildEnv = developmentBuildEnv();
 mkdirSync(resolve(app.target, 'web-bakes'), { recursive: true });
 const packaging = mkdtempSync(resolve(app.target, 'web-bakes/build-'));
@@ -646,6 +698,8 @@ copyShaders(app, resolve(stage, 'shaders'));
 // The neutral sheet follows the browser resets (LLP 1115.000 D4 part B; look.mjs).
 writeFileSync(resolve(stage, 'index.html'), withInterfaceStyle(withLook(readFileSync(resolve(root, 'host/web/index.html'), 'utf8')), interfaceStyle(app.manifest)));
 const production = buildEnv.EXACT_UPDATE_TRUST === 'production';
+const releaseState = production ? releaseStatePrefix(app.id) : null;
+const releaseAuthReturn = production ? releaseAuthReturnKey(app.id) : null;
 const webModules = app.modulesFor('web');
 const provided = webModules.web ? factoryTags(await import(webModules.web)) : [];
 const hostDir = resolve(stage, '.host');
@@ -659,6 +713,7 @@ function copyHostFiles(group, only) {
     if (name === 'native-glue.js' && !packageViews) code = writeFalse(code, name, ['PACKAGE_LIFETIME']);
     // The manifest's origin, against which the document glue makes a head's URLs absolute as a render does.
     if (name === 'document-glue.js' && app.origin) code = code.replace('const ORIGIN = null;', () => `const ORIGIN = ${JSON.stringify(app.origin)};`);
+    if (name === 'auth-glue.js' && releaseAuthReturn) code = code.replace('const RELEASE_AUTH_RETURN = null;', () => `const RELEASE_AUTH_RETURN = ${JSON.stringify(releaseAuthReturn)};`);
     // Production ships executable code, without source comments and long
     // local names. Keep exports and property names intact across modules.
     const module = !['module-prelude.js', 'module-binary.js', 'audio-session.js'].includes(name);
@@ -694,7 +749,7 @@ if (planBytes.length < 36 || planBytes.subarray(0, 4).toString() !== 'EXPL') thr
 const packageViews = !bakeOnly && Object.keys(buildReceipt.graph.extensions).length
   ? await buildPackageViews(app.dir, planViewTable(planBytes), provided, stage, production) : null;
 if (!bakeOnly) {
-  await buildHostGlue(root, { production, packageViews: packageViews?.owners, out: hostDir });
+  await buildHostGlue(root, { production, packageViews: packageViews?.owners, out: hostDir, releaseState });
   copyHostFiles('base');
 }
 if (!bakeOnly && !production) copyHostFiles('development');
@@ -742,7 +797,7 @@ if (!bakeOnly) {
   if (typeof exports.exact_compat !== 'function') throw new Error('the web wasm exposes no baked receipt');
   const compatLen = exports.exact_compat();
   const embeddedCompat = Buffer.from(new Uint8Array(exports.memory.buffer, exports.exact_out(), compatLen)).toString('utf8');
-  if (JSON.stringify(JSON.parse(embeddedCompat)) !== JSON.stringify(bakedReceipt)) throw new Error('the emitted receipt differs from the wasm receipt');
+  if (stringifyExactJson(parseJson(embeddedCompat)) !== stringifyExactJson(bakedReceipt)) throw new Error('the emitted receipt differs from the wasm receipt');
 }
 // Storage is an app capability, including apps whose only logic is Rust.
 if (pairedModule || /^\s*(?:fs\.|sqlite\.)/m.test(bakedReceipt.inputs.grantCeiling ?? '')) {
@@ -763,7 +818,7 @@ if (rustPackage(app) && rustPolicy(app.manifest, 'web', buildEnv.EXACT_UPDATE_TR
   pairedRust = rustCards(files);
   copyHostFiles('rust');
 }
-writeFileSync(resolve(stage, 'bake.json'), JSON.stringify(buildReceipt) + '\n');
+writeFileSync(resolve(stage, 'bake.json'), stringifyExactJson(buildReceipt) + '\n');
 const sealed = sealEnvelope({ ...webEnvelope(app, planBytes, copiedAssets), ...(pairedModule ? { module: pairedModule } : {}), ...(pairedRust ? { rust: pairedRust } : {}) });
 if (sealed.index) writeFileSync(resolve(stage, 'assets.json'), sealed.index);
 writeFileSync(resolve(stage, 'exact.json'), sealed.bytes);
@@ -777,10 +832,11 @@ const webManifest = webAppManifest(app.manifest, app.displayName, manifestNotes,
 for (const note of manifestNotes) console.log(note);
 writeFileSync(resolve(stage, 'manifest.json'), JSON.stringify(webManifest, null, 2) + '\n');
 const [sourceRevision, sourceChanges] = await sourceProvenance(app.dir);
+const buildEpoch = sourceDateEpoch(buildEnv);
 writeInstallPages(stage, app.manifest, { id: buildReceipt.binary.sha256,
   source: sourceRevision,
   dirty: sourceChanges === null ? null : !!sourceChanges,
-  builtAt: buildEnv.EXACT_UPDATE_TRUST === 'production' ? null : new Date().toISOString(),
+  builtAt: buildEnv.EXACT_UPDATE_TRUST === 'production' ? null : (buildEpoch ?? new Date()).toISOString(),
   mode: buildEnv.EXACT_UPDATE_TRUST === 'production' ? 'Release build' : 'Development build', reach: bakedReceipt.reach?.rows ?? [] });
 const escapeHtml = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
 // The shell's <style> ships without its comments and indentation: they are
@@ -811,7 +867,7 @@ const pageNative = webModules.web, splash = launchSplash(app.manifest, app.dir, 
 writeFileSync(resolve(stage, 'index.html'), readFileSync(resolve(stage, 'index.html'), 'utf8')
   .replace(/<style>([\s\S]*?)<\/style>/, (_, css) => `${splash.preloads}<style>${minifyCss(css)}${launchBackground(app.manifest)}${splash.css}</style>`)
   .replace('<html lang="en">', `<html lang="${escapeHtml(webManifest.lang)}">`)
-  .replace('<title>Exact</title>', `${schemeHead(!bakeOnly && exports.exact_chooses_scheme() ? "exact.state.#scheme" : null, { development: !production, wasm: true })}<title>${escapeHtml(webManifest.name)}</title>`)
+  .replace('<title>Exact</title>', `${schemeHead(!bakeOnly && exports.exact_chooses_scheme() ? (releaseState ?? 'exact.state.') + '#scheme' : null, { development: !production, wasm: true })}${releaseState ? `<meta name="exact-state" content="${escapeHtml(releaseState)}">\n` : ''}<title>${escapeHtml(webManifest.name)}</title>`)
   // The manifest's favicons and Apple touch icon, else the shell's default favicon (LLP 1163 D7).
   .replace(/<link rel="icon"[^>]*>/, (link) => webIconLinks(app.manifest, app.dir, link))
   // `app.json`'s `audio_session` (LLP 1096 D7), applied by a separate page entry before the runtime, and
@@ -855,11 +911,11 @@ const renderBin = crate.replace(/-web$/, '-render');
 const renderAt = webRendererHost(app.dir, renderBin);
 // Pay for what you use: an app that renders nothing at build builds and runs
 // no render entry (the wasm says which locations it renders, from its plan).
-// `--bake` has no wasm to ask: the entry, where there is one, renders what the plan declares.
+// `--bake` builds a target-neutral snapshot (no wasm, no browser HTML documents).
 const locationsLen = typeof exports.exact_build_locations === 'function' ? exports.exact_build_locations() : null;
-const buildLocations = bakeOnly ? (renderAt ? ['the plan\'s'] : []) : locationsLen === null ? [] : JSON.parse(Buffer.from(new Uint8Array(exports.memory.buffer, exports.exact_out(), locationsLen)).toString('utf8'));
+const buildLocations = bakeOnly || locationsLen === null ? [] : JSON.parse(Buffer.from(new Uint8Array(exports.memory.buffer, exports.exact_out(), locationsLen)).toString('utf8'));
 if (buildLocations.error) throw new Error(`the plan's render=build routes: ${buildLocations.error}`);
-let documentNote = buildLocations.length ? `${buildLocations.length} declared, but no ${renderBin} entry in ${app.crate('linux')} or ${crate}` : 'none declared';
+let documentNote = bakeOnly ? 'none (--bake)' : buildLocations.length ? `${buildLocations.length} declared, but no ${renderBin} entry in ${app.crate('linux')} or ${crate}` : 'none declared';
 if (buildLocations.length && renderAt) {
   const renderCrate = renderAt === 'web' ? crate : app.crate('linux');
   // A build-time tool, never shipped: it renders the plan it is handed, so
@@ -867,8 +923,9 @@ if (buildLocations.length && renderAt) {
   // demand a publisher receipt for an updater nothing publishes).
   // With what its bake watches named (`bakeWatchEnv`), as every baking build: unset, the dev loop's every rebuild
   // reran its build script and relinked it.
-  const renderEnv = { ...buildEnv, ...bakeWatchEnv(app), CARGO_TARGET_DIR: app.target, EXACT_UPDATE_TRUST: 'development' };
+  const renderEnv = { ...buildEnv, ...bakeWatchEnv(app), CARGO_TARGET_DIR: app.target, EXACT_UPDATE_TRUST: 'development', EXACT_WEB_RENDER_TOOL: '1' };
   delete renderEnv.EXACT_BAKE_OUTPUT;
+  delete renderEnv.EXACT_BAKE_SNAPSHOT;
   const rendered = spawnSync('cargo', ['run', '-q', '-p', renderCrate, '--bin', renderBin, '--', '--plan', planOut,
     '--name', webManifest.name, ...(app.origin ? ['--origin', app.origin] : []), '--shell', resolve(stage, 'index.html'), '--build'],
   { cwd: app.dir, env: renderEnv, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
@@ -902,7 +959,8 @@ let authNote = '';
 if (authReach.sessions) {
   mkdirSync(resolve(stage, '.exact/auth'), { recursive: true });
   copyFileSync(resolve(root, 'host/web/auth-callback.html'), resolve(stage, '.exact/auth/callback'));
-  const callback = readFileSync(resolve(root, 'host/web/auth-callback.js'), 'utf8');
+  let callback = readFileSync(resolve(root, 'host/web/auth-callback.js'), 'utf8');
+  if (releaseAuthReturn) callback = callback.replace('const RELEASE_AUTH_RETURN = null;', () => `const RELEASE_AUTH_RETURN = ${JSON.stringify(releaseAuthReturn)};`);
   writeFileSync(resolve(stage, '.exact/auth/callback.js'), production ? gateAgent(callback, 'auth-callback.js', { sourceType: 'script' }) : callback);
   const docs = authClientMetadata(app, authReach.callbacks ?? []);
   for (const [name, doc] of Object.entries(docs)) writeFileSync(resolve(stage, `.exact/auth/${name}.json`), JSON.stringify(doc, null, 2) + '\n');
@@ -961,12 +1019,12 @@ writeFileSync(resolve(stage, '.exact-build.json'), JSON.stringify({
 // In place in one step where the system has one (serve.mjs `replaceBuild`).
 publishWarmGame(app, stage, dist, warmInputs, buildReceipt, {...buildEnv, EXACT_GAME_PROOF_PROFILE:proofProfile}, publish);
 stage = null;
-if (bakeOnly && process.argv.includes('--json')) reportBuilt({ path: dist, target: 'web', trust: buildEnv.EXACT_UPDATE_TRUST });
+if (bakeOnly && json) reportBuilt({ path: dist, target: 'web', trust: buildEnv.EXACT_UPDATE_TRUST });
 if (bakeOnly) { console.log(`${relative(process.cwd(), dist) || "."}: the bake (no wasm): app.plan ${kib(planBytes.length)}, ${sealed.report}, index.html; documents: ${documentNote}${authNote}; modules: ${moduleNote}`); process.exit(0); }
 const textFlowWasm = readFileSync(resolve(dist, 'textflow.wasm'));
 const markdownEditor = readFileSync(resolve(dist, 'markup-editor.wasm'));
 console.log(`${relative(process.cwd(), dist) || "."}: app.wasm ${kib(wasm.length)} (${kib(gzipSync(wasm, { level: 9 }).length)} gzip; ${optNote}), index.html, glue.js, app.plan ${kib(planBytes.length)}, ${sealed.report}; documents: ${documentNote}${authNote}; GPU: ${gpuNote}; modules: ${moduleNote}; markup-editor.wasm ${kib(markdownEditor.length)} (${kib(gzipSync(markdownEditor, { level: 9 }).length)} gzip), on demand; textflow.wasm ${kib(textFlowWasm.length)} (${kib(gzipSync(textFlowWasm, { level: 9 }).length)} gzip), on demand`);
-if (process.argv.includes('--json')) reportBuilt({ path: dist, target: 'web', trust: buildEnv.EXACT_UPDATE_TRUST });
+if (json) reportBuilt({ path: dist, target: 'web', trust: buildEnv.EXACT_UPDATE_TRUST });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();

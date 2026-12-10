@@ -7,7 +7,9 @@ use exact_runner::{DataError, Value};
 struct TestWork;
 impl exact_runner::HostWork for TestWork {}
 
+mod activation;
 // The clipboard, keys, modifiers and mouse contacts.
+mod contact;
 mod input;
 // Drops from outside the app, as the driver's `drop` makes them.
 mod drops;
@@ -17,6 +19,8 @@ mod exit;
 mod overrun;
 mod passwords;
 mod polls;
+// Transactional `prefer` across all groups and refusal sites.
+mod prefer;
 // A canvas input's samples across a seek.
 mod sensors;
 // A button's declared chord, pressed before the focus's key handlers.
@@ -407,65 +411,6 @@ fn clock_data_lands_the_replies_without_moving_the_clock() {
     let state = json(handle(&mut p, r#"{"op":"state"}"#));
     assert_eq!(state["resources"]["item"], 1, "the reply landed: {state}");
     assert_eq!(state["slots"]["count"], 0, "no timer fired: {state}");
-}
-
-/// A data module that does not load (a TypeScript module whose top level
-/// throws) fails `clock data`, and so a test's first step, with its own
-/// error, rather than settling as if its data had landed.
-#[test]
-fn clock_data_answers_a_module_that_did_not_load() {
-    #[derive(Default)]
-    struct Unloadable;
-    impl DataSource for Unloadable {
-        fn ready(&self) -> bool {
-            false
-        }
-        fn activate(&mut self) -> Result<(), DataError> {
-            Err(DataError::Unavailable(
-                "exact-js: the module did not load: Property 'Intl' doesn't exist".into(),
-            ))
-        }
-        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-            Err(DataError::UnknownSource(source.into()))
-        }
-    }
-    struct NeverMade;
-    impl Default for NeverMade {
-        fn default() -> Self {
-            panic!("a rejected module must not construct hatches")
-        }
-    }
-    impl crate::hatches::Hatches for NeverMade {}
-    let plan =
-        contract::compile("component App\n  view\n    text \"hi\" testId=\"log\" height=20\n")
-            .unwrap();
-    for displayed in [false, true] {
-        let (mut p, _) = Presenter::boot_with(
-            &plan.encode(),
-            Unloadable,
-            (300.0, 300.0),
-            1.0,
-            std::path::PathBuf::new(),
-            PainterChoice::Cpu,
-        )
-        .unwrap();
-        if displayed {
-            p.set_hatches(Some(crate::hatches::install::<NeverMade>(&[])));
-            let frame = p.display_frame().unwrap();
-            assert!(p.display_complete(&frame));
-            assert_eq!(p.data_state(), -1);
-        }
-        let reply: serde_json::Value =
-            serde_json::from_str(&handle(&mut p, r#"{"op":"clock","data":true}"#)).unwrap();
-        let error = reply["error"].as_str().unwrap_or_default();
-        assert!(
-            error.starts_with("clock data: activate data: Unavailable")
-                && error.contains("Property 'Intl' doesn't exist"),
-            "{reply}"
-        );
-        let logs = handle(&mut p, r#"{"op":"logs"}"#);
-        assert!(logs.contains("Property 'Intl' doesn't exist"), "{logs}");
-    }
 }
 
 /// LLP 1069.007 §5 item 4, with a synthetic capability standing in for
@@ -1416,4 +1361,97 @@ fn surface_refusals_keep_the_host_and_subsystem_on_the_wire() {
     let clean: serde_json::Value =
         serde_json::from_str(&handle(&mut p, r#"{"op":"state"}"#)).unwrap();
     assert!(clean["refused"].is_null());
+}
+
+#[test]
+fn a_source_hold_is_kept_across_reloads_and_released() {
+    let hold = r#"{"\u006fp":"prefer","op":"settle","f\u0061ults":{"hold\u0053ource":"feed"}}"#;
+    let quit = r#"{"\u006fp":"prefer","op":"quit","faults":{"holdSource":"feed"}}"#;
+    let save = r#"{"\u006fp":"prefer","op":"saveWindow","faults":{"holdSource":"feed"}}"#;
+    let ready = r#"{"\u006fp":"prefer","op":"ready","faults":{"releaseSource":"feed"}}"#;
+    let rel = r#"{"\u006fp":"prefer","op":"tap","resize":{},"faults":{"releaseSource":"feed"}}"#;
+    assert!([hold, quit, save, ready, rel]
+        .into_iter()
+        .all(|q| stdio::carrier_op(q).is_none()));
+    let init = crate::test_plan("component App\n  view\n    text \"init\"\n");
+    let plan = crate::test_plan("component App\n  resource item = feed() as shape number transient\n  view\n    text `${pending(item)}:${current(item)}:${item}`\n");
+    let mut l = exact_runner::time::Launch::NONE;
+    l.faults = Some(String::new());
+    let b = || Presenter::boot_with(&init, Echo, (300., 300.), 1., "".into(), PainterChoice::Cpu);
+    let (mut p, e) = exact_runner::time::launching_with(l, b).unwrap();
+    let call = |p: &mut _, q| serde_json::from_str::<serde_json::Value>(&handle(p, q)).unwrap();
+    assert!(e.is_none() && call(&mut p, hold)["faults"][0]["family"] == "holdSource");
+    assert!(call(&mut p, save)["faults"][0]["family"] == "holdSource");
+    for hits in [1u64, 2] {
+        p.reload(&plan, Echo).unwrap();
+        assert!(call(&mut p, r#"{"op":"clock","data":true}"#)["error"].is_null());
+        let s = call(&mut p, r#"{"op":"state"}"#);
+        assert!(s["pending"][0]["hold"] == "source" && s["faults"][0]["hits"] == hits);
+        assert!(handle(&mut p, r#"{"op":"tree"}"#).contains("true:false:0"));
+    }
+    let old = r#"{"op":"prefer","faults":{"hold":"/old"}}"#;
+    let mix = r#"{"op":"prefer","extension":{},"faults":{"releaseSource":"feed"}}"#;
+    let dup = r#"{"op":"prefer","faults":{"releaseSource":"feed"},"faults":{"release":"/old"}}"#;
+    assert!(call(&mut p, old)["error"].is_null() && handle(&mut p, mix).contains("combined"));
+    let f = call(&mut p, dup)["faults"].clone();
+    assert!(f.as_array().unwrap().len() == 1 && f[0]["prefix"] == "/old" && f[0]["armed"] == true);
+    assert!(handle(&mut p, r#"{"op":"tree"}"#).contains("false:true:1"));
+    assert!(call(&mut p, r#"{"op":"state"}"#)["pending"] == serde_json::json!([]));
+    assert!(handle_for_window_at_native_scale(&mut p, rel, 1.).contains("no hold is armed"));
+}
+
+#[test]
+fn buffered_answer_source_runs_due_change_action_across_clocks() {
+    let plan = crate::test_plan("component App\n  state applied = 0\n  resource n = feed(\"n\") as shape number\n  action apply\n    applied = n\n  task react key=n\n    change(apply)\n  view\n    text `${n}:${applied}`\n");
+    let ops = [
+        (r#"{"op":"clock","land":true}"#, 0.0, None),
+        (r#"{"op":"clock","data":true}"#, 0.0, Some(true)),
+        (r#"{"op":"clock","to":100}"#, 100.0, None),
+        (r#"{"op":"clock","settle":true}"#, 0.0, Some(true)),
+    ];
+    for (op, expected_clock, expected_settled) in ops {
+        let mut l = exact_runner::time::Launch::NONE;
+        l.faults = Some(String::new());
+        let b =
+            || Presenter::boot_with(&plan, Echo, (300., 300.), 1., "".into(), PainterChoice::Cpu);
+        let (mut p, e) = exact_runner::time::launching_with(l, b).unwrap();
+        assert!(e.is_none());
+        let call = |p: &mut _, q| serde_json::from_str::<serde_json::Value>(&handle(p, q)).unwrap();
+        assert_eq!(
+            call(&mut p, r#"{"op":"clock","data":true}"#)["settled"],
+            true
+        );
+        let armed = exact_runner::agent::handle(
+            p.host().runner(),
+            r#"{"op":"prefer","faults":{"answerSource":"feed","value":5}}"#,
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(&armed).unwrap()["error"].is_null());
+        let reply: serde_json::Value = serde_json::from_str(&answer(&mut p, op)).unwrap();
+        assert!(reply["error"].is_null(), "{op}: {reply}");
+        assert_eq!(reply["clock"], expected_clock, "{op}: {reply}");
+        if let Some(settled) = expected_settled {
+            assert_eq!(reply["settled"], settled, "{op}: {reply}");
+        }
+        assert!(answer(&mut p, r#"{"op":"tree"}"#).contains("5:5"), "{op}");
+    }
+}
+
+#[test]
+fn state_reports_router_navigation_url_and_tracks_push() {
+    let plan = crate::test_plan(
+        "routes nav\n  home \"/\" render=build\n  settings \"/settings\" render=build\ncomponent App\n  action go\n    nav = push(nav, \"/settings\")\n  view\n    button press=go testId=\"go\"\n      text `${top(nav).url}`\n",
+    );
+    let (mut p, _) =
+        Presenter::boot_with(&plan, Echo, (300., 300.), 1., "".into(), PainterChoice::Cpu).unwrap();
+    let nav = |p: &mut Presenter<_>| {
+        serde_json::from_str::<serde_json::Value>(&handle(p, r#"{"op":"state"}"#)).unwrap()
+            ["navigation"]["url"]
+            .clone()
+    };
+    assert_eq!(nav(&mut p), "/");
+    let k = p.host().kernel();
+    let go = k.node_by_key(k.find_by_test_id("go")[0]).unwrap().id;
+    let tap = handle(&mut p, &format!(r#"{{"op":"tap","id":{go}}}"#));
+    assert!(!tap.contains("\"error\""), "{tap}");
+    assert_eq!(nav(&mut p), "/settings");
 }

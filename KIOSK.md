@@ -34,13 +34,12 @@ Existing app manifests can keep their `scanout` feature.
 Use `EXACT_ROTATE=0|90|180|270` to orient the picture and absolute input.
 Older launchers can still select 90 degrees with `KIOSK_PORTRAIT=1`. GLES comparisons use `WGPU_BACKEND=gl` in a build
 that enables wgpu's GLES backend; the direct display path is Vulkan-only.
-Ink follows upstream `3bc74bf31`, including its fixed material programs,
-flat-fill path, exterior scissor strips and closed-form integration for
-eligible outer shadows. Shadows outside the closed-form domain use the
-standard 8-tap shader. Neither path allocates a shadow cache texture.
-The fork's separate `fs_fast_shadow` pipeline has been removed. The renderer
-also includes upstream's later binding and glyph cache work in `93e92007e`;
-measurements of the earlier shadow-only change do not cover this whole update.
+Ink follows upstream `d5158c3f9`, including the larger four-strip outer-shadow
+cutout and far-clip shortcut in `dbc556632`. This replaces the fork's eight-strip
+shadow optimization. The painted host also takes upstream's reduced per-picture
+arrival, polling, mipmap and accessibility work in `dc2502416`.
+Shadows outside the closed-form domain retain the standard 8-tap shader.
+Neither path allocates a shadow cache texture.
 The direct Vulkan host rotates on the GPU. With three swapchain images it can
 submit one frame while the previous frame awaits presentation. Hit testing
 and animation starts follow the completed presentation. On November 28, the
@@ -63,8 +62,9 @@ Ink reuses full-size photo textures by default. Each painter keeps up to 64
 idle textures within an 8 MiB budget including mip levels. Memory trimming
 releases idle entries.
 
-Camera capture runs while an image using `kiosk-camera:preview` is visible
-and not `display: none`.
+Camera capture runs while an image using `kiosk-camera:preview` is on screen
+and image decoding is enabled. Metadata-only preparation does not start capture
+or wait for a camera frame.
 The probe reads tightly packed 640×480 YUV420 at 30fps, converts it to RGBA,
 then rotates it clockwise into a 480×640 preview. It is a fixed Pi capture
 path, not a Linux implementation of the cross-platform camera package.
@@ -75,18 +75,13 @@ Subscriptions do not start capture or change preview ownership.
 
 ## Limits to retain during integration
 
-- Cursor hiding currently classifies BTN_TOUCH devices together, including
-  pen tablets. Touchpads use upstream relative motion handling. A mouse cursor
-  appears after its first motion.
-  The shell does not yet forward the device's pointer kind to the presenter.
+- Device identity, pointer kind and coordinate validation follow upstream's
+  Linux pointer dispatcher. Touch input keeps the cursor hidden.
 - Touch scrolling uses immediate scroll updates rather than the reader's
   drag lifecycle; scroll-drag events, reader completion and pull-to-refresh
   are not wired.
   It is single-finger and vertical. It is not a general gesture
   recognizer for every Linux input device or nested scroll hierarchy.
-- During signed update activation, image metadata preparation can time out if
-  the candidate's initial view mounts the live camera. The camera source never
-  acquires the packaged-image metadata that this check waits for.
 - The Linux DRM host does not signal memory pressure, window hiding or focus
   loss. Idle textures stay within the budget. The next frame retires entries
   whose decoded picture has been released.

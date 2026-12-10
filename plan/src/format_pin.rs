@@ -59,10 +59,52 @@ use crate::FORMAT_DIGEST;
 /// (LLP 1039 D11, expo/exact#3279): every plan-reading host rebuilds for it.
 /// Manifest document language (header `lang`; LLP 1069.000 D2, LLP 1115.000
 /// D4.6, expo/exact#2794): every plan-reading host rebuilds for it.
+/// The `fns` table (rows emitted on first call in callee-first lowering order)
+/// and `CallFn` opcode (LLP 1005 §1, expo/exact#1110): every plan-reading host
+/// rebuilds for them.
+/// The `cbrt` and `atan2` roster entries (`Math.cbrt`, `Math.atan2`; LLP
+/// 1017.003 §Refused, expo/exact#2786): every plan-reading host rebuilds for them.
+/// Computed currency codes and fraction digit counts for `formatNumber` and
+/// `toFixed` (LLP 1054.000.003 D7/D9, expo/exact#2786): values outside the 24
+/// codes or whole numbers 0..=100 print `""` instead of trapping; every
+/// plan-reading host rebuilds for it.
+/// `mutations.then_reply` (LLP 1016.001 D2, expo/exact#3336) marks a handler
+/// that receives the admitted reply. Every plan-reading host rebuilds for it.
+/// `EventKind::Compositionstart` and `EventKind::Compositionend` bracket an
+/// input method's composition session on a plain text field (LLP 1005,
+/// expo/exact#2787): every plan-reading host rebuilds for them.
+/// Computed `after` delays (`timers.computed_delay`, `timers.delay`; LLP
+/// 1092 D8/D9, expo/exact#3336) evaluate a gated or keyed one-shot task's
+/// delay on arming commits: every plan-reading host rebuilds for them.
+/// The `foldAccents` roster entry (LLP 1017.003 §Refused, expo/exact#2786):
+/// fixed NFD minus General_Category Mn accent fold with Hangul syllables kept;
+/// every plan-reading host rebuilds for it.
+/// `DragEvent.files` and `ClipboardEvent.files` deliver `Picked[]` instead of
+/// `string[]` (LLP 1094.001 D1, LLP 1069.010, expo/exact#2790): every
+/// plan-reading host rebuilds for them.
+/// An `image`'s `load` hands its action an `ImageLoadEvent` (`handlers`; LLP
+/// 1011 §2, expo/exact#2790), with which a runner before it calls the action
+/// one argument short: every plan-reading host rebuilds for it.
+/// `FocusEvent` gains a third field, `within` (LLP 1005, expo/exact#2782),
+/// which a runner before it does not supply: every plan-reading host
+/// rebuilds for it.
+/// `formatDate` takes `"weekday"`, `"weekday-short"`, `"weekday-narrow"`,
+/// `"month"` and `"month-short"` (LLP 1054.000.003 D2/D6.1, expo/exact#2786),
+/// and a table's format data gains four fields: every plan-reading host
+/// rebuilds for them.
+/// The `sqrt` and `exp` roster entries (`Math.sqrt`, `Math.exp`; LLP 1017.003
+/// §Refused, expo/exact#2786): every plan-reading host rebuilds for them.
+/// `EventKind::Visiblerangechange` reports the half-open `[start, end)` row
+/// range intersecting a virtualized list's viewport (LLP 1010,
+/// expo/exact#3127): every plan-reading host rebuilds for it.
+/// Cached per-instance child derives (`derives.cached`; LLP 1017.000,
+/// expo/exact#2783) evaluate lazily once per instance and cache until an input
+/// changes, with their own evaluation budget: every plan-reading host rebuilds
+/// for it.
 /// The digest covers all of `tables/format.json`, including comments.
 #[test]
 fn the_format_digest_is_pinned() {
-    const PINNED: u64 = 0x0710_03d4_d5f6_a742;
+    const PINNED: u64 = 0x7f20_6b84_5c26_2d2c;
     assert_eq!(
         FORMAT_DIGEST, PINNED,
         "the plan format digest moved from {PINNED:#018x} to {FORMAT_DIGEST:#018x}: \

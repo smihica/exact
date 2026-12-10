@@ -3,11 +3,27 @@
 use super::{style, value_js, Em};
 use crate::code::{self, Scope};
 use exact_kernel::{PropId, StyleId};
-use exact_plan::{BindingKind, NodesId};
+use exact_plan::{BindingKind, EventKind, NodesId};
 use exact_runner::instance::Input;
 use std::fmt::Write as _;
 
 impl Em<'_> {
+    pub(super) fn list_event_slot(event: EventKind) -> Option<usize> {
+        match event {
+            EventKind::Reachstart => Some(0),
+            EventKind::Reachend => Some(1),
+            EventKind::Visiblerangechange => Some(2),
+            _ => None,
+        }
+    }
+
+    pub(super) fn list_event_refusal(event: EventKind) -> String {
+        match event {
+            EventKind::Visiblerangechange => contract::collection_visible_range_refusal().into(),
+            _ => contract::collection_edge_refusal(event.name()),
+        }
+    }
+
     pub(super) fn virtualized(&self, i: u32) -> Result<bool, String> {
         let plan = self.plan;
         let row = plan.node(NodesId(i));
@@ -27,31 +43,26 @@ impl Em<'_> {
         Ok(virtualized)
     }
 
+    pub(super) fn collection_region(&self, i: u32) -> Result<(usize, u32), String> {
+        use super::sites::Site;
+        let mut rows = self.sites.of_node(i).iter().enumerate().filter(|(_, site)| {
+            matches!(site, Site::Region(r) if self.plan.regions[*r as usize].kind == exact_plan::RegionKind::Each)
+        });
+        match (rows.next(), rows.next()) {
+            (Some((at, Site::Region(r))), None) => Ok((at, *r)),
+            _ => Err(format!("node {i}: a virtualized list needs one direct keyed `for`; wrap a second in an element")),
+        }
+    }
+
     pub(super) fn collection_children(
         &mut self,
         i: u32,
         parent: &str,
         scope: &Scope,
-        edges: &[String; 2],
+        edges: &[String; 3],
     ) -> Result<(), String> {
-        use super::sites::Site;
+        let (split, region) = self.collection_region(i)?;
         let children = self.sites.of_node(i);
-        let rows: Vec<_> = children
-            .iter()
-            .enumerate()
-            .filter_map(|(at, site)| match site {
-                Site::Region(r)
-                    if self.plan.regions[*r as usize].kind == exact_plan::RegionKind::Each =>
-                {
-                    Some((at, *r))
-                }
-                _ => None,
-            })
-            .collect();
-        let [(split, region)] = rows.as_slice() else {
-            return Err(format!("node {i}: a virtualized list needs one direct keyed `for`; wrap a second in an element"));
-        };
-        let (split, region) = (*split, *region);
         let mut opts = self.list_options(i, scope, edges)?;
         if children.len() > 1 {
             let mut bodies = Vec::new();
@@ -123,6 +134,13 @@ impl Em<'_> {
                     Some(r) => format!("{r}.p()"),
                     None => continue,
                 },
+                Input::CurrentResource(i) if plan.resources[i].owner.is_none() => {
+                    format!("r_{i}.c()")
+                }
+                Input::CurrentResource(i) => match owned_resource(i) {
+                    Some(r) => format!("{r}.c()"),
+                    None => continue,
+                },
                 Input::PendingMutation(i) if plan.mutations[i].owner.is_none() => {
                     format!("[m_{i}.p(),m_{i}.e()]")
                 }
@@ -173,7 +191,7 @@ impl Em<'_> {
         &mut self,
         i: u32,
         scope: &Scope,
-        edges: &[String; 2],
+        edges: &[String; 3],
     ) -> Result<String, String> {
         let plan = self.plan;
         let (mut ph, mut pw) = (Vec::new(), Vec::new());
@@ -275,11 +293,12 @@ impl Em<'_> {
         }
         let site = scope.operand(format!("\"{i}\""));
         Ok(format!(
-            "{{x:{x},ph:[{}],pw:[{}],est:{est},gap:{gap},init:{init},atEnd:{at_end},follow:{follow},alignEnd:{align_end},manual:{manual},reach:{reach},keep:{keep},start:{},end:{},site:{site},animations:{}}}",
+            "{{x:{x},ph:[{}],pw:[{}],est:{est},gap:{gap},init:{init},atEnd:{at_end},follow:{follow},alignEnd:{align_end},manual:{manual},reach:{reach},keep:{keep},start:{},end:{},range:{},site:{site},animations:{}}}",
             ph.join(","),
             pw.join(","),
             edges[0],
             edges[1],
+            edges[2],
             !plan.keyframes.is_empty()
         ))
     }

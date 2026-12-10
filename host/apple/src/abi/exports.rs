@@ -38,6 +38,7 @@ macro_rules! host {
         $crate::svg_exports!();
         $crate::content_region_exports!();
         $crate::canvas_exports!();
+        $crate::frame_health_exports!();
 
         $crate::host!(@core $data, $plan, $compat, $delivery, $api, $new, $region, $crate::link::ALL);
     };
@@ -57,6 +58,7 @@ macro_rules! host {
             $crate::decorations::read(input, len, count)
         }
         $crate::raster_exports!();
+        $crate::panic_note_exports!();
         $crate::textflow_exports!();
         $crate::collapse_exports!();
         $crate::app_module_exports!();
@@ -64,7 +66,9 @@ macro_rules! host {
         $crate::corner_exports!();
         $crate::gradient_exports!();
         $crate::calc_exports!();
+        $crate::press_exports!();
         $crate::local_network_exports!();
+        $crate::woff2_exports!();
         thread_local! {
             static EXACT_RUNTIMES: ::std::cell::RefCell<$crate::abi::Registry<$data>> = ::std::cell::RefCell::new($crate::abi::Registry::default());
         }
@@ -77,9 +81,20 @@ macro_rules! host {
             if EXACT_LINKS.io.is_some() { $crate::launch_preloads::begin_plan(prewarm != 0, $plan, $new); }
         }
         /// The app delegate initializer, including after prewarming.
+        /// `read_store`: `0` leaves the store to the boot, `1` reads the store
+        /// for the first boot when `exact_preloads_begin` began the launch at
+        /// `main`, and `2` discards any in-flight or ready early store without
+        /// marking the launch (when protected data becomes unavailable).
         #[no_mangle]
-        pub extern "C" fn exact_preloads_launched() {
-            if EXACT_LINKS.io.is_some() { $crate::launch_preloads::launched_plan($plan, $new); }
+        pub extern "C" fn exact_preloads_launched(read_store: u32) {
+            if let Some(io) = EXACT_LINKS.io {
+                if read_store == 2 {
+                    $crate::launch_preloads::discard_store_early();
+                    return;
+                }
+                $crate::launch_preloads::launched_plan($plan, $new);
+                if read_store != 0 { $crate::launch_preloads::read_store_early(io.endow, $new); }
+            }
         }
         /// A foreground launch known to have been opened by a person.
         #[no_mangle]
@@ -114,7 +129,6 @@ macro_rules! host {
             unsafe { $crate::watch_sync::call(plan, plan_len, input, len, seal, reply, context) }
         }
         $crate::pan_velocity_exports!();
-        $crate::frame_health_exports!();
 
         /// Create a runtime; returns its handle (never 0). Its callbacks are
         /// set with `exact_set_measure`, `exact_set_wake`, and
@@ -445,11 +459,14 @@ macro_rules! host {
         /// selected (LLP 1026 D9), else the baked one; returns the first
         /// batch's length.
         #[no_mangle]
-        pub extern "C" fn exact_boot(rt: u32, width: f32, height: f32) -> u32 {
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        pub extern "C" fn exact_boot(rt: u32, width: f32, height: f32, assets: *const u8, assets_len: usize) -> u32 {
+            let assets = (!assets.is_null() && assets_len > 0).then(|| unsafe { ::std::slice::from_raw_parts(assets, assets_len) }).and_then($crate::abi::asset_root_from_bytes);
             $crate::abi::with_runtime(&EXACT_RUNTIMES, rt, false, |b, hooks| {
                 b.set_compat($compat);
                 if let Some(refusal) = b.refuse_analysis() { return refusal; }
                 b.set_delivery($delivery);
+                b.set_asset_root(assets);
                 b.boot_selected($plan, $new, hooks, width, height)
             }, |n| n)
         }
@@ -486,22 +503,28 @@ macro_rules! host {
 
         /// Boot from plan bytes in the input buffer; returns the first batch's length.
         #[no_mangle]
-        pub extern "C" fn exact_boot_plan(rt: u32, len: usize, width: f32, height: f32) -> u32 {
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        pub extern "C" fn exact_boot_plan(rt: u32, len: usize, width: f32, height: f32, assets: *const u8, assets_len: usize) -> u32 {
+            let assets = (!assets.is_null() && assets_len > 0).then(|| unsafe { ::std::slice::from_raw_parts(assets, assets_len) }).and_then($crate::abi::asset_root_from_bytes);
             $crate::abi::with_runtime(&EXACT_RUNTIMES, rt, false, |b, hooks| {
                 b.set_compat($compat);
                 if let Some(refusal) = b.refuse_analysis() { return refusal; }
                 b.set_delivery($delivery);
+                b.set_asset_root(assets);
                 b.boot_plan(len, ($new)(), hooks, width, height)
             }, |n| n)
         }
 
         /// Snapshot bytes, kind, and optional props and configuration JSON, concatenated in the input buffer.
         #[no_mangle]
-        pub extern "C" fn exact_boot_entry(rt: u32, plan: usize, kind: usize, props: usize, configuration: usize, width: f32, height: f32) -> u32 {
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        pub extern "C" fn exact_boot_entry(rt: u32, plan: usize, kind: usize, props: usize, configuration: usize, width: f32, height: f32, assets: *const u8, assets_len: usize) -> u32 {
+            let assets = (!assets.is_null() && assets_len > 0).then(|| unsafe { ::std::slice::from_raw_parts(assets, assets_len) }).and_then($crate::abi::asset_root_from_bytes);
             $crate::abi::with_runtime(&EXACT_RUNTIMES, rt, false, |b, hooks| {
                 b.set_compat($compat);
                 if let Some(refusal) = b.refuse_analysis() { return refusal; }
                 b.set_delivery($delivery);
+                b.set_asset_root(assets);
                 b.boot_entry(plan, kind, props, configuration, ($new)(), hooks, width, height)
             }, |n| n)
         }
@@ -529,11 +552,14 @@ macro_rules! host {
 
         /// Prepare one session, optionally using a composition-owned generation.
         #[no_mangle]
-        pub extern "C" fn exact_prepare_plan(rt: u32, token: u64, len: usize, width: f32, height: f32) -> u32 {
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        pub extern "C" fn exact_prepare_plan(rt: u32, token: u64, len: usize, width: f32, height: f32, assets: *const u8, assets_len: usize) -> u32 {
+            let assets = (!assets.is_null() && assets_len > 0).then(|| unsafe { ::std::slice::from_raw_parts(assets, assets_len) }).and_then($crate::abi::asset_root_from_bytes);
             $crate::abi::with_runtime(&EXACT_RUNTIMES, rt, false, |b, hooks| {
                 b.set_compat($compat);
                 if let Some(refusal) = b.refuse_analysis() { return refusal; }
                 b.set_delivery($delivery);
+                b.set_asset_root(assets);
                 let delivery: ::std::option::Option<&'static $crate::delivery::Hooks> = $delivery;
                 let facts = delivery.and_then(|h| (h.candidate_delivery)(token, $compat));
                 if token != 0 && facts.is_none() { return b.refuse_preparation("unknown composition generation"); }
@@ -562,11 +588,14 @@ macro_rules! host {
         /// Prepare an admitted module generation, optionally carrying a delivery token;
         /// `let_go`: the dev loop's, with requests in flight or sends waiting too (LLP 1007 §6).
         #[no_mangle]
-        pub extern "C" fn exact_prepare_module(rt: u32, token: u64, plan: usize, receipt: usize, module: usize, width: f32, height: f32, let_go: u32) -> u32 {
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        pub extern "C" fn exact_prepare_module(rt: u32, token: u64, plan: usize, receipt: usize, module: usize, width: f32, height: f32, let_go: u32, assets: *const u8, assets_len: usize) -> u32 {
+            let assets = (!assets.is_null() && assets_len > 0).then(|| unsafe { ::std::slice::from_raw_parts(assets, assets_len) }).and_then($crate::abi::asset_root_from_bytes);
             $crate::abi::with_runtime(&EXACT_RUNTIMES, rt, false, |b, hooks| {
                 b.set_compat($compat);
                 if let Some(refusal) = b.refuse_analysis() { return refusal; }
                 b.set_delivery($delivery);
+                b.set_asset_root(assets);
                 let delivery: ::std::option::Option<&'static $crate::delivery::Hooks> = $delivery;
                 let facts = delivery.and_then(|h| (h.candidate_delivery)(token, $compat));
                 if token != 0 && facts.is_none() { return b.refuse_preparation("unknown composition generation"); }
@@ -812,7 +841,7 @@ macro_rules! host {
         }
 
         /// The modes of subsequent boots: bit 0 omits layout-only boxes inside quiet collection rows (LLP 1171 D4),
-        /// bit 1 turns on stage 5's owner layout (LLP 1123, "stage 5, the switch").
+        /// bit 1 is retired (owner layout is always on), bit 2 marks person inputs (LLP 1123 D6), bit 3 enables binary wire.
         #[no_mangle]
         pub extern "C" fn exact_launch_modes(rt: u32, bits: u32) -> u32 {
             $crate::abi::with_runtime(&EXACT_RUNTIMES, rt, false, |b, _| { b.set_launch_modes(bits); 0 }, |n| n)

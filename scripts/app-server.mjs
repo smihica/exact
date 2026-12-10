@@ -128,13 +128,23 @@ export function serverEntry(dir) {
 }
 
 /** Where a test's `request` path is (LLP 1116.006 D8): the backend the build selected when it is on this machine (a
- * checkout's fixture port, LLP 1142 D13), else the address app.ts calls, null with none. A page served `elsewhere`
- * may be another directory's build: when this one has no build to read that address from, `unbuilt` says so. */
-export function requestServer(dir, env = process.env, elsewhere = false) {
-  const chosen = backendOrigin(dir, env);
-  if (chosen && onThisMachine(chosen)) return { url: chosen.replace(/\/+$/, '') };
-  if (elsewhere && unbuilt(dir)) return { url: null, unbuilt: true };
-  return { url: serverUrl(dir) };
+ * checkout's fixture port, LLP 1142 D13), else the address app.ts calls, null with none. A page the driver does not
+ * serve (`served`: where this app's web build is, `dist`, and the app's `id`) is this directory's build only when
+ * the directory has one (LLP 1156.006.000 D16): the module list a compile records and the marker a web build writes
+ * last, naming the app. With none, only a backend the run names is the page's, and a selection the directory's own
+ * sources or files make is another build's. `why` says there is no address for such a page, which opens whatever
+ * selection and discovery find: no build here, or their refusal. */
+export function requestServer(dir, env = process.env, served = null) {
+  const none = served && readIn(dir, 'app.ts') !== null && !(appSourceInputs(dir) && finished(served));
+  try {
+    const chosen = none && env.EXACT_BACKEND_ORIGIN == null ? null : backendOrigin(dir, env);
+    if (chosen && onThisMachine(chosen)) return { url: chosen.replace(/\/+$/, '') };
+    if (none) return { url: null, why: "this app has no build here to read its server's address from" };
+    return { url: serverUrl(dir) };
+  } catch (e) { if (!served) throw e; return { url: null, why: e.message }; }
+}
+function finished({ dist, id }) {
+  try { const marker = JSON.parse(readFileSync(resolve(dist, '.exact-build.json'), 'utf8')); return marker.exactBuild === 1 && marker.app?.id === id; } catch { return false; }
 }
 
 // The app's settings as `appServer` read them: the server listens where the build calls it, as Bun's .env loading may not.

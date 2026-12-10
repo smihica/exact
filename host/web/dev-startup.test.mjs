@@ -8,14 +8,18 @@ import { depInfoOf } from '../../scripts/cargo-dep-info.mjs';
 import { EXE } from '../../scripts/paths.mjs';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, resolve, sep } from 'node:path';
 import { spawnOwned, stopAll } from '../../scripts/test-children.mjs';
 import { childTreeOptions, claimDevLoop, stopBuildTree } from './dev-startup.mjs';
 import { openBrowserURL } from './dev-keys.mjs';
-import { prebuildCompilerSpawn } from '../../scripts/tools.mjs';
-import { applyStaticChange, applyStaticTreeChange } from './serve.mjs';
+import { prebuildCompilerSpawn, toolEnv } from '../../scripts/tools.mjs';
+import { applyStaticChange, applyStaticTreeChange, assetCards, devGenerationDigest, webEnvelope } from './serve.mjs';
+import { checkWebPlanBuffers } from '../web-js/module.mjs';
+import { createCargoWatcher } from '../web-js/dev-incremental.mjs';
+import { sealEnvelope } from '../../scripts/deploy.mjs';
 import { createHash } from 'node:crypto';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../..');
 afterEach(() => stopAll());
@@ -123,7 +127,7 @@ mock.module(${JSON.stringify(resolve(root, 'host/web/serve.mjs'))}, () => ({ ...
 mock.module('node:child_process', () => ({ ...children,
   spawn(command, args, options) {
     let kind;
-    if (args[0]?.endsWith('/host/web-js/build.mjs')) kind = 'js';
+    if (args[0]?.endsWith('/host/web-js/build.mjs') || args[0]?.endsWith('/host/web-js/build-worker.mjs')) kind = 'js';
     else if (args[0]?.endsWith('/host/web/build.mjs')) kind = 'host';
     else if (args[0]?.endsWith('/scripts/rust.mjs')) kind = 'rust';
     else if (args.includes('inspect-table')) kind = 'inspect';
@@ -255,7 +259,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) for (const phase of ['js', 'producer
     writeFileSync(resolve(dir, 'app.contract'), 'component App\n  view\n    text "shutdown"\n');
     writeFileSync(resolve(dir, 'preload.mjs'), preload);
     writeFileSync(resolve(dir, 'tool.mjs'), tool);
-    mkdirSync(dist); writeFileSync(resolve(dist, 'index.html'), 'kept');
+    mkdirSync(dist); writeFileSync(resolve(dist, '.exact-web-output'), ''); writeFileSync(resolve(dist, 'index.html'), 'kept');
     if (phase === 'inspect') writeFileSync(resolve(dist, 'app.plan'), 'fixture');
     if (phase.startsWith('reader') || ['queued-edit', 'inspect'].includes(phase)) {
       const debug = resolve(dir, `target/debug/exact-web-js${EXE}`);
@@ -341,7 +345,9 @@ test('a frontend claim names its live owner, separates targets, and releases aft
 });
 
 test.each([false, true])('JS receipt recovers from metadata errors and records Cargo reads first seen during build: %s', async firstRead => {
-  const { cargoContractReads, changedContractReads, contractReadReceipt } = await import('../../scripts/web-build.mjs');
+  const { cargoContractReads, changedContractReads, contractReadReceipt, createOutputStage, WEB_OUTPUT_MARK } = await import('../../scripts/web-build.mjs');
+  const { foreignBeside } = await import('./generations.mjs');
+  const { applyManifest, currentManifest, withManifest } = await import('../../scripts/app.mjs');
   const { webChanges } = await import('../../scripts/agent-launch.mjs');
   const source = readFileSync(resolve(root, 'host/web-js/dev.mjs'), 'utf8');
   const body = source.slice(source.indexOf('function build('), source.indexOf('\nconst mtimeMs'));
@@ -350,15 +356,16 @@ test.each([false, true])('JS receipt recovers from metadata errors and records C
   const app = { dir, target: resolve(dir, 'target'), name: 'receipt', manifest: {} };
   let produced = !firstRead, failed = false, edit = null;
   const began = Date.now() + 60_000;
-  const env = { resolve, dirname, basename, createHash, rmSync, existsSync, readFileSync, writeFileSync, cargoContractReads, changedContractReads, contractReadReceipt,
+  const env = { resolve, dirname, basename, createHash, rmSync, existsSync, readFileSync, writeFileSync, cargoContractReads, changedContractReads, contractReadReceipt, createOutputStage, foreignBeside, applyManifest, currentManifest, withManifest,
     Date: class extends Date { static now() { return began; } },
     root, appSources: () => ({ digest: 'sources' }), installedFileDependencies() {}, designPath: () => null,
     devPackages: () => ({ sources: [], trees: [], shallow: [] }), changedSince: () => false, compilerWarnings: () => [], compilerError: () => false,
     devDesign: () => null, mapDesignSource: () => null, appManifestDigest: () => 'app', buildFileCards: () => ({}), builtSettings: () => ({}),
-    replaceBuild: (stage, output) => { rmSync(output, { recursive: true, force: true }); mkdirSync(output, { recursive: true });
+    replaceBuild: (stage, output, beforeSwap) => { beforeSwap?.(); rmSync(output, { recursive: true, force: true }); mkdirSync(output, { recursive: true });
+      writeFileSync(resolve(output, WEB_OUTPUT_MARK), '');
       writeFileSync(resolve(output, '.exact-build.json'), readFileSync(resolve(stage, '.exact-build.json'))); },
     webSourceRoots: () => { if (failed) throw new Error('cargo metadata: invalid manifest'); return produced ? [crate, { file }, { file: rust }] : []; },
-    spawn(command, args) {
+    runDevBuild({ args, onDone }) {
       const stage = args[args.indexOf('--out') + 1];
       mkdirSync(resolve(stage, '.gen'), { recursive: true });
       writeFileSync(resolve(stage, '.gen/app.plan.map.json'), JSON.stringify({ sources: [] }));
@@ -366,8 +373,9 @@ test.each([false, true])('JS receipt recovers from metadata errors and records C
       produced = true;
       if (edit === 'delete') rmSync(file);
       else if (edit) { writeFileSync(file, edit); utimesSync(file, began / 1000, began / 1000); }
-      const child = Object.assign(new EventEmitter(), { pid: 2 ** 30, stdout: new EventEmitter(), stderr: new EventEmitter() });
-      queueMicrotask(() => child.emit('exit', 0)); return child;
+      const child = Object.assign(new EventEmitter(), { pid: 2 ** 30, exitCode: 0, signalCode: null });
+      queueMicrotask(() => onDone(0, '', true));
+      return child;
     },
   };
   const build = new Function('env', `const {${Object.keys(env).join(',')}} = env; let building, lastSources = []; ${body}; return build;`)(env);
@@ -403,7 +411,7 @@ test.each([false, true])('JS receipt recovers from metadata errors and records C
     writeFileSync(resolve(dist, '.exact-build.json'), JSON.stringify(marker)); rmSync(file);
     expect(webChanges(dist, app).all.some(path => path.endsWith('/cargo.contract'))).toBe(true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}, 120_000);
 
 test('Cargo watchers ignore reads and observe edits through installed source links', () => {
   const source = readFileSync(resolve(root, 'host/web-js/dev.mjs'), 'utf8');
@@ -411,12 +419,12 @@ test('Cargo watchers ignore reads and observe edits through installed source lin
   const changed = source.slice(source.indexOf('  const changed = (base'), source.indexOf('  // The resident loop\'s start'));
   const watchStart = source.indexOf('\n  const packages = ');
   const watches = source.slice(watchStart, source.indexOf('  watchPackages(built.packages);', watchStart));
-  const crate = '/app/node_modules/fixture/rust', file = `${crate}/src/lib.rs`, sdk = '/sdk/compiler';
-  const entries = new Set([crate, file, `${crate}/src`, sdk, `${sdk}/src/lib.rs`]), handlers = new Map(), edits = new Set();
+  const crate = '/app/node_modules/fixture/rust', file = `${crate}/src/lib.rs`, sdk = '/sdk/compiler', standaloneDir = '/outside/pkg', standalone = `${standaloneDir}/extra.rs`;
+  const entries = new Set([crate, file, `${crate}/src`, sdk, `${sdk}/src/lib.rs`, standaloneDir, standalone]), handlers = new Map(), edits = new Set();
   let targetTime = 1;
   const old = { mtimeMs: 1, ctimeMs: 1, birthtimeMs: 1, isSymbolicLink: () => false };
-  const env = { resolve, dirname, basename, sep, partitionWebRoots, declaredSources: () => () => null, app: { dir: '/app', manifest: {} },
-    built: { packages: { roots: [crate, sdk, { file }], sources: [file] } }, edited: edits,
+  const env = { resolve, dirname, basename, sep, partitionWebRoots, createCargoWatcher: opts => createCargoWatcher({ ...opts, exists: path => entries.has(path) }), declaredSources: () => () => null, app: { dir: '/app', manifest: {} },
+    built: { packages: { roots: [crate, sdk, { file }, { file: standalone }], sources: [file, standalone] } }, edited: edits,
     skipped: /(^|\/)(node_modules|target)(\/|$)/, settingsFile: () => false,
     existsSync: path => entries.has(path),
     lstatSync: path => { if (!entries.has(path)) throw Error('missing'); return { ...old, isSymbolicLink: () => path === file }; },
@@ -432,7 +440,9 @@ test('Cargo watchers ignore reads and observe edits through installed source lin
     ${times}\n${changed}\n${watches}\nwatchPackages(built.packages);
   `)(env);
   expect(handlers.has(crate)).toBe(true);
-  expect(handlers.has(`${crate}/src`)).toBe(true);
+  // A file already inside a recursively watched directory root shares that watcher; an uncovered file gets its parent watcher.
+  expect(handlers.has(`${crate}/src`)).toBe(false);
+  expect(handlers.has(standaloneDir)).toBe(true);
   handlers.get(sdk)('change', 'compiler');
   handlers.get(sdk)('change', 'src/lib.rs');
   handlers.get(crate)('change', 'src/lib.rs');
@@ -441,8 +451,11 @@ test('Cargo watchers ignore reads and observe edits through installed source lin
   handlers.get(crate)('change', 'src/lib.rs');
   expect([...edits]).toEqual([file]);
   edits.clear(); entries.delete(file);
-  handlers.get(`${crate}/src`)('rename', 'lib.rs');
+  handlers.get(crate)('rename', 'src/lib.rs');
   expect([...edits]).toEqual([file]);
+  edits.clear(); entries.delete(standalone);
+  handlers.get(standaloneDir)('rename', 'extra.rs');
+  expect([...edits]).toEqual([standalone]);
 });
 
 // Bun installs a `file:` package outside the app as links to its declared files, so its source is edited where the
@@ -470,7 +483,7 @@ test('a Cargo watcher sees an edit made at a linked file: package\'s declared di
       if (at === resolve(pkg, 'rust') && String(name).endsWith('probe')) ready = true;
       listener(event, name);
     });
-    const env = { resolve, dirname, basename, sep, existsSync, lstatSync, statSync, watch: watching, partitionWebRoots, declaredSources, watchers, edited: edits,
+    const env = { resolve, dirname, basename, sep, existsSync, lstatSync, statSync, watch: watching, partitionWebRoots, createCargoWatcher, declaredSources, watchers, edited: edits,
       app: { dir: app, manifest: {} }, built: { packages: { roots: [crate, { file }], sources: [file] } },
       skipped: /(^|\/)(node_modules|target)(\/|$)/, settingsFile: () => false, temporaryOfSource: () => false, OUTPUT: /^$/, INPUT_TREE: /^$/,
       stopYoungBuild() {}, rebuild() {}, setTimeout: () => 1, clearTimeout() {} };
@@ -549,3 +562,81 @@ test('Windows dev child options, browser launch, and compiler prebuild avoid DET
     expect(readFileSync(resolve(root, file), 'utf8'), file).not.toMatch(/\bdetached:\s*true\b/);
   }
 });
+
+function contractBinary() {
+  const build = spawnSync('cargo', ['build', '-p', 'contract', '--bin', 'contract', '--message-format=json-render-diagnostics'], { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20 });
+  expect(build.status, build.stderr).toBe(0);
+  const artifact = build.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line)).find(row =>
+    row.reason === 'compiler-artifact' && row.target?.name === 'contract' && row.executable && !row.profile?.test);
+  expect(artifact, 'Cargo should report the contract binary').toBeDefined();
+  return artifact.executable;
+}
+
+test('dev.mjs captureGeneration refuses listed plans for browser wasm reloads and retains the prior generation, while --serve-as admits them', () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'dev-listed-gen-'));
+  try {
+    const pkg = resolve(dir, 'node_modules/@scratch/listed');
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(resolve(pkg, 'package.json'), JSON.stringify({ name: '@scratch/listed', version: '1.0.0', exports: { '.': './exact.json' } }));
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'DevListed', app: { id: 'com.example.devlisted', name: 'DevListed' } }));
+    const src = resolve(dir, 'app.contract');
+    writeFileSync(src, 'use peek from "@scratch/listed"\ncomponent App\n  resource r = peek() as shape string\n  view\n    text r\n');
+    const compiler = contractBinary();
+    const buildPlan = (origin, out) => {
+      writeFileSync(resolve(pkg, 'exact.json'), JSON.stringify({ kind: 'interface', name: '@scratch/listed', names: [{ source: 'peek', answers: 'string', origin }] }));
+      const r = spawnSync(compiler, ['build', src, '-o', out], { cwd: dir, env: toolEnv(), encoding: 'utf8' });
+      expect(r.status, r.stderr).toBe(0);
+      return readFileSync(out);
+    };
+    const scalarPlan = buildPlan('input', resolve(dir, 'scalar.plan'));
+    const listedPlan = buildPlan({ input: ['window'] }, resolve(dir, 'listed.plan'));
+
+    const source = readFileSync(resolve(root, 'host/web/dev.mjs'), 'utf8');
+    const body = source.slice(source.indexOf('const isEntryFile ='), source.indexOf('// A ready line waits'));
+    const makeHarness = ({ producersOnly }) => new Function('env', `
+      const { app, dist, producersOnly, checkWebPlanBuffers, createHash, webEnvelope, devGenerationDigest, sealEnvelope, assetCards } = env;
+      let typescript = false, portableRust = false, currentModule = null, currentRust = null, current = null;
+      let seq = 0, epoch = 'e1', program = 'p1', nativePrograms = {}, retentionToken = null, retained = 0;
+      const tableGenerations = new Map(), generationCache = '/unused', MODULE_FILES = {};
+      const refreshNativePending = () => {}, filesystem = () => env.diskPlan, captureAssets = () => new Map();
+      const moduleCards = () => null, rustCards = () => null, keepMap = () => {}, announcePlan = () => {}, generated = () => {};
+      const classifyGeneration = () => ['ok'], console = { log() {} };
+      const retainDevGeneration = () => { retained++; return { token: 't' + retained }; };
+      ${body}
+      return {
+        publishModule(plan) {
+          const previous = currentModule; currentModule = new Map([['app.plan', plan]]); seq++;
+          try { captureGeneration(true); } catch (error) { currentModule = previous; throw error; }
+        },
+        publishRust(plan) {
+          const previous = currentRust; currentRust = new Map([['app.plan', plan]]); seq++;
+          try { captureGeneration(true); } catch (error) { currentRust = previous; throw error; }
+        },
+        state: () => ({ seq: current?.seq ?? null, plan: current?.files.get('app.plan') ?? null, retained }),
+      };
+    `)({
+      app: { id: 'com.example.devlisted', displayName: 'DevListed', manifest: {} }, dist: dir, producersOnly,
+      diskPlan: scalarPlan.toString('base64'),
+      checkWebPlanBuffers, createHash, webEnvelope, devGenerationDigest, sealEnvelope, assetCards,
+    });
+
+    // Browser `--wasm` loop (`producersOnly: false`): scalar publishes, listed is refused for both TS and Rust producers.
+    for (const kind of ['publishModule', 'publishRust']) {
+      const h = makeHarness({ producersOnly: false });
+      h[kind](scalarPlan);
+      const before = h.state();
+      expect(before.seq).toBe(1);
+      expect(before.retained).toBe(1);
+      expect(() => h[kind](listedPlan)).toThrow(/\[web-listed-input\]/);
+      const after = h.state();
+      expect(after.seq).toBe(1);
+      expect(after.retained).toBe(1);
+      expect(after.plan.equals(scalarPlan)).toBe(true);
+    }
+
+    // Native producer loop (`--serve-as`, `producersOnly: true`) admits listed plans.
+    const nativeLoop = makeHarness({ producersOnly: true });
+    nativeLoop.publishModule(listedPlan);
+    expect(nativeLoop.state().plan.equals(listedPlan)).toBe(true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 120_000);

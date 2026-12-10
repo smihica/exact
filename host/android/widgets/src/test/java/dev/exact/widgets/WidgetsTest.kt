@@ -2,6 +2,8 @@ package dev.exact.widgets
 
 import android.content.Context
 import java.io.File
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -46,6 +48,30 @@ class WidgetsTest {
     }
 
     @Test
+    fun the_apps_request_drops_the_kept_timeline_before_a_refresh_that_fails() {
+        // Account A's timeline is kept; then the app signs out, offline, and asks its widgets to refresh.
+        val shown = """[{"date":0.0,"props":{"name":"account A"}}]"""
+        val asked = Widgets.answer
+        try {
+            for (fromApp in listOf(true, false)) {
+                // A kind each: the first request's worker still writes its retry while the second keeps.
+                val kind = "account-$fromApp"
+                Store(context, kind).keep(Timeline.admit(shown), Double.MAX_VALUE)
+                val kept = ArrayBlockingQueue<String>(1)
+                Widgets.answer = { c, k, _, _ ->
+                    kept.put(Store(c, k).timeline()?.current(0.0)?.props ?: "none")
+                    """{"error":"offline"}"""
+                }
+                Widgets.request(context, kind, true, null, null, fromApp)
+                // What a failed refresh falls back to: nothing after the app's request, the last good copy otherwise.
+                assertEquals("fromApp=$fromApp", if (fromApp) "none" else """{"name":"account A"}""", kept.poll(10, TimeUnit.SECONDS))
+            }
+        } finally {
+            Widgets.answer = asked
+        }
+    }
+
+    @Test
     fun restore_remaps_overlapping_shifts_cycles_and_unconfigured_slots_in_parallel() {
         val provider = Provider()
 
@@ -83,5 +109,32 @@ class WidgetsTest {
         assertNull(Store.configuration(context, 3))
         assertEquals("""{"station":"Keep"}""", Store.configuration(context, 9))
         assertTrue(storeDir.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
+    }
+
+    private fun jvmRequestedStackSize(thread: Thread): Long {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val offset = unsafeClass.getMethod("objectFieldOffset", java.lang.reflect.Field::class.java)
+        val getLong = unsafeClass.getMethod("getLong", Any::class.java, Long::class.javaPrimitiveType)
+        val direct = Thread::class.java.declaredFields.firstOrNull { it.name == "stackSize" }
+        if (direct != null) return getLong.invoke(unsafe, thread, offset.invoke(unsafe, direct)) as Long
+        val getObject = unsafeClass.getMethod("getObject", Any::class.java, Long::class.javaPrimitiveType)
+        val holderField = Thread::class.java.getDeclaredField("holder")
+        val holder = checkNotNull(getObject.invoke(unsafe, thread, offset.invoke(unsafe, holderField)))
+        val holderStack = holder.javaClass.getDeclaredField("stackSize")
+        return getLong.invoke(unsafe, holder, offset.invoke(unsafe, holderStack)) as Long
+    }
+
+    @Test
+    fun the_worker_runs_on_an_8_mib_looper_thread() {
+        val thread = Widgets.worker.looper.thread
+        assertEquals("exact-widgets", thread.name)
+        assertEquals(8L shl 20, Widgets.WORKER_STACK_BYTES)
+        assertTrue("worker must not use Android's ~1 MiB HandlerThread", thread !is android.os.HandlerThread)
+        assertEquals(0L, jvmRequestedStackSize(Thread("default-stack")))
+        assertEquals(Widgets.WORKER_STACK_BYTES, jvmRequestedStackSize(thread))
+        val ran = ArrayBlockingQueue<Thread>(1)
+        Widgets.worker.post { ran.put(Thread.currentThread()) }
+        assertEquals(thread, ran.poll(5, TimeUnit.SECONDS))
     }
 }

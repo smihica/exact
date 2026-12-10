@@ -23,7 +23,7 @@ pub(super) static NO_ENV: Env = Env::new(0.0, 0.0, 0.0, 0.0);
 /// A box's radii from top-left clockwise, and the environment the box's rows
 /// resolve against where one of them reads it: a length may read the safe
 /// area where the box is (LLP 1123 D9). Most read none, and keep no copy.
-pub(super) fn radii(
+pub(crate) fn radii(
     node: &NodeRef<'_>,
     kernel: &Kernel,
     s: &StyleProps,
@@ -48,6 +48,33 @@ pub(super) fn radii(
 }
 
 impl BoxPaint {
+    pub(super) fn geometry(&self, rect: Rect4) -> BoxGeometry {
+        let (x, y, w, h) = rect;
+        let widths = self.widths;
+        let pad = self.padding;
+        BoxGeometry {
+            inset: (pad[3] + widths[3], pad[0] + widths[0]),
+            bleed: [0.0; 4],
+            outer: Shape::elliptical(rect, self.outer_radii(w, h)).with_corners(self.corners),
+            content: (
+                x + widths[3] + pad[3],
+                y + widths[0] + pad[0],
+                self.content_width(w),
+                (h - widths[0] - widths[2] - pad[0] - pad[2]).max(0.0),
+            ),
+        }
+    }
+
+    /// The background colour: within its `background-clip` (LLP 1077 D6).
+    pub(super) fn emit(&self, geometry: &BoxGeometry, mut emit: impl FnMut(Shape, [u8; 4])) {
+        let Some(shape) = self.background_shape(geometry) else {
+            return;
+        };
+        if self.background[3] > 0 && shape.rect.2 > 0.0 && shape.rect.3 > 0.0 {
+            emit(shape, self.background);
+        }
+    }
+
     /// The border box's radii at its size.
     pub(super) fn outer_radii(&self, w: f32, h: f32) -> [(f32, f32); 4] {
         resolve_radii(

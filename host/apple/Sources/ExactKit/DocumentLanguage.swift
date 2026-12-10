@@ -18,6 +18,7 @@ extension Presenter {
     /// in an earlier document language. Runs while `applying` is true so
     /// same-batch text consumers (`changedText`, visible text refresh) see it.
     func invalidateHyphenatedParagraphsForLanguage() {
+        NodeView.textTemplateEpoch &+= 1
         for node in views.values where node.isParagraph {
             guard let spec = node.cachedTextSpec, spec.automaticHyphens, spec.language != documentLanguage else { continue }
             node.invalidateText()
@@ -96,7 +97,7 @@ extension Presenter {
 }
 
 extension NodeView {
-    /// Offstage text can draw or answer an accessibility read before its document is revealed.
+    /// Offstage text (the Mac's staged batch) can draw or answer an accessibility read before its document is revealed.
     var paragraphLanguage: String {
         #if os(macOS)
         if case .preparing(let publication) = stage, !publication.committed, let language = publication.language { return language }
@@ -114,8 +115,8 @@ extension NodeView {
     package override var accessibilityLanguage: String? {
         get {
             if let own = super.accessibilityLanguage { return own }
-            guard let language = presenter?.documentLanguage, !language.isEmpty else { return nil }
-            return language
+            let language = paragraphLanguage
+            return language.isEmpty ? nil : language
         }
         set { super.accessibilityLanguage = newValue }
     }

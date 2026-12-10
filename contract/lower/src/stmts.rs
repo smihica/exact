@@ -8,13 +8,60 @@
 //! (LLP 1005 §2).
 
 use crate::{expr, LowerError, Lowerer};
-use contract_syntax::{Expr, Node, Span, Stmt};
-use contract_types::{Ref, Scope, Ty};
+use contract_syntax::{inline::Owner, Expr, Node, Span, Stmt};
+use contract_types::{ComponentTypes, Ref, Scope, Ty};
 use exact_plan::asm::Asm;
 use exact_plan::Opcode;
 use std::collections::BTreeSet;
 
 impl Lowerer<'_> {
+    /// Lower action bodies matching `child` (`false`: root actions before
+    /// `nodes` and `before_view`; `true`: lifted child actions after view
+    /// regions so they share their component's cached derive rows).
+    pub(crate) fn lower_actions(
+        &mut self,
+        ex: &contract_syntax::Expanded,
+        root_types: &ComponentTypes,
+        scope: &Scope,
+        child: bool,
+    ) -> Result<(), LowerError> {
+        for (i, a) in ex.root.actions.iter().enumerate() {
+            if (ex.action_owners[i] != Owner::Root) != child {
+                continue;
+            }
+            let mut inner = scope.clone();
+            inner.push(
+                a.params
+                    .iter()
+                    .enumerate()
+                    .map(|(pi, p)| {
+                        (
+                            p.name.clone(),
+                            Ref::Param(pi as u32),
+                            root_types.actions[i][pi].clone(),
+                        )
+                    })
+                    .collect(),
+            );
+            self.sharing.instance = ex.action_instances[i];
+            self.sharing.arm = match ex.action_owners[i] {
+                Owner::Arm { tag, arm } => self.arm_scopes.get(&(tag, arm)).map(|(id, _)| *id),
+                Owner::Root | Owner::Instance => None,
+            };
+            self.sharing.in_action = true;
+            let mut asm = Asm::new();
+            let mut locals = 0u16;
+            let result = self.block(&mut asm, &a.body, &inner, &mut locals);
+            self.sharing.in_action = false;
+            self.sharing.arm = None;
+            self.sharing.instance = 0;
+            result?;
+            let code = self.b.code(asm);
+            self.b.set_action_body(self.actions[i], code);
+        }
+        Ok(())
+    }
+
     /// The slot a state's or a mutation's name writes.
     pub(crate) fn slot_named(&self, name: &str) -> exact_plan::SlotsId {
         match self
@@ -70,6 +117,18 @@ impl Lowerer<'_> {
             Stmt::Assign { target, expr, .. } => {
                 expr::compile(self, asm, expr, scope, locals)?;
                 asm.store_slot(self.slot_named(target));
+            }
+            Stmt::Forget { target, span } => {
+                // The terminal host boots with no store and takes no writes.
+                if self.profile == crate::Profile::Terminal {
+                    return crate::err(
+                        "lower-forget-host",
+                        format!("`forget {target}`: the terminal keeps no persisted state"),
+                        *span,
+                    );
+                }
+                asm.str(self.b.str(target));
+                asm.command(self.b.str("@forget"), 1);
             }
             Stmt::Send {
                 target,
@@ -141,6 +200,18 @@ impl Lowerer<'_> {
                         .get_or_init(|| PictureIds::in_view(&self.root.view))
                         .share_pictures(args)?;
                 }
+                // @ref LLP 1010 §6.5 — the document form, refused where no host runs it.
+                let refused = match self.profile {
+                    crate::Profile::Terminal => Some(
+                        "the terminal has no page scroller for `scrollBy(x, y)`; \
+                         `scrollBy(\"id\", x, y)` scrolls a named one",
+                    ),
+                    crate::Profile::Watch => Some("watchOS does not run `scrollBy(x, y)`"),
+                    crate::Profile::Web => None,
+                };
+                if let Some(message) = refused.filter(|_| name == "scrollBy" && args.len() == 2) {
+                    return crate::err("lower-scroll-by-host", message, *span);
+                }
                 crate::frames::check_command(&self.root.view, name, args)?;
                 let iframe = name == "postMessage"
                     && !matches!(args.get(1), Some(Expr::Str(target, _)) if self.canvas_targets.contains(target));
@@ -167,14 +238,33 @@ impl Lowerer<'_> {
                 otherwise,
                 ..
             } => {
-                expr::compile(self, asm, cond, scope, locals)?;
-                let els = asm.label();
+                // Unwind `else if` and value-`match` chains iteratively so
+                // long chains stay off the call stack.
+                let (mut cond, mut then, mut otherwise) =
+                    (cond, then.as_slice(), otherwise.as_slice());
                 let end = asm.label();
-                asm.jump_if_false(els);
-                self.block(asm, then, scope, locals)?;
-                asm.jump(end);
-                asm.place(els);
-                self.block(asm, otherwise, scope, locals)?;
+                loop {
+                    expr::compile(self, asm, cond, scope, locals)?;
+                    let els = asm.label();
+                    asm.jump_if_false(els);
+                    self.block(asm, then, scope, locals)?;
+                    asm.jump(end);
+                    asm.place(els);
+                    if let [Stmt::If {
+                        cond: next_cond,
+                        then: next_then,
+                        otherwise: next_otherwise,
+                        ..
+                    }] = otherwise
+                    {
+                        cond = next_cond;
+                        then = next_then.as_slice();
+                        otherwise = next_otherwise.as_slice();
+                    } else {
+                        self.block(asm, otherwise, scope, locals)?;
+                        break;
+                    }
+                }
                 asm.place(end);
             }
             Stmt::Match {

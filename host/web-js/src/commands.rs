@@ -71,15 +71,64 @@ pub(crate) fn link_role(plan: &Plan, node: &exact_plan::NodesRow, parts: &Parts)
         && said(PropId::ReorderFor).next().is_none()
 }
 
-/// Whether the node binds `href`, `rel` or `target` to other than a literal.
+/// Literal native role stripped from static attributes that must be restored
+/// whenever a bound attribute (`href` on `<a>`, `multiple` on `<select>`) removes
+/// the element's native role at runtime.
+pub(crate) fn role_fallback(
+    plan: &Plan,
+    node: &exact_plan::NodesRow,
+    parts: &Parts,
+    prop: PropId,
+) -> Option<&'static str> {
+    if prop == PropId::Href && link_role(plan, node, parts) {
+        return Some(",\"link\"");
+    }
+    if prop == PropId::Multiple && parts.tag == "select" {
+        let combobox = node
+            .bindings
+            .iter()
+            .map(|b| plan.binding(b))
+            .filter(|b| b.kind == BindingKind::Prop && b.id == PropId::AccessibilityRole as u16)
+            .last()
+            .is_some_and(|b| {
+                b.written
+                    && style::literal(plan, plan.code(b.expr))
+                        .is_some_and(|v| v.as_str() == Some("combobox"))
+            });
+        if combobox {
+            return Some(",\"combobox\"");
+        }
+    }
+    None
+}
+
+/// Whether the node binds `href`, `rel` or `target` to other than a literal, or
+/// has a literal `href` with no literal `target` whose external classification
+/// depends on the served page's protocol or non-root `host.web.base`.
 fn binds_link(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
-    node.bindings.iter().map(|b| plan.binding(b)).any(|b| {
-        b.kind == BindingKind::Prop
-            && [PropId::Href, PropId::Rel, PropId::Target]
+    let mut has_target = false;
+    let mut dynamic_target = false;
+    for b in node.bindings.iter().map(|b| plan.binding(b)) {
+        if b.kind != BindingKind::Prop
+            || ![PropId::Href, PropId::Rel, PropId::Target]
                 .iter()
                 .any(|id| b.id == *id as u16)
-            && style::literal(plan, plan.code(b.expr)).is_none()
-    })
+        {
+            continue;
+        }
+        match style::literal(plan, plan.code(b.expr)) {
+            None => return true,
+            Some(v) if b.id == PropId::Target as u16 => has_target = v.as_str().is_some(),
+            Some(v) if b.id == PropId::Href as u16 => {
+                dynamic_target = v.as_str().is_some_and(|href| {
+                    exact_web::document::scheme_dependent_href(href)
+                        || exact_web::document::base_dependent_href(href)
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    dynamic_target && !has_target
 }
 
 /// Whether the view has an iframe, whose guest origin, sources and app files
@@ -259,9 +308,37 @@ pub(super) fn unregistered_surfaces() -> Vec<String> {
     surface_list("EXACT_JS_UNREGISTERED_SURFACES")
 }
 
+std::thread_local! {
+    static SURFACE_OVERRIDE: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with explicit GPU and unregistered surface lists (used by
+/// `compile-serve` so per-request surface settings never mutate process env).
+pub(crate) fn with_surfaces<R>(gpu: String, unregistered: String, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(String, String)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            SURFACE_OVERRIDE.with(|s| *s.borrow_mut() = prev);
+        }
+    }
+    let prev = SURFACE_OVERRIDE.with(|s| s.borrow_mut().replace((gpu, unregistered)));
+    let _restore = Restore(prev);
+    f()
+}
+
 fn surface_list(var: &str) -> Vec<String> {
-    std::env::var(var)
-        .unwrap_or_default()
+    let raw = SURFACE_OVERRIDE.with(|s| {
+        s.borrow().as_ref().map(|(gpu, unregistered)| {
+            if var == "EXACT_JS_GPU_SURFACES" {
+                gpu.clone()
+            } else {
+                unregistered.clone()
+            }
+        })
+    });
+    raw.unwrap_or_else(|| std::env::var(var).unwrap_or_default())
         .split(',')
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -346,5 +423,26 @@ mod tests {
         }
         let js = emitted("      button press=go\n        text \"Go\"\n");
         assert!(!js.contains("button-fill.js"), "{js}");
+    }
+
+    #[test]
+    fn links_js_links_for_scheme_dependent_static_href_only_without_target() {
+        for view in [
+            "      link href=\"http:docs.example/help\"\n        text \"Go\"\n",
+            "      link href=\"https:/docs.example/help\"\n        text \"Go\"\n",
+            "      link href=\"/\\\\docs.example/guide\"\n        text \"Go\"\n",
+            "      link href=\"\\\\\\\\example.invalid\\\\guide\"\n        text \"Go\"\n",
+        ] {
+            assert!(emitted(view).contains("from\"./links.js\";"), "{view}");
+        }
+        for view in [
+            "      link href=\"https://example.invalid/\"\n        text \"Go\"\n",
+            "      link href=\"//example.invalid/guide\"\n        text \"Go\"\n",
+            "      link href=\"https:#help\"\n        text \"Go\"\n",
+            "      link href=\"http:docs.example/help\" target=\"_self\"\n        text \"Go\"\n",
+            "      link href=\"/\\\\docs.example/guide\" target=\"_self\"\n        text \"Go\"\n",
+        ] {
+            assert!(!emitted(view).contains("links.js"), "{view}");
+        }
     }
 }

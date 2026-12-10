@@ -16,6 +16,7 @@ mod decls;
 mod decorations;
 mod drag;
 mod expr;
+pub(crate) use expr::MAX_TREE_DEPTH;
 mod keyframes;
 mod layout_step;
 mod media;
@@ -45,7 +46,7 @@ mod ticket_step;
 mod tool;
 mod value_match;
 mod view;
-pub use steps_launch::{is_launch, same_launch, PLATFORMS, TEST_HOSTS};
+pub use steps_launch::{inherited_launch, is_launch, same_launch, PLATFORMS, TEST_HOSTS};
 use steps_launch::{iso_date, launch_word, prefer_key, LAUNCH};
 pub use value_match::{value_match_cases, value_match_site};
 
@@ -142,6 +143,8 @@ struct Parser {
     /// Expressions (and prefix operators) open around the current token.
     depth: u32,
     stmt_depth: usize,
+    /// The `else if`s among the statements open around the current one.
+    else_ifs: usize,
     view_depth: usize,
     platform_matches: Vec<(String, Span)>,
     /// The tree depth of the expression last parsed.
@@ -449,6 +452,7 @@ impl Parser {
                             span: p.span,
                         }));
                     }
+                    state_step::check_expect_fetches(&file, &mut errors);
                     file.deferred = deferred;
                     file.names = std::mem::take(&mut self.names);
                     if errors.is_empty() {
@@ -963,10 +967,17 @@ impl Parser {
     fn stmt(&mut self) -> R<Stmt> {
         const MAX_STMT_DEPTH: usize = 64;
         if self.stmt_depth >= MAX_STMT_DEPTH {
-            return self.err(
-                "syntax-statement-depth",
-                format!("statements nest more than {MAX_STMT_DEPTH} levels deep"),
-            );
+            let mut message = format!("statements nest more than {MAX_STMT_DEPTH} levels deep");
+            if self.else_ifs > 0 {
+                let which = match self.else_ifs {
+                    1 => "one of them an `else if`".to_string(),
+                    n => format!("{n} of them `else if`s"),
+                };
+                message += &format!(
+                    ", {which}: each `else if` is an `if` inside the `else` before it. To choose by one value, write a value `match` (`match key`, then a `case \"a\"` arm for each), whose arms do not nest"
+                );
+            }
+            return self.err("syntax-statement-depth", message);
         }
         self.stmt_depth += 1;
         let result = self.stmt_inner();
@@ -987,7 +998,10 @@ impl Parser {
                 // `if`: the tree, so the plan and the semantics, is the
                 // nested form's (the chess, kanban2 and spreadsheet diaries).
                 if self.at_ident("if") {
-                    otherwise = vec![self.stmt()?];
+                    self.else_ifs += 1;
+                    let nested = self.stmt();
+                    self.else_ifs -= 1;
+                    otherwise = vec![nested?];
                 } else if self.at_ident("when") {
                     return self.err("syntax-else-keyword", "write `else if`");
                 } else {
@@ -1076,6 +1090,12 @@ impl Parser {
             self.newline()?;
             return Ok(Stmt::Refresh { target, span });
         }
+        if self.at_ident("forget") && matches!(self.peek2(), TokenKind::Ident(_)) {
+            let span = self.expect_word("forget")?;
+            let target = self.named_ident(span)?;
+            self.newline()?;
+            return Ok(Stmt::Forget { target, span });
+        }
         // @ref LLP 1035.005.000 D2 — `let` starts a statement only before a
         // name, as `send` does; `let = x` assigns a state named `let`.
         if self.at_ident("let") && matches!(self.peek2(), TokenKind::Ident(_)) {
@@ -1131,7 +1151,7 @@ impl Parser {
         }
         self.err(
             "syntax-expected-statement",
-            "expected `slot = expr`, `let name = expr`, a call of an action or command `name(args)`, `send mutation = source(args)`, `refresh resource`, `if cond`, or `match option`",
+            "expected `slot = expr`, `let name = expr`, a call of an action or command `name(args)`, `send mutation = source(args)`, `refresh resource`, `forget state`, `if cond`, or `match option`",
         )
     }
 

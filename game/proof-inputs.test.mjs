@@ -6,6 +6,7 @@ import {resolve, dirname, relative} from 'node:path';
 import {tmpdir} from 'node:os';
 import {agreePins, pinRecorder, copyProofProducts, withProofBuild, buildInputHash, ensureBuildReceipt, ensureLinuxReceipts, pinInputs, proofInputFiles, proofInputReader, proofInputs} from './proof.mjs';
 import {writeFixtureFile} from './tests/proof-helpers.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 test('receipts issued before directory checks rebuild once even when source and artifact digests still match', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'proof-receipt-version-')), receipt = resolve(dir, 'build.sha256');
@@ -901,6 +902,39 @@ test('a warm web generation is reused only for matching sources, mode, profile a
     writeFileSync(resolve(kept,'gpu_bg.wasm'),'corrupt');
     expect(takeWarmGame(app,out,env)).toBe(false);
     expect(readFileSync(resolve(out,'gpu_bg.wasm'),'utf8')).toBe('compiled source one');
+  } finally { rmSync(root,{recursive:true,force:true}); }
+}, 30000);
+
+test('proof receipts and warm web games key on and validate SOURCE_DATE_EPOCH', async () => {
+  const {warmGameInputs, keepWarmGame, takeWarmGame} = await import('../host/web-js/module.mjs');
+  const cleanEnv = {...process.env, EXACT_UPDATE_TRUST:'development', EXACT_GAME_PROOF_PROFILE:'gpu-dev', EXACT_GAME_PARANOID:'0'};
+  delete cleanEnv.SOURCE_DATE_EPOCH;
+  const epoch1 = {...cleanEnv, SOURCE_DATE_EPOCH:'1'}, epoch2 = {...cleanEnv, SOURCE_DATE_EPOCH:'2'}, bad = {...cleanEnv, SOURCE_DATE_EPOCH:'bad'};
+  for (const host of ['web', 'macos', 'ios', 'ios-device']) {
+    const unset = buildInputHash(host, 'target', '0', 'gpu-dev', cleanEnv).digest('hex');
+    const one = buildInputHash(host, 'target', '0', 'gpu-dev', epoch1).digest('hex');
+    const two = buildInputHash(host, 'target', '0', 'gpu-dev', epoch2).digest('hex');
+    expect(one).not.toBe(unset);
+    expect(two).not.toBe(one);
+    expect(() => buildInputHash(host, 'target', '0', 'gpu-dev', bad)).toThrow(/SOURCE_DATE_EPOCH/);
+  }
+  const root = mkdtempSync(resolve(tmpdir(), 'warm-epoch-'));
+  const app = {dir:resolve(root,'game'), target:resolve(root,'game/target'), id:'warm-epoch', manifest:{game:{}}};
+  const dist = resolve(app.target,'dist'), out = resolve(app.target,'proof');
+  mkdirSync(resolve(app.dir,'logic/src'),{recursive:true}); mkdirSync(dist,{recursive:true});
+  writeFileSync(resolve(app.dir,'logic/src/lib.rs'),'source one');
+  writeFileSync(resolve(dist,'gpu_bg.wasm'),'compiled epoch 1');
+  try {
+    expect(() => warmGameInputs(app, bad)).toThrow(/SOURCE_DATE_EPOCH/);
+    expect(() => takeWarmGame(app, out, bad)).toThrow(/SOURCE_DATE_EPOCH/);
+    const before = warmGameInputs(app, epoch1);
+    expect(before.key).not.toBe(warmGameInputs(app, epoch2).key);
+    expect(before.key).not.toBe(warmGameInputs(app, cleanEnv).key);
+    expect(keepWarmGame(app, dist, before, epoch1, warmBuild(epoch1))).toBeTruthy();
+    expect(takeWarmGame(app, out, epoch1)).toBe(true);
+    expect(takeWarmGame(app, out, epoch2)).toBe(false);
+    expect(takeWarmGame(app, out, cleanEnv)).toBe(false);
+    expect(() => takeWarmGame(app, out, bad)).toThrow(/SOURCE_DATE_EPOCH/);
   } finally { rmSync(root,{recursive:true,force:true}); }
 }, 30000);
 

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct ManifestScope {
     pub(crate) dir: PathBuf,
     pub(crate) app_entry: bool,
+    pub(crate) targets: std::cell::OnceCell<u16>,
 }
 
 impl ManifestScope {
@@ -25,6 +26,7 @@ impl ManifestScope {
         Self {
             dir: app_root.to_path_buf(),
             app_entry: true,
+            targets: Default::default(),
         }
     }
 
@@ -43,10 +45,27 @@ impl ManifestScope {
                         .ok()
                         .zip(main.canonicalize().ok())
                         .is_some_and(|(a, b)| a == b);
-                Ok(Self { dir, app_entry })
+                Ok(Self {
+                    dir,
+                    app_entry,
+                    targets: Default::default(),
+                })
             }
             None => Ok(Self::main(app_root)),
         }
+    }
+
+    pub(crate) fn warning_selection<'a>(
+        &self,
+        limit: usize,
+        sources: impl IntoIterator<Item = &'a str>,
+        profile: contract_lower::Profile,
+        target: Option<&str>,
+    ) -> contract_lower::WarningSelection {
+        let targets = *self.targets.get_or_init(|| {
+            contract_lower::platform_reach::targets_mask_for(&self.dir, profile, target)
+        });
+        contract_lower::WarningSelection::new(limit, sources).with_targets(targets)
     }
 }
 
@@ -190,8 +209,10 @@ fn catalog(app_root: &Path, at: &Value) -> Result<Value, String> {
     let file = at
         .as_str()
         .ok_or("`purchases.catalog` names a JSON file beside app.json")?;
-    let text = std::fs::read_to_string(app_root.join(file))
-        .map_err(|e| format!("`purchases.catalog`: {file}: {e}"))?;
+    let path = app_root.join(file);
+    crate::observe_file(&path);
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("`purchases.catalog`: {file}: {e}"))?;
     let items: Value =
         serde_json::from_str(&text).map_err(|e| format!("`purchases.catalog`: {file}: {e}"))?;
     let list = items
